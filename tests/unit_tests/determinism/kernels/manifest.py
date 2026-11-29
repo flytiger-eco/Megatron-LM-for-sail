@@ -612,6 +612,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replayed bit-exactly here.",
     ),
     KernelEntry(
+        name="deepep_autotune",
+        sources=("megatron/core/transformer/moe/deepep_autotune.py",),
+        tests=(K + "test_moe_kernels.py",),
+        kind="dispatch",
+        notes="Legacy DeepEP EP2 replay with selected dispatch/combine configs and strict-mode guard.",
+    ),
+    KernelEntry(
         name="moe_shared_experts",
         sources=("megatron/core/transformer/moe/shared_experts.py",),
         kind="te-wrapper",
