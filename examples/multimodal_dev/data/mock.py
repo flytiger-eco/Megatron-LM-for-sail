@@ -12,6 +12,10 @@ import hashlib
 import torch
 from torch.utils.data import Dataset
 
+from examples.multimodal_dev.data.mock_vision_layout import (
+    interleave_image_spans,
+    make_mock_image_layout,
+)
 from examples.multimodal_dev.models.qwen35_vl.configuration import (
     QWEN35_VL_IMAGE_TOKEN_ID,
     QWEN35_VL_VIDEO_TOKEN_ID,
@@ -71,14 +75,15 @@ class MockQwen35VLDataset(Dataset):
         video_token_id: int = QWEN35_VL_VIDEO_TOKEN_ID,
         vision_start_token_id: int = QWEN35_VL_VISION_START_TOKEN_ID,
         image_size: int = 224,
-        image_size_h: int = None,
-        image_size_w: int = None,
-        num_images: int = 1,
         patch_size: int = 16,
         temporal_patch_size: int = 2,
         spatial_merge_size: int = 2,
         seed: int = 1234,
         split: str = "train",
+        *,
+        image_size_h: int = None,
+        image_size_w: int = None,
+        num_images: int = 1,
     ):
         self.num_samples = num_samples
         self.seq_length = seq_length
@@ -96,23 +101,10 @@ class MockQwen35VLDataset(Dataset):
         self.seed = seed
         self.split = split
 
-        if self.image_size_h % patch_size or self.image_size_w % patch_size:
-            raise ValueError(
-                f"image size {(self.image_size_h, self.image_size_w)} must be a "
-                f"multiple of patch_size={patch_size}"
+        self.grid_thw, self.num_merged_tokens_per_image, self.total_patches_per_image = (
+            make_mock_image_layout(
+                self.image_size_h, self.image_size_w, num_images, patch_size, spatial_merge_size
             )
-        h_patches = self.image_size_h // patch_size
-        w_patches = self.image_size_w // patch_size
-        # A still image has one temporal grid cell. temporal_patch_size=2
-        # belongs to each flattened patch's channels, not to grid_thw[0].
-        t_patches = 1
-        if num_images > 0:
-            self.grid_thw = torch.tensor([[t_patches, h_patches, w_patches]] * num_images)
-        else:
-            self.grid_thw = torch.zeros((0, 3), dtype=torch.long)
-
-        self.num_merged_tokens_per_image = (
-            t_patches * (h_patches // spatial_merge_size) * (w_patches // spatial_merge_size)
         )
         num_merged_tokens = num_images * self.num_merged_tokens_per_image
         # Reject rather than clamp: a smaller budget yields an image span that disagrees with
@@ -128,8 +120,8 @@ class MockQwen35VLDataset(Dataset):
                 f"spatial_merge_size={spatial_merge_size}. Shrink the image instead of the "
                 "token budget, or raise image_seq_length to at least the merged-token count."
             )
+        self.num_merged_tokens = num_merged_tokens
         self.image_seq_length = num_merged_tokens
-        self.total_patches_per_image = t_patches * h_patches * w_patches
         self.total_patches = num_images * self.total_patches_per_image
 
     def __len__(self):
@@ -175,26 +167,13 @@ class MockQwen35VLDataset(Dataset):
         for sid in special_ids:
             text_tokens[text_tokens == sid] = 1
 
-        num_chunks = self.num_images + 1
-        chunk_len = text_length // num_chunks
-        remainder = text_length - chunk_len * num_chunks
-        text_chunks = []
-        offset = 0
-        for chunk_idx in range(num_chunks):
-            end = offset + chunk_len + (1 if chunk_idx < remainder else 0)
-            text_chunks.append(text_tokens[offset:end])
-            offset = end
-
-        parts = [text_chunks[0]]
-        for image_idx in range(self.num_images):
-            parts.append(torch.tensor([self.vision_start_token_id], dtype=torch.long))
-            parts.append(
-                torch.full(
-                    (self.num_merged_tokens_per_image,), self.image_token_id, dtype=torch.long
-                )
-            )
-            parts.append(text_chunks[image_idx + 1])
-        input_ids = torch.cat(parts)
+        input_ids = interleave_image_spans(
+            text_tokens,
+            self.num_images,
+            self.num_merged_tokens_per_image,
+            self.vision_start_token_id,
+            self.image_token_id,
+        )
 
         labels = input_ids.clone()
         labels[:-1] = input_ids[1:]
