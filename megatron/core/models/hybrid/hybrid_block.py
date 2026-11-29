@@ -1252,15 +1252,7 @@ class HybridStack(MegatronModule):
                 hidden_states = attn_res_state.exit_pack(hidden_states)
                 nvtx_range_pop(msg="attn_res.pack_payload")
 
-        # Final layer norm.
-        if self.post_process and self.post_layer_norm:
-            hidden_states = self.final_norm(hidden_states)
-
-        # Ensure that the tensor passed between pipeline parallel stages is
-        # viewless. See related notes in TransformerBlock and TransformerLayer
-        hidden_states = make_viewless_tensor(
-            inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
-        )
+        hidden_states = self.postprocess_for_layer_schedule(hidden_states)
 
         if not self.pre_process and not self.post_process and len(self.layers) == 0:
             # The schedule may pseudo-deallocate our output after sending it. An
@@ -1272,6 +1264,18 @@ class HybridStack(MegatronModule):
             return hidden_states, mhc_multistream
         if mtp_attn_res_sources is not None:
             return hidden_states, mtp_attn_res_sources
+        return hidden_states
+
+    def postprocess_for_layer_schedule(self, hidden_states, *, return_mhc_multistream=False):
+        """Apply the shared decoder output boundary for eager and scheduled layers."""
+        if self.post_process and self.post_layer_norm:
+            hidden_states = self.final_norm(hidden_states)
+        hidden_states = make_viewless_tensor(
+            inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
+        )
+        if return_mhc_multistream:
+            # The Hybrid schedule only supports the single-stream decoder path.
+            return hidden_states, None
         return hidden_states
 
     def sharded_state_dict(

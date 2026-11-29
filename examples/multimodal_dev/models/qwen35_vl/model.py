@@ -130,6 +130,34 @@ class Qwen35VLModel(MultimodalModel):
             spatial_merge_size=spatial_merge_size,
         )
 
+    def build_schedule_plan(
+        self,
+        input_ids: Tensor,
+        position_ids: Optional[Tensor],
+        attention_mask: Optional[Tensor],
+        labels: Optional[Tensor],
+        loss_mask: Optional[Tensor] = None,
+        padding_mask: Optional[Tensor] = None,
+        pixel_values: Optional[Tensor] = None,
+        image_grid_thw: Optional[Tensor] = None,
+        packed_seq_params=None,
+    ):
+        """Build the Hybrid plan for a fixed-length text-only microbatch."""
+        if (
+            self.vision_model is not None
+            or (pixel_values is not None and pixel_values.numel() > 0)
+            or (image_grid_thw is not None and image_grid_thw.numel() > 0)
+            or packed_seq_params is not None
+        ):
+            raise ValueError("Qwen3.5 EP overlap requires fixed-length text-only batches")
+        if labels is None:
+            raise ValueError("Qwen3.5 EP overlap requires training labels")
+        if position_ids is None:
+            position_ids = self.compute_position_ids(input_ids, image_grid_thw=image_grid_thw)
+        return self.language_model.build_schedule_plan(
+            input_ids, position_ids, attention_mask, labels, loss_mask, padding_mask
+        )
+
     def compute_position_ids(
         self,
         input_ids: Tensor,

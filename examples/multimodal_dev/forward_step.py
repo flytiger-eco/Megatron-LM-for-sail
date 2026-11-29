@@ -501,7 +501,7 @@ def record_vision_model_flops(args, model, batch):
     )
 
 
-def forward_step(data_iterator, model):
+def forward_step(data_iterator, model, return_schedule_plan=False):
     """Forward step for multimodal_dev training."""
     vp_stage = get_attr_wrapped_model(model, "vp_stage")
     batch = get_batch(data_iterator, vp_stage=vp_stage)
@@ -522,7 +522,7 @@ def forward_step(data_iterator, model):
         pixel_values = pixel_values.bfloat16()
 
     # We don't provide position_ids, now. Let model handle it itself.
-    output_tensor = model(
+    model_inputs = dict(
         input_ids=batch["input_ids"],
         position_ids=batch.get("position_ids"),
         attention_mask=batch.get("attention_mask", None),
@@ -533,6 +533,10 @@ def forward_step(data_iterator, model):
         image_grid_thw=batch.get("image_grid_thw", None),
         packed_seq_params=batch.get("packed_seq_params", None),
     )
+    if return_schedule_plan:
+        output = model.build_schedule_plan(**model_inputs)
+    else:
+        output = model(**model_inputs)
 
     loss_mask = batch.get("loss_mask", None)
     if loss_mask is None:
@@ -549,4 +553,4 @@ def forward_step(data_iterator, model):
             loss_mask, batch.get("packed_seq_params", None)
         )
 
-    return output_tensor, partial(loss_func, loss_mask)
+    return output, partial(loss_func, loss_mask)
