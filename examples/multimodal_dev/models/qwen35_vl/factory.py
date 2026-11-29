@@ -124,6 +124,11 @@ def build_model(
             hybrid_stack_spec, submodules=replace(submodules, attention_layer=attention_layer)
         )
 
+    if language_config.overlap_moe_expert_parallel_comm:
+        from examples.multimodal_dev.models.qwen35_vl.ep_overlap import get_ep_overlap_stack_spec
+
+        hybrid_stack_spec = get_ep_overlap_stack_spec(hybrid_stack_spec)
+
     # When --untie-embeddings-and-output-weights is NOT passed, Megatron
     # defaults to tied embeddings (share_embeddings_and_output_weights=True).
     # The 0.8B variant uses tied embeddings, while larger variants untie them.

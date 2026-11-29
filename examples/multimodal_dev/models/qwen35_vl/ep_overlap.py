@@ -1,12 +1,64 @@
 # Copyright (c) 2026 NVIDIA CORPORATION. All rights reserved.
 
-"""Hybrid model boundaries for the combined 1F1B schedule."""
+"""Qwen3.5 text-only boundaries for the combined 1F1B schedule."""
+
+from dataclasses import replace
 
 from megatron.core.models.common.model_chunk_schedule_plan import TransformerModelChunkSchedulePlan
 from megatron.core.models.gpt.fine_grained_callables import weak_method
+from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.pipeline_parallel.utils import ScheduleNode
+from megatron.core.tensor_observation import observe_tensor
 from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import float16_to_fp32
+from megatron.core.utils import make_viewless_tensor
+
+
+class _ScheduledIdentityAttention(IdentityOp):
+    """An attention slot without weight gradients in the combined schedule."""
+
+    def backward_dw(self):
+        """Leave deferred gradient computation empty for this weightless slot."""
+
+
+class _ScheduledHybridStack(HybridStack):
+    """Expose the final normalization boundary to the layer scheduler."""
+
+    def postprocess_for_layer_schedule(self, hidden_states, *, return_mhc_multistream=False):
+        """Normalize the final scheduled states and return a viewless tensor."""
+        if self.post_process and self.post_layer_norm:
+            hidden_states = self.final_norm(hidden_states)
+        hidden_states = make_viewless_tensor(
+            inp=hidden_states, requires_grad=hidden_states.requires_grad, keep_graph=True
+        )
+        return (hidden_states, None) if return_mhc_multistream else hidden_states
+
+
+def get_ep_overlap_stack_spec(stack_spec):
+    """Select scheduled implementations without changing the shared Hybrid spec."""
+    submodules = stack_spec.submodules
+    mlp_layer = submodules.mlp_layer
+    moe_layer = submodules.moe_layer
+    return replace(
+        stack_spec,
+        module=_ScheduledHybridStack,
+        submodules=replace(
+            submodules,
+            mlp_layer=replace(
+                mlp_layer,
+                submodules=replace(
+                    mlp_layer.submodules, self_attention=_ScheduledIdentityAttention
+                ),
+            ),
+            moe_layer=replace(
+                moe_layer,
+                submodules=replace(
+                    moe_layer.submodules, self_attention=_ScheduledIdentityAttention
+                ),
+            ),
+        ),
+    )
 
 
 class HybridPreProcessNode(ScheduleNode):
@@ -21,8 +73,15 @@ class HybridPreProcessNode(ScheduleNode):
         state = self.chunk_state
         model = self.model
         hidden_states = model.embedding(input_ids=state.input_ids, position_ids=state.position_ids)
-        state.rotary_pos_emb = model._compute_rotary_pos_emb(
-            state.position_ids, hidden_states, None
+        config = model.config
+        use_raw_freqs = (
+            config.apply_rope_fusion
+            and not config.rotary_interleaved
+            and not config.fused_single_qkv_rope
+            and model._fused_mrope_available
+        )
+        state.rotary_pos_emb = model.rotary_pos_emb(
+            state.position_ids, model.mrope_section, return_raw_freqs=use_raw_freqs
         )
         state.rotary_pos_cos = None
         state.rotary_pos_sin = None
@@ -47,13 +106,32 @@ class HybridPostProcessNode(ScheduleNode):
             if model.share_embeddings_and_output_weights
             else None
         )
-        output = model._project_language_output(
-            hidden_states, self.chunk_state.labels, output_weight
-        )
-        return float16_to_fp32(output)
+        labels = self.chunk_state.labels
+        config = model.config
+        if config.cross_entropy_loss_fusion and config.cross_entropy_fusion_impl == "linear":
+            loss = model.output_layer(
+                model._scale_fused_cross_entropy_input(hidden_states),
+                weight=output_weight,
+                output_cross_entropy_loss=True,
+                labels=labels,
+            )
+        else:
+            logits, _ = model.output_layer(hidden_states, weight=output_weight)
+            logits = model._scale_logits(logits)
+            observe_tensor(
+                model.output_layer,
+                "output_logits",
+                "output_logits",
+                logits,
+                tp_shard_dim=None if model.output_layer.gather_output else -1,
+                sequence_dim=0,
+                batch_dim=1,
+            )
+            loss = model.compute_language_model_loss(labels, logits)
+        return float16_to_fp32(loss)
 
 
-class HybridModelChunkSchedulePlan(TransformerModelChunkSchedulePlan):
+class Qwen35OverlapSchedulePlan(TransformerModelChunkSchedulePlan):
     """Reuse the Transformer layer schedule with Hybrid model boundaries."""
 
     PRE_PROCESS_NODE_CLASS = HybridPreProcessNode
@@ -61,6 +139,8 @@ class HybridModelChunkSchedulePlan(TransformerModelChunkSchedulePlan):
 
     def __init__(self, model, *args, **kwargs):
         config = model.config
+        if not isinstance(model.decoder, _ScheduledHybridStack):
+            raise ValueError("Qwen3.5 EP overlap must be enabled when the model is built")
         if (
             not model.training
             or not model.pre_process
@@ -82,6 +162,8 @@ class HybridModelChunkSchedulePlan(TransformerModelChunkSchedulePlan):
             and set(config.cuda_graph_modules) <= supported_graph_modules
         )
         unsupported = {
+            "non-mRoPE attention": model.position_embedding_type != "mrope"
+            or config.multi_latent_attention,
             "MTP": config.mtp_num_layers,
             "CUDA Graph outside attention and MoE preprocessing": not graph_supported,
             "recompute": config.recompute_granularity,

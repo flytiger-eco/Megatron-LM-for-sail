@@ -154,8 +154,16 @@ class Qwen35VLModel(MultimodalModel):
             raise ValueError("Qwen3.5 EP overlap requires training labels")
         if position_ids is None:
             position_ids = self.compute_position_ids(input_ids, image_grid_thw=image_grid_thw)
-        return self.language_model.build_schedule_plan(
-            input_ids, position_ids, attention_mask, labels, loss_mask, padding_mask
+        from examples.multimodal_dev.models.qwen35_vl.ep_overlap import Qwen35OverlapSchedulePlan
+
+        return Qwen35OverlapSchedulePlan(
+            self.language_model,
+            input_ids,
+            position_ids,
+            attention_mask,
+            labels=labels,
+            loss_mask=loss_mask,
+            padding_mask=padding_mask,
         )
 
     def compute_position_ids(

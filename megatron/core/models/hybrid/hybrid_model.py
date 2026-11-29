@@ -740,84 +740,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
             self.cudagraph_manager = CudaGraphManager(config)
 
-    def build_schedule_plan(
-        self,
-        input_ids: Tensor,
-        position_ids: Tensor,
-        attention_mask: Optional[Tensor],
-        labels: Tensor,
-        loss_mask: Optional[Tensor] = None,
-        padding_mask: Optional[Tensor] = None,
-    ):
-        """Build a combined 1F1B plan for fixed-length, single-stage training."""
-        from .hybrid_schedule_plan import HybridModelChunkSchedulePlan
-
-        return HybridModelChunkSchedulePlan(
-            self,
-            input_ids,
-            position_ids,
-            attention_mask,
-            labels=labels,
-            loss_mask=loss_mask,
-            padding_mask=padding_mask,
-        )
-
-    def _compute_rotary_pos_emb(
-        self,
-        position_ids,
-        decoder_input,
-        packed_seq_params,
-        inference_context=None,
-        in_inference_mode=False,
-    ):
-        rotary_pos_emb = None
-        # Model-level rotary_pos_emb is only for regular attention. Regular
-        # attention uses the default zigzag CP RoPE layout; MLA/CSA/DSv4-style
-        # variants must ignore this external RoPE and build/apply RoPE internally.
-        if self.position_embedding_type == 'rope' and hasattr(self, 'rotary_pos_emb'):
-            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-                inference_context, self.decoder, decoder_input, self.config, packed_seq_params
-            )
-            rotary_pos_emb = self.rotary_pos_emb(
-                rotary_seq_len,
-                packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
-                cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
-            )
-        elif self.position_embedding_type == 'yarn' and hasattr(self, 'rotary_pos_emb'):
-            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
-                inference_context, self.decoder, decoder_input, self.config, packed_seq_params
-            )
-            # YarnRotaryEmbedding.forward returns (emb, mscale); discard mscale here
-            rotary_pos_emb, _ = self.rotary_pos_emb(
-                rotary_seq_len,
-                packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
-                cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
-            )
-        elif self.position_embedding_type == 'mrope' and not self.config.multi_latent_attention:
-            if not in_inference_mode or not self.config.flash_decode:
-                packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-                in_inference = in_inference_mode or inference_context is not None
-                use_raw_mrope_freqs = (
-                    self.config.apply_rope_fusion
-                    and not self.config.rotary_interleaved
-                    and not self.config.fused_single_qkv_rope
-                    and not in_inference
-                )
-                use_fused_mrope = use_raw_mrope_freqs and self._fused_mrope_available
-                rotary_pos_emb = self.rotary_pos_emb(
-                    position_ids,
-                    self.mrope_section,
-                    cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
-                    return_raw_freqs=use_fused_mrope,
-                    packed_seq=packed_seq,
-                )
-            else:
-                raise NotImplementedError(
-                    "Flash decoding uses precomputed cos and sin for RoPE, not implemented in "
-                    "MultimodalRotaryEmbedding yet."
-                )
-        return rotary_pos_emb
-
     def forward(
         self,
         input_ids: Tensor,
@@ -970,9 +892,52 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 .contiguous()
             )
 
-        rotary_pos_emb = self._compute_rotary_pos_emb(
-            position_ids, decoder_input, packed_seq_params, inference_context, in_inference_mode
-        )
+        rotary_pos_emb = None
+        # Model-level rotary_pos_emb is only for regular attention. Regular
+        # attention uses the default zigzag CP RoPE layout; MLA/CSA/DSv4-style
+        # variants must ignore this external RoPE and build/apply RoPE internally.
+        if self.position_embedding_type == 'rope' and hasattr(self, 'rotary_pos_emb'):
+            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
+                inference_context, self.decoder, decoder_input, self.config, packed_seq_params
+            )
+            rotary_pos_emb = self.rotary_pos_emb(
+                rotary_seq_len,
+                packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
+                cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
+            )
+        elif self.position_embedding_type == 'yarn' and hasattr(self, 'rotary_pos_emb'):
+            rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
+                inference_context, self.decoder, decoder_input, self.config, packed_seq_params
+            )
+            # YarnRotaryEmbedding.forward returns (emb, mscale); discard mscale here
+            rotary_pos_emb, _ = self.rotary_pos_emb(
+                rotary_seq_len,
+                packed_seq=packed_seq_params is not None and packed_seq_params.qkv_format == 'thd',
+                cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
+            )
+        elif self.position_embedding_type == 'mrope' and not self.config.multi_latent_attention:
+            if not in_inference_mode or not self.config.flash_decode:
+                packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+                in_inference = in_inference_mode or inference_context is not None
+                use_raw_mrope_freqs = (
+                    self.config.apply_rope_fusion
+                    and not self.config.rotary_interleaved
+                    and not self.config.fused_single_qkv_rope
+                    and not in_inference
+                )
+                use_fused_mrope = use_raw_mrope_freqs and self._fused_mrope_available
+                rotary_pos_emb = self.rotary_pos_emb(
+                    position_ids,
+                    self.mrope_section,
+                    cp_group=packed_seq_params.cp_group if packed_seq_params is not None else None,
+                    return_raw_freqs=use_fused_mrope,
+                    packed_seq=packed_seq,
+                )
+            else:
+                raise NotImplementedError(
+                    "Flash decoding uses precomputed cos and sin for RoPE, not implemented in "
+                    "MultimodalRotaryEmbedding yet."
+                )
 
         # Wrap decoder_input to allow the decoder (HybridStack) to delete the
         # reference held by this caller function, enabling early garbage collection
@@ -1236,27 +1201,6 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 reshaped = hidden_states.squeeze(1).unsqueeze(0)
                 hidden_states = inference_context.last_token_logits(reshaped).unsqueeze(1)
 
-        return self._project_language_output(
-            hidden_states,
-            labels,
-            output_weight,
-            runtime_gather_output,
-            inference_context=inference_context,
-            in_inference_mode=in_inference_mode,
-            sequence_parallel_override=sequence_parallel_override,
-        )
-
-    def _project_language_output(
-        self,
-        hidden_states,
-        labels,
-        output_weight,
-        runtime_gather_output=None,
-        *,
-        inference_context=None,
-        in_inference_mode=False,
-        sequence_parallel_override=False,
-    ):
         if (
             labels is not None
             and not in_inference_mode

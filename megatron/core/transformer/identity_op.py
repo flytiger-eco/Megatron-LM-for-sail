@@ -21,9 +21,6 @@ class IdentityOp(torch.nn.Module):
         """
         return x
 
-    def backward_dw(self) -> None:
-        """Identity slots have no weights for deferred gradient computation."""
-
 
 class IdentityFuncOp(IdentityOp):
     """
