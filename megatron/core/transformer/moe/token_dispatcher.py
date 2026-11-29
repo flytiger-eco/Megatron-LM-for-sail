@@ -3,6 +3,7 @@
 import logging
 import warnings
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import Callable, List, Optional, Tuple
 
 import torch
@@ -1620,6 +1621,13 @@ class _DeepepManager(_DispatchManager):
                 "DeepEP is not installed. Please install DeepEP package from "
                 "https://github.com/deepseek-ai/deepep."
             )
+        self._dispatch = fused_dispatch
+        self._combine = fused_combine
+        if config.moe_deepep_autotune:
+            from megatron.core.transformer.moe.deepep_autotune import get_tuned_configs
+
+            self._dispatch = partial(fused_dispatch, config_provider=get_tuned_configs)
+            self._combine = partial(fused_combine, config_provider=get_tuned_configs)
         # None -> 20 (DeepEP's historical mcore default when moe_flex_dispatcher_num_sms is unset).
         set_deepep_num_sms(
             config.moe_flex_dispatcher_num_sms
@@ -1670,7 +1678,7 @@ class _DeepepManager(_DispatchManager):
                 )
             self.token_probs = self.token_probs.float()  # downcast or upcast
         hidden_states, dispatched_indices, dispatched_probs, num_tokens_per_expert, handle = (
-            fused_dispatch(
+            self._dispatch(
                 hidden_states,
                 self.token_indices,
                 self.token_probs,
@@ -1678,7 +1686,6 @@ class _DeepepManager(_DispatchManager):
                 self.group,
                 async_finish=async_finish,
                 allocate_on_comm_stream=allocate_on_comm_stream,
-                autotune=self.config.moe_deepep_autotune,
             )
         )
         self.handle = handle
@@ -1730,13 +1737,12 @@ class _DeepepManager(_DispatchManager):
         async_finish: bool = False,
         allocate_on_comm_stream: bool = False,
     ) -> torch.Tensor:
-        hidden_states, _ = fused_combine(
+        hidden_states, _ = self._combine(
             hidden_states,
             self.group,
             self.handle,
             async_finish=async_finish,
             allocate_on_comm_stream=allocate_on_comm_stream,
-            autotune=self.config.moe_deepep_autotune,
         )
         # Release the handle after combine operation
         self.handle = None

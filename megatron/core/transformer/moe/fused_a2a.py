@@ -6,7 +6,6 @@
 import inspect
 from typing import Callable, Optional
 
-from megatron.core.transformer.moe.deepep_autotune import get_tuned_configs
 from megatron.core.utils import internal_api
 
 try:
@@ -139,7 +138,7 @@ class FusedDispatch(torch.autograd.Function):
         group,
         async_finish=False,
         allocate_on_comm_stream=False,
-        autotune=False,
+        config_provider=None,
     ):
         """Forward pass of fused dispatch."""
         previous_event = None
@@ -148,8 +147,8 @@ class FusedDispatch(torch.autograd.Function):
         # Calculate layout before actual dispatch
         buffer = get_buffer(group, get_hidden_bytes(x))
         dispatch_config, ctx.combine_config = (
-            get_tuned_configs(buffer, x, topk=token_indices.shape[-1], num_experts=num_experts)
-            if autotune
+            config_provider(buffer, x, topk=token_indices.shape[-1], num_experts=num_experts)
+            if config_provider is not None
             else (None, None)
         )
         (
@@ -235,7 +234,13 @@ class FusedCombine(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, x, group, handle, async_finish=False, allocate_on_comm_stream=False, autotune=False
+        ctx,
+        x,
+        group,
+        handle,
+        async_finish=False,
+        allocate_on_comm_stream=False,
+        config_provider=None,
     ):
         """Forward pass of fused combine."""
         previous_event = None
@@ -243,7 +248,7 @@ class FusedCombine(torch.autograd.Function):
             previous_event = EventOverlap(EventHandle())
         buffer = get_buffer(group, get_hidden_bytes(x))
         ctx.dispatch_config, combine_config = (
-            get_tuned_configs(buffer, x) if autotune else (None, None)
+            config_provider(buffer, x) if config_provider is not None else (None, None)
         )
         combined_x, _, after_event = buffer.combine(
             x,
@@ -294,7 +299,7 @@ if HAVE_DEEP_EP:
         group,
         async_finish=False,
         allocate_on_comm_stream=False,
-        autotune=False,
+        config_provider=None,
     ):
         """Perform fused dispatch operation if deep_ep is available.
 
@@ -304,7 +309,9 @@ if HAVE_DEEP_EP:
             token_probs: Token routing probabilities [num_tokens, topk]
             num_experts: Number of experts
             group: Process group
-            previous_event: Previous CUDA event
+            async_finish: Queue communication and wait on its completion event.
+            allocate_on_comm_stream: Allocate outputs on the communication stream.
+            config_provider: Optional callable returning the dispatch and combine configs.
 
         Returns:
             Result of FusedDispatch
@@ -317,11 +324,11 @@ if HAVE_DEEP_EP:
             group,
             async_finish,
             allocate_on_comm_stream,
-            autotune,
+            config_provider,
         )
 
     def fused_combine(
-        x, group, handle, async_finish=False, allocate_on_comm_stream=False, autotune=False
+        x, group, handle, async_finish=False, allocate_on_comm_stream=False, config_provider=None
     ):
         """Perform fused combine operation if deep_ep is available.
 
@@ -329,12 +336,16 @@ if HAVE_DEEP_EP:
             x: Input tensor
             group: Process group
             handle: Communication handle
-            previous_event: Previous CUDA event
+            async_finish: Queue communication and wait on its completion event.
+            allocate_on_comm_stream: Allocate outputs on the communication stream.
+            config_provider: Optional callable looking up configs for this buffer and tensor.
 
         Returns:
             Result of FusedCombine
         """
-        return FusedCombine.apply(x, group, handle, async_finish, allocate_on_comm_stream, autotune)
+        return FusedCombine.apply(
+            x, group, handle, async_finish, allocate_on_comm_stream, config_provider
+        )
 
     def set_deepep_num_sms(num_sms):
         """Sets the number of SMs to use for DeepEP"""
