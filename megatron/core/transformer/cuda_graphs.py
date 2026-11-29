@@ -3050,7 +3050,11 @@ class TECudaGraphHelper:
                     unsupported_reasons.append(
                         'Yarn rotary embeddings are not represented in the capture sample inputs'
                     )
-                elif position_embedding_type == 'mrope':
+                elif (
+                    position_embedding_type == 'mrope'
+                    and "rotary_pos_emb" not in static_inputs
+                    and getattr(attention_layer.self_attention, "uses_attention_mask", True)
+                ):
                     unsupported_reasons.append(
                         'mRoPE rotary embeddings are not represented in the capture sample inputs'
                     )
