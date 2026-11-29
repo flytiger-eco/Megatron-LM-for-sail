@@ -17,6 +17,7 @@ import torch
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 from megatron.core.jit import jit_fuser
+from megatron.core.tuning import use_deterministic_mode
 
 _CSRC_DIR = Path(__file__).resolve().parent / "kernels"
 _extension = None
@@ -62,6 +63,8 @@ def cuda_extension_plain(y, bias=None, grad=None):
     """Return the extension for supported BF16 inputs and optional gradient or bias."""
     global _extension_error
     if torch.compiler.is_compiling() or torch.jit.is_tracing():
+        return None
+    if use_deterministic_mode():
         return None
     if jit_fuser is not torch.compile or _extension_error is not None:
         return None

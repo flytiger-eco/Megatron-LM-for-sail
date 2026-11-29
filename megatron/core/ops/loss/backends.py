@@ -14,6 +14,7 @@ from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import (
     fused_vocab_parallel_cross_entropy as _fused_ce,
 )
+from megatron.core.tuning import use_deterministic_mode
 from megatron.core.utils import is_te_min_version
 
 CrossEntropyTarget = Callable[
@@ -46,6 +47,8 @@ def select_cross_entropy(
     if not cross_entropy_loss_fusion or cross_entropy_fusion_impl == "linear":
         return unfused_cross_entropy
     if cross_entropy_fusion_impl == "fla":
+        if use_deterministic_mode():
+            return unfused_cross_entropy
         if cuda_graph_impl == "full_iteration":
             raise ValueError("FLA CE has not been validated for full-iteration CUDA graphs")
         from megatron.core.ops.loss.fla_cross_entropy import fla_vocab_parallel_cross_entropy

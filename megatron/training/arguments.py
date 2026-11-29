@@ -107,11 +107,13 @@ def add_megatron_arguments(parser: argparse.ArgumentParser):
     return parser
 
 
-def parse_and_validate_args(extra_args_provider=None, ignore_unknown_args=False, args_defaults={}):
+def parse_and_validate_args(
+    extra_args_provider=None, ignore_unknown_args=False, args_defaults={}, *, args_policy=None
+):
     """Prepare and register CLI inputs without constructing runtime services.
 
-    Checkpoint overrides and validation precede config construction. Callers
-    initialize runtime services explicitly after preparing their configuration.
+    Apply an optional entry-point policy after loading checkpoint and YAML arguments,
+    before validation. Callers initialize runtime services after config construction.
     """
     args = parse_args(extra_args_provider, ignore_unknown_args)
 
@@ -128,6 +130,9 @@ def parse_and_validate_args(extra_args_provider=None, ignore_unknown_args=False,
         )
         load_args_from_checkpoint(args, load_arg='pretrained_checkpoint')
         load_args_from_checkpoint(args)
+
+    if args_policy is not None:
+        args_policy(args)
 
     if args.yaml_cfg is not None:
         from megatron.training.yaml_arguments import validate_yaml
