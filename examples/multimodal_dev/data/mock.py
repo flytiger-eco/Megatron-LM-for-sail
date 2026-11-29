@@ -12,10 +12,6 @@ import hashlib
 import torch
 from torch.utils.data import Dataset
 
-from examples.multimodal_dev.data.mock_vision_layout import (
-    interleave_image_spans,
-    make_mock_image_layout,
-)
 from examples.multimodal_dev.models.qwen35_vl.configuration import (
     QWEN35_VL_IMAGE_TOKEN_ID,
     QWEN35_VL_VIDEO_TOKEN_ID,
@@ -50,11 +46,7 @@ class MockQwen35VLDataset(Dataset):
         image_token_id: Token ID for image placeholders.
         video_token_id: Token ID for video placeholders.
         vision_start_token_id: Token ID marking start of a vision region.
-        image_size: Image height and width in pixels. ``image_size_h`` /
-            ``image_size_w`` override the two axes independently.
-        image_size_h: Image height in pixels (defaults to ``image_size``).
-        image_size_w: Image width in pixels (defaults to ``image_size``).
-        num_images: Images per sample. ``0`` emits a text-only sample.
+        image_size: Image height and width in pixels.
         patch_size: Spatial patch size.
         temporal_patch_size: Temporal patch size.
         spatial_merge_size: Spatial merge factor.
@@ -80,10 +72,6 @@ class MockQwen35VLDataset(Dataset):
         spatial_merge_size: int = 2,
         seed: int = 1234,
         split: str = "train",
-        *,
-        image_size_h: int = None,
-        image_size_w: int = None,
-        num_images: int = 1,
     ):
         self.num_samples = num_samples
         self.seq_length = seq_length
@@ -92,37 +80,41 @@ class MockQwen35VLDataset(Dataset):
         self.video_token_id = video_token_id
         self.vision_start_token_id = vision_start_token_id
         self.image_size = image_size
-        self.image_size_h = image_size if image_size_h is None else image_size_h
-        self.image_size_w = image_size if image_size_w is None else image_size_w
-        self.num_images = num_images
         self.patch_size = patch_size
         self.temporal_patch_size = temporal_patch_size
         self.spatial_merge_size = spatial_merge_size
         self.seed = seed
         self.split = split
 
-        self.grid_thw, self.num_merged_tokens_per_image, self.total_patches_per_image = (
-            make_mock_image_layout(
-                self.image_size_h, self.image_size_w, num_images, patch_size, spatial_merge_size
-            )
-        )
-        num_merged_tokens = num_images * self.num_merged_tokens_per_image
+        self.grid_thw, self.num_merged_tokens, self.total_patches = self._make_vision_layout()
         # Reject rather than clamp: a smaller budget yields an image span that disagrees with
         # grid_thw, and that only surfaces later as a shape mismatch in the masked position-ID
         # assignment inside get_rope_index.
-        if image_seq_length < num_merged_tokens:
+        if image_seq_length < self.num_merged_tokens:
             raise ValueError(
                 f"image_seq_length={image_seq_length} is smaller than the "
-                f"{num_merged_tokens} merged vision tokens implied by "
-                f"num_images={num_images}, image size "
-                f"{(self.image_size_h, self.image_size_w)}, patch_size={patch_size}, "
+                f"{self.num_merged_tokens} merged vision tokens implied by "
+                f"image_size={image_size}, patch_size={patch_size}, "
                 f"temporal_patch_size={temporal_patch_size}, "
                 f"spatial_merge_size={spatial_merge_size}. Shrink the image instead of the "
                 "token budget, or raise image_seq_length to at least the merged-token count."
             )
-        self.num_merged_tokens = num_merged_tokens
-        self.image_seq_length = num_merged_tokens
-        self.total_patches = num_images * self.total_patches_per_image
+        self.image_seq_length = self.num_merged_tokens
+
+    def _make_vision_layout(self):
+        """Return the image grid, merged tokens, and pixel patch count."""
+        h_patches = w_patches = self.image_size // self.patch_size
+        t_patches = self.temporal_patch_size
+        merge = self.spatial_merge_size
+        return (
+            torch.tensor([[t_patches, h_patches, w_patches]]),
+            t_patches * (h_patches // merge) * (w_patches // merge),
+            t_patches * h_patches * w_patches,
+        )
+
+    def _num_vision_slots(self):
+        """Return the number of vision tokens including region markers."""
+        return self.image_seq_length + 1
 
     def __len__(self):
         return self.num_samples
@@ -146,16 +138,8 @@ class MockQwen35VLDataset(Dataset):
             _sample_seed(self.seed, self.split, idx)
         )
 
-        # Reserve one vision_start sentinel plus the image tokens for every
-        # image, then split the remaining text into ``num_images + 1`` chunks so
-        # the images are interleaved with text rather than bunched together.
-        vision_slots = self.num_images * (self.num_merged_tokens_per_image + 1)
-        text_length = self.seq_length - vision_slots
-        if text_length < 0:
-            raise ValueError(
-                f"seq_length={self.seq_length} cannot fit "
-                f"{self.num_images} image(s) requiring {vision_slots} tokens"
-            )
+        # Reserve 1 slot for the vision_start sentinel before image tokens.
+        text_length = self.seq_length - self._num_vision_slots()
         text_tokens = torch.randint(
             1, self.vocab_size, (text_length,), dtype=torch.long, generator=generator,
         )
@@ -167,13 +151,7 @@ class MockQwen35VLDataset(Dataset):
         for sid in special_ids:
             text_tokens[text_tokens == sid] = 1
 
-        input_ids = interleave_image_spans(
-            text_tokens,
-            self.num_images,
-            self.num_merged_tokens_per_image,
-            self.vision_start_token_id,
-            self.image_token_id,
-        )
+        input_ids = self._insert_vision_tokens(text_tokens)
 
         labels = input_ids.clone()
         labels[:-1] = input_ids[1:]
@@ -218,6 +196,20 @@ class MockQwen35VLDataset(Dataset):
             "image_grid_thw": image_grid_thw,
         }
 
+    def _insert_vision_tokens(self, text_tokens):
+        """Insert the vision span into the generated text."""
+        text_length = len(text_tokens)
+        prefix_len = text_length // 2
+        suffix_len = text_length - prefix_len
+        return torch.cat(
+            [
+                text_tokens[:prefix_len],
+                torch.tensor([self.vision_start_token_id], dtype=torch.long),
+                torch.full((self.image_seq_length,), self.image_token_id, dtype=torch.long),
+                text_tokens[prefix_len : prefix_len + suffix_len],
+            ]
+        )
+
 
 def mock_collate_fn(batch):
     """Collate: handles position_ids ``[3, S]`` stacking."""
@@ -236,7 +228,9 @@ def mock_collate_fn(batch):
     return result
 
 
-def train_valid_test_datasets_provider(train_val_test_num_samples):
+def train_valid_test_datasets_provider(
+    train_val_test_num_samples, *, dataset_cls=MockQwen35VLDataset, dataset_options=None
+):
     """Provide mock train / val / test datasets."""
     from megatron.training import get_args
 
@@ -255,19 +249,13 @@ def train_valid_test_datasets_provider(train_val_test_num_samples):
         vocab_size=vocab_size,
         image_token_id=getattr(args, "image_token_id", 248056),
         image_size=getattr(args, "image_size", 224),
-        image_size_h=getattr(args, "image_size_h", None),
-        image_size_w=getattr(args, "image_size_w", None),
-        num_images=getattr(args, "num_images", 1),
     )
 
-    train_ds = MockQwen35VLDataset(
-        num_samples=train_val_test_num_samples[0], split="train", **kwargs,
-    )
-    val_ds = MockQwen35VLDataset(
-        num_samples=train_val_test_num_samples[1], split="valid", **kwargs,
-    )
-    test_ds = MockQwen35VLDataset(
-        num_samples=train_val_test_num_samples[2], split="test", **kwargs,
-    )
+    if dataset_options:
+        kwargs.update(dataset_options)
+
+    train_ds = dataset_cls(num_samples=train_val_test_num_samples[0], split="train", **kwargs)
+    val_ds = dataset_cls(num_samples=train_val_test_num_samples[1], split="valid", **kwargs)
+    test_ds = dataset_cls(num_samples=train_val_test_num_samples[2], split="test", **kwargs)
 
     return train_ds, val_ds, test_ds

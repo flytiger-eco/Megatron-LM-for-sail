@@ -26,7 +26,6 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from examples.multimodal_dev.vision_options import decode_fixed_vision_frames
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.models.common.vision_module.vision_module import VisionModule
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -319,6 +318,7 @@ class Qwen35VLVisionEncoder(VisionModule):
         # --- Transformer blocks ---
         if transformer_layer_spec is None:
             from examples.multimodal_dev.models.qwen35_vl.specs import get_qwen35_vl_vision_spec
+
             transformer_layer_spec = get_qwen35_vl_vision_spec()
 
         self.decoder = TransformerBlock(
@@ -361,14 +361,15 @@ class Qwen35VLVisionEncoder(VisionModule):
         grid_ws = [int(row[2]) for row in grid_thw_list]
         device = self.pos_embed.weight.device
         n = self.num_grid_per_side
+        interpolation_device = self._position_interpolation_device()
 
         idx_list: List[List[Tensor]] = [[] for _ in range(4)]
         weight_list: List[List[Tensor]] = [[] for _ in range(4)]
 
         for t, h, w in grid_thw_list:
             t, h, w = int(t), int(h), int(w)
-            h_idxs = torch.linspace(0, n - 1, h, device=device)
-            w_idxs = torch.linspace(0, n - 1, w, device=device)
+            h_idxs = torch.linspace(0, n - 1, h, device=interpolation_device)
+            w_idxs = torch.linspace(0, n - 1, w, device=interpolation_device)
 
             h_floor = h_idxs.int()
             w_floor = w_idxs.int()
@@ -400,9 +401,11 @@ class Qwen35VLVisionEncoder(VisionModule):
 
         # Keep interpolation metadata on the device. Converting every patch
         # index and weight to Python lists serializes the full image grid on CPU.
-        idx_tensor = torch.stack([torch.cat(parts) for parts in idx_list]).long()
+        idx_tensor = torch.stack([torch.cat(parts) for parts in idx_list]).to(
+            device=device, dtype=torch.long
+        )
         weight_tensor = torch.stack([torch.cat(parts) for parts in weight_list]).to(
-            dtype=self.pos_embed.weight.dtype
+            device=device, dtype=self.pos_embed.weight.dtype
         )
         pos_embeds = (
             self.pos_embed(idx_tensor).to(device)
@@ -433,6 +436,10 @@ class Qwen35VLVisionEncoder(VisionModule):
             result.append(pe)
 
         return torch.cat(result)
+
+    def _position_interpolation_device(self):
+        """Use PyTorch's default device for position interpolation coordinates."""
+        return None
 
     # ---------------------------------------------------------------
     # 2D Vision RoPE
@@ -593,18 +600,14 @@ class Qwen35VLVisionEncoder(VisionModule):
             emb = torch.cat((rot_freqs, rot_freqs), dim=-1)
             rot_freqs = emb.unsqueeze(1).unsqueeze(1)
 
-        # 4. Transformer blocks with optional fixed-length vision attention.
-        decoded = decode_fixed_vision_frames(
-            self.decoder, self.config, hidden_states, rot_freqs, grid_thw
-        )
-        if decoded is None:
-            packed_seq_params = self._build_packed_seq_params(grid_thw)
-            decoded = self.decoder(
-                hidden_states=hidden_states.unsqueeze(1),
-                attention_mask=None,
-                rotary_pos_emb=rot_freqs,
-                packed_seq_params=packed_seq_params,
-            ).squeeze(1)
+        hidden_states = self._forward_vision_decoder(hidden_states, rot_freqs, grid_thw)
+        return self.merger(hidden_states)
 
-        # 5. Patch merger
-        return self.merger(decoded)
+    def _forward_vision_decoder(self, hidden_states, rotary_pos_emb, grid_thw):
+        """Apply the vision Transformer blocks to packed image frames."""
+        return self.decoder(
+            hidden_states=hidden_states.unsqueeze(1),
+            attention_mask=None,
+            rotary_pos_emb=rotary_pos_emb,
+            packed_seq_params=self._build_packed_seq_params(grid_thw),
+        ).squeeze(1)

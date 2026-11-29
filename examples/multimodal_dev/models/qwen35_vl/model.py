@@ -73,8 +73,6 @@ class Qwen35VLModel(MultimodalModel):
         pre_process: bool = True,
         post_process: bool = True,
         vp_stage: Optional[int] = None,
-        enable_vision_cp: bool = False,
-        disable_vision_encoder: bool = False,
     ):
         if position_embedding_type != "mrope":
             raise ValueError(
@@ -92,12 +90,12 @@ class Qwen35VLModel(MultimodalModel):
         self.spatial_merge_size = spatial_merge_size
 
         # Vision encoder lives on the first PP stage only.
-        if pre_process and not disable_vision_encoder:
+        if pre_process:
             vkw = dict(VISION_KWARGS)
             vkw["spatial_merge_size"] = spatial_merge_size
             vkw["out_hidden_size"] = language_config.hidden_size
 
-            vision_encoder = Qwen35VLVisionEncoder(
+            vision_encoder = self._build_vision_encoder(
                 config=vision_config,
                 transformer_layer_spec=vision_spec,
                 in_channels=vkw["in_channels"],
@@ -122,49 +120,17 @@ class Qwen35VLModel(MultimodalModel):
             rotary_percent=ROTARY_PERCENT,
             rotary_base=ROTARY_BASE,
             parallel_output=parallel_output,
-            share_embeddings_and_output_weights=(share_embeddings_and_output_weights),
+            share_embeddings_and_output_weights=(
+                share_embeddings_and_output_weights
+            ),
             pre_process=pre_process,
             post_process=post_process,
             vp_stage=vp_stage,
-            enable_vision_cp=enable_vision_cp,
-            spatial_merge_size=spatial_merge_size,
         )
 
-    def build_schedule_plan(
-        self,
-        input_ids: Tensor,
-        position_ids: Optional[Tensor],
-        attention_mask: Optional[Tensor],
-        labels: Optional[Tensor],
-        loss_mask: Optional[Tensor] = None,
-        padding_mask: Optional[Tensor] = None,
-        pixel_values: Optional[Tensor] = None,
-        image_grid_thw: Optional[Tensor] = None,
-        packed_seq_params=None,
-    ):
-        """Build the Hybrid plan for a fixed-length text-only microbatch."""
-        if (
-            self.vision_model is not None
-            or (pixel_values is not None and pixel_values.numel() > 0)
-            or (image_grid_thw is not None and image_grid_thw.numel() > 0)
-            or packed_seq_params is not None
-        ):
-            raise ValueError("Qwen3.5 EP overlap requires fixed-length text-only batches")
-        if labels is None:
-            raise ValueError("Qwen3.5 EP overlap requires training labels")
-        if position_ids is None:
-            position_ids = self.compute_position_ids(input_ids, image_grid_thw=image_grid_thw)
-        from examples.multimodal_dev.models.qwen35_vl.ep_overlap import Qwen35OverlapSchedulePlan
-
-        return Qwen35OverlapSchedulePlan(
-            self.language_model,
-            input_ids,
-            position_ids,
-            attention_mask,
-            labels=labels,
-            loss_mask=loss_mask,
-            padding_mask=padding_mask,
-        )
+    def _build_vision_encoder(self, **kwargs):
+        """Construct the encoder for the first pipeline stage."""
+        return Qwen35VLVisionEncoder(**kwargs)
 
     def compute_position_ids(
         self,

@@ -3,7 +3,6 @@
 """Forward step, TP broadcast, and loss for multimodal_dev training."""
 
 import math
-import os
 from functools import partial
 from itertools import accumulate
 from typing import Any, Dict, Iterator, Optional
@@ -199,27 +198,14 @@ def seqlen_alignment_factor(tp_size: int, cp_size: int, sequence_parallel: bool)
     return tp_size if sequence_parallel else 1
 
 
-def _concat_pixel_values(tensors):
-    """Borrow a singleton CPU sample; the following device transfer owns its copy.
-
-    A one-sample full-HD batch can otherwise copy about 100 MB on the main
-    thread before any GPU work is submitted. Multi-sample batches still concatenate.
-    """
-    if (
-        len(tensors) == 1
-        and tensors[0].is_contiguous()
-        and os.getenv("MEGATRON_SKIP_SINGLETON_PIXEL_CAT") == "1"
-    ):
-        return tensors[0]
-    return torch.concat(tensors)
-
-
 def pack_or_pad_batch(
     batch: Optional[list[Dict[str, Any]]],
     use_packed_sequence: bool = False,
     seq_length: Optional[int] = None,
     device="cuda",
     include_pixel_values: bool = True,
+    *,
+    concat_pixel_values=torch.concat,
 ) -> Dict[str, Any]:
     """Pack or pad a ``[B, S]`` batch into ``[1, T]`` THD or ``[B, S]`` BSHD.
 
@@ -296,7 +282,7 @@ def pack_or_pad_batch(
             packed_batch["loss_mask"] = torch.concat(loss_mask_list, dim=0).unsqueeze(0)
             packed_batch["padding_mask"] = padding_mask_thd.unsqueeze(0)
             if include_pixel_values:
-                packed_batch["pixel_values"] = _concat_pixel_values(pixel_values_list)
+                packed_batch["pixel_values"] = concat_pixel_values(pixel_values_list)
             packed_batch["image_grid_thw"] = torch.concat(image_grid_thw_list)
             # cu_seqlens / cu_seqlens_padded need to reach non-source TP ranks
             # so each rank can build an identical PackedSeqParams.
@@ -378,7 +364,7 @@ def pack_or_pad_batch(
             positions = torch.arange(target_seqlens).unsqueeze(0)
             padded_batch["padding_mask"] = positions >= torch.tensor(real_seqlens).unsqueeze(1)
         if include_pixel_values:
-            padded_batch["pixel_values"] = _concat_pixel_values([x["pixel_values"] for x in batch])
+            padded_batch["pixel_values"] = concat_pixel_values([x["pixel_values"] for x in batch])
         padded_batch["image_grid_thw"] = torch.concat([x["image_grid_thw"] for x in batch])
 
     return broadcast_data_batch(padded_batch, device=device)
@@ -389,7 +375,12 @@ def pack_or_pad_batch(
 # -------------------------------------------------------------------
 
 
-def get_batch(data_iterator: Iterator[list[Dict[str, Any]]], vp_stage: Optional[int] = None):
+def get_batch(
+    data_iterator: Iterator[list[Dict[str, Any]]],
+    vp_stage: Optional[int] = None,
+    *,
+    concat_pixel_values=torch.concat,
+):
     """Get a batch from *data_iterator* and broadcast across TP ranks."""
     device = "cuda"
     args = get_args()
@@ -420,6 +411,7 @@ def get_batch(data_iterator: Iterator[list[Dict[str, Any]]], vp_stage: Optional[
         args.seq_length,
         device=device,
         include_pixel_values=include_pixel_values,
+        concat_pixel_values=concat_pixel_values,
     )
 
     # Fix shapes produced by default_collate.
@@ -501,10 +493,11 @@ def record_vision_model_flops(args, model, batch):
     )
 
 
-def forward_step(data_iterator, model, return_schedule_plan=False):
+def forward_step(data_iterator, model, return_schedule_plan=False, *, get_batch_fn=None):
     """Forward step for multimodal_dev training."""
     vp_stage = get_attr_wrapped_model(model, "vp_stage")
-    batch = get_batch(data_iterator, vp_stage=vp_stage)
+    batch_provider = get_batch if get_batch_fn is None else get_batch_fn
+    batch = batch_provider(data_iterator, vp_stage=vp_stage)
 
     args = get_args()
     record_vision_model_flops(args, model, batch)

@@ -6,10 +6,7 @@ Encapsulates all Qwen3.5-VL-specific logic needed by ``pretrain_multimodal.py``
 so that the training entry point remains model-agnostic.
 """
 
-from dataclasses import replace
-
 from examples.multimodal_dev.models.qwen35_vl.configuration import MROPE_SECTION, VISION_KWARGS
-from megatron.core.transformer.enums import CudaGraphModule
 
 
 def post_language_config(language_config, args):
@@ -66,6 +63,9 @@ def build_model(
     vision_config,
     pre_process: bool = True,
     post_process: bool = True,
+    *,
+    model_cls=None,
+    stack_spec=None,
     **kwargs,
 ):
     """Build a complete Qwen3.5-VL model instance.
@@ -80,6 +80,8 @@ def build_model(
         vision_config: ``TransformerConfig`` for the vision encoder.
         pre_process: First PP stage flag — vision encoder + embedding live here.
         post_process: Last PP stage flag — output projection + loss live here.
+        model_cls: Optional constructor with the Qwen35VLModel interface.
+        stack_spec: Optional decoder stack ModuleSpec.
         **kwargs: Extra keyword arguments (e.g. ``vp_stage``).
 
     Returns:
@@ -110,25 +112,6 @@ def build_model(
     from examples.multimodal_dev.models.qwen35_vl.model import Qwen35VLModel
     from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 
-    if language_config.cuda_graph_impl == "transformer_engine" and (
-        not language_config.cuda_graph_modules
-        or CudaGraphModule.attn in language_config.cuda_graph_modules
-    ):
-        from examples.multimodal_dev.models.qwen35_vl.graph_attention import (
-            Qwen35GraphAttentionLayer,
-        )
-
-        submodules = hybrid_stack_spec.submodules
-        attention_layer = replace(submodules.attention_layer, module=Qwen35GraphAttentionLayer)
-        hybrid_stack_spec = replace(
-            hybrid_stack_spec, submodules=replace(submodules, attention_layer=attention_layer)
-        )
-
-    if language_config.overlap_moe_expert_parallel_comm:
-        from examples.multimodal_dev.models.qwen35_vl.ep_overlap import get_ep_overlap_stack_spec
-
-        hybrid_stack_spec = get_ep_overlap_stack_spec(hybrid_stack_spec)
-
     # When --untie-embeddings-and-output-weights is NOT passed, Megatron
     # defaults to tied embeddings (share_embeddings_and_output_weights=True).
     # The 0.8B variant uses tied embeddings, while larger variants untie them.
@@ -144,9 +127,10 @@ def build_model(
 
         vocab_size = get_run_config().tokenizer.padded_vocab_size
 
-    return Qwen35VLModel(
+    build = Qwen35VLModel if model_cls is None else model_cls
+    return build(
         language_config=language_config,
-        hybrid_stack_spec=hybrid_stack_spec,
+        hybrid_stack_spec=hybrid_stack_spec if stack_spec is None else stack_spec,
         hybrid_layer_pattern=hybrid_layer_pattern,
         vision_config=vision_config,
         vocab_size=vocab_size,
@@ -158,6 +142,4 @@ def build_model(
         pre_process=pre_process,
         post_process=post_process,
         vp_stage=vp_stage,
-        enable_vision_cp=getattr(args, "enable_vision_cp", False),
-        disable_vision_encoder=getattr(args, "disable_vision_encoder", False),
     )

@@ -6,8 +6,6 @@ The language decoder uses the standard HybridModel stack spec; its concrete
 GatedDeltaNet / attention / MLP ordering is defined by ``hybrid_layer_pattern``.
 """
 
-import os
-
 from examples.multimodal_dev.models.base import _NO_CP_GROUP
 from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_transformer_engine_spec
 from megatron.core.transformer.attention import SelfAttention
@@ -86,45 +84,6 @@ def _apply_rope_fp32(
                 fp32_compute=True,
             )
 
-    # Fixed-length vision attention uses SBHD. Keep the same FP32 rotary
-    # arithmetic as the cast-based fallback, without materializing FP32 Q/K
-    # activations and their backward casts.
-    if (
-        cu_seqlens is None
-        and getattr(config, "apply_rope_fusion", False)
-        and getattr(config, "mrope_section", None) is not None
-        and getattr(config, "rotary_interleaved", False) is False
-        and getattr(config, "multi_latent_attention", False) is False
-        and not inverse
-        and not mla_output_remove_interleaving
-        and mla_rotary_interleaved is False
-        and mscale == 1.0
-        and t.dim() == 4
-        and freqs.dim() == 4
-        and freqs.shape[0] == 3
-        and rope_utils.fused_apply_mrope is not None
-        and rope_utils.get_fused_mrope_unavailable_reason is not None
-    ):
-        reason = rope_utils.get_fused_mrope_unavailable_reason(t, freqs, config.rotary_interleaved)
-        if reason is None:
-            if (
-                t.shape[-1] == 2 * freqs.shape[-1]
-                and os.getenv("MEGATRON_VISION_ROPE_TILED") == "1"
-            ):
-                from megatron.core.fusions.vision_mrope_tiled import fused_apply_tiled_vision_mrope
-
-                return fused_apply_tiled_vision_mrope(
-                    t, freqs, config.mrope_section, interleaved_mrope=config.mrope_interleaved
-                )
-            return rope_utils.fused_apply_mrope(
-                t,
-                freqs,
-                config.mrope_section,
-                interleaved_mrope=config.mrope_interleaved,
-                rotary_interleaved=config.rotary_interleaved,
-                fp32_compute=True,
-            )
-
     t_fp32 = t.float()
     out = apply_rotary_pos_emb(
         t_fp32,
@@ -190,6 +149,8 @@ class Qwen35VLVisionSelfAttention(SelfAttention):
     while keeping the change local to this class.
     """
 
+    rotary_apply = staticmethod(_apply_rope_fp32_no_cp)
+
     def forward(self, *args, **kwargs):
         import megatron.core.transformer.attention as _attn_mod
 
@@ -201,7 +162,7 @@ class Qwen35VLVisionSelfAttention(SelfAttention):
         # Save/restore of a module global: exception-safe and reentrancy-safe, but not
         # thread-safe — concurrent forwards from separate Python threads would race.
         _orig = _attn_mod.apply_rotary_pos_emb
-        _attn_mod.apply_rotary_pos_emb = _apply_rope_fp32_no_cp
+        _attn_mod.apply_rotary_pos_emb = self.rotary_apply
         try:
             return super().forward(*args, **kwargs)
         finally:

@@ -125,16 +125,12 @@ class MultimodalModel(MegatronModule):
         pre_process: bool = True,
         post_process: bool = True,
         vp_stage: Optional[int] = None,
-        enable_vision_cp: bool = False,
-        spatial_merge_size: int = 2,
     ):
         super().__init__(config=language_config)
 
         self.image_token_id = image_token_id
         self.pre_process = pre_process
         self.vp_stage = vp_stage
-        self.enable_vision_cp = enable_vision_cp
-        self.spatial_merge_size = spatial_merge_size
         # ``post_process`` is deliberately not stored: nothing reads it off this
         # wrapper, and ``get_attr_wrapped_model(model, 'post_process', ...)``
         # (schedules.clear_embedding_activation_buffer) must keep resolving to
@@ -162,16 +158,6 @@ class MultimodalModel(MegatronModule):
             rotary_base=rotary_base,
         )
 
-    @property
-    def decoder(self):
-        """Expose the language decoder block.
-
-        TE CUDA-graph discovery resolves ``get_attr_wrapped_model(model,
-        'decoder')`` before it unwraps ``language_model``, so a wrapper without
-        this property reports zero graphable layers and silently skips capture.
-        """
-        return self.language_model.decoder
-
     def shared_embedding_or_output_weight(self):
         """Surface the wrapped language model's shared embedding / output
         weight to the PP grad-finalize step (mirrors the LLaVA wrapper).
@@ -188,24 +174,8 @@ class MultimodalModel(MegatronModule):
         assert len(input_tensor) == 1
         self.language_model.set_input_tensor(input_tensor[0])
 
-    def _run_vision_encoder(
-        self, pixel_values: Tensor, image_grid_thw: Optional[Tensor]
-    ) -> Optional[Tensor]:
-        """Encode local images, optionally distributing the work across CP ranks."""
-
-        if pixel_values is None or pixel_values.numel() == 0:
-            return None
-        if self.enable_vision_cp:
-            from examples.multimodal_dev.vision_options import encode_vision_over_cp
-
-            return encode_vision_over_cp(
-                self.vision_model,
-                pixel_values,
-                image_grid_thw,
-                self.language_model.pg_collection.cp,
-                self.spatial_merge_size,
-                self.config.hidden_size,
-            )
+    def _run_vision_encoder(self, pixel_values: Tensor, image_grid_thw: Optional[Tensor]):
+        """Run the local vision model for a batch with pixels."""
         return self.vision_model(pixel_values, image_grid_thw)
 
     def _scatter_vision_embeddings(
@@ -416,7 +386,7 @@ class MultimodalModel(MegatronModule):
 
         if self.pre_process:
             vision_embeddings = None
-            if self.vision_model is not None:
+            if self.vision_model is not None and pixel_values is not None:
                 vision_embeddings = self._run_vision_encoder(pixel_values, image_grid_thw)
 
             if decoder_input is None and self.language_model is not None:

@@ -27,8 +27,6 @@ import importlib
 import os
 import sys
 
-import torch
-
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 from examples.multimodal_dev.arguments import add_multimodal_args
@@ -42,7 +40,9 @@ from megatron.training.training import validate_vision_flops_metadata
 from megatron.training.utils import start_memory_history_recording
 
 
-def model_provider(pre_process: bool = True, post_process: bool = True, **kwargs):
+def model_provider(
+    pre_process: bool = True, post_process: bool = True, *, model_registry=None, **kwargs
+):
     """Build a multimodal model from ``--model-arch``.
 
     The language ``TransformerConfig`` is built from CLI args so that
@@ -53,14 +53,17 @@ def model_provider(pre_process: bool = True, post_process: bool = True, **kwargs
     args = get_args()
     model_arch = getattr(args, "model_arch", "qwen35_vl")
 
-    from examples.multimodal_dev.models import MODEL_REGISTRY
+    if model_registry is None:
+        from examples.multimodal_dev.models import MODEL_REGISTRY
 
-    if model_arch not in MODEL_REGISTRY:
+        model_registry = MODEL_REGISTRY
+
+    if model_arch not in model_registry:
         raise ValueError(
-            f"Unknown model arch '{model_arch}'. " f"Available: {list(MODEL_REGISTRY.keys())}"
+            f"Unknown model arch '{model_arch}'. " f"Available: {list(model_registry)}"
         )
 
-    registry = MODEL_REGISTRY[model_arch]
+    registry = model_registry[model_arch]
 
     # --- language config (generic + model-specific post-processing) ---
     language_config = core_transformer_config_from_args(args)
@@ -92,14 +95,6 @@ def model_provider(pre_process: bool = True, post_process: bool = True, **kwargs
     vision_config.bf16 = language_config.bf16
     vision_config.fp16 = language_config.fp16
     vision_config.apply_rope_fusion = language_config.apply_rope_fusion
-
-    offload_layers = getattr(args, "vision_offload_num_layers", 0)
-    if offload_layers and not getattr(args, "disable_vision_encoder", False):
-        from examples.multimodal_dev.vision_options import configure_vision_offload
-
-        configure_vision_offload(
-            vision_config, offload_layers, recompute_vision=getattr(args, "recompute_vision", False)
-        )
 
     if getattr(args, "recompute_vision", False):
         vision_config.recompute_granularity = "full"
@@ -139,7 +134,7 @@ def _resolve_provider_fn(provider_fn):
     return provider_fn
 
 
-def datasets_provider(train_val_test_num_samples, vp_stage=None):
+def datasets_provider(train_val_test_num_samples, vp_stage=None, *, model_registry=None):
     """Dataset provider dispatcher.
 
     Routes to the dataset factory registered for the current
@@ -152,14 +147,17 @@ def datasets_provider(train_val_test_num_samples, vp_stage=None):
     model_arch = getattr(args, "model_arch", "qwen35_vl")
     provider = getattr(args, "dataset_provider", "mock")
 
-    from examples.multimodal_dev.models import MODEL_REGISTRY
+    if model_registry is None:
+        from examples.multimodal_dev.models import MODEL_REGISTRY
 
-    if model_arch not in MODEL_REGISTRY:
+        model_registry = MODEL_REGISTRY
+
+    if model_arch not in model_registry:
         raise ValueError(
-            f"Unknown model arch '{model_arch}'. " f"Available: {list(MODEL_REGISTRY.keys())}"
+            f"Unknown model arch '{model_arch}'. " f"Available: {list(model_registry)}"
         )
 
-    registry = MODEL_REGISTRY[model_arch]
+    registry = model_registry[model_arch]
     available = registry.get("dataset_providers", {})
 
     if provider not in available:
@@ -172,18 +170,10 @@ def datasets_provider(train_val_test_num_samples, vp_stage=None):
     return provider_fn(train_val_test_num_samples)
 
 
-def _add_recipe_multimodal_args(parser):
-    from examples.multimodal_dev.vision_options import add_recipe_vision_args
-
-    return add_recipe_vision_args(add_multimodal_args(parser))
-
-
 if __name__ == "__main__":
     datasets_provider.is_distributed = True
 
-    args = parse_and_validate_args(
-        extra_args_provider=_add_recipe_multimodal_args, args_defaults={}
-    )
+    args = parse_and_validate_args(extra_args_provider=add_multimodal_args, args_defaults={})
     if args.pipeline_model_parallel_size > 1 and not args.use_packed_sequence:
         # The BSHD collate pads to --seq-length and rounds *up* to the CP/SP
         # alignment factor, while the pipeline scheduler sizes its static P2P
@@ -214,15 +204,3 @@ if __name__ == "__main__":
         forward_step,
         model_provider=model_provider,
     )
-    if torch.distributed.is_initialized():
-        torch.cuda.synchronize()
-        torch.distributed.destroy_process_group()
-    if getattr(args, "use_megatron_fsdp", False):
-        # Megatron-FSDP frees its flat parameter buffers at interpreter exit
-        # while async all-gathers may still reference them, aborting the process
-        # with "double free or corruption" *after* a successful run. Bypass
-        # interpreter finalization so the job exits 0 and CI can trust the exit
-        # code. Training already completed above, so nothing is lost.
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(0)
