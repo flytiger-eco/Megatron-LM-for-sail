@@ -137,12 +137,29 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
 
     def _forward_attention(self, *args, **kwargs):
         """Observe the whole-layer mask for both normal and EP-overlap warmup calls."""
-        if (
-            self.config.cuda_graph_impl == "transformer_engine"
-            and self._te_cuda_graph_padding_mask_shape_seen is None
-        ):
+        if self.config.cuda_graph_impl != "transformer_engine":
+            return super()._forward_attention(*args, **kwargs)
+
+        capture_rotary = (
+            self.config.mrope_section is not None
+            and getattr(self.self_attention, "uses_attention_mask", True)
+            and (
+                not self.config.cuda_graph_modules
+                or CudaGraphModule.attn in self.config.cuda_graph_modules
+            )
+        )
+        if self._te_cuda_graph_padding_mask_shape_seen is None or capture_rotary:
             inputs = signature(super()._forward_attention).bind(*args, **kwargs)
             self._te_cuda_graph_record_padding_mask_shape(inputs.arguments.get("padding_mask"))
+            rotary = inputs.arguments.get("rotary_pos_emb")
+            if capture_rotary and isinstance(rotary, torch.Tensor):
+                # Record the actual runtime layout, including raw vs expanded
+                # frequencies and CP slicing. Retain metadata, not activations.
+                spec = (tuple(rotary.shape), rotary.dtype, rotary.device)
+                previous = getattr(self, "_te_mrope_input_spec", None)
+                if previous is not None and previous != spec:
+                    raise RuntimeError("mRoPE shape/dtype changed; recapture the TE CUDA graph")
+                self._te_mrope_input_spec = spec
         return super()._forward_attention(*args, **kwargs)
 
     def _te_cuda_graph_record_padding_mask_shape(self, padding_mask):
@@ -171,6 +188,21 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             not self.config.cuda_graph_modules
             or CudaGraphModule.attn in self.config.cuda_graph_modules
         )
+        rotary_spec = getattr(self, "_te_mrope_input_spec", None)
+        if (
+            attn_in_graph
+            and self.config.mrope_section is not None
+            and getattr(self.self_attention, "uses_attention_mask", True)
+            and rotary_spec is None
+        ):
+            raise RuntimeError(
+                "mRoPE attention capture requires an eager warmup with rotary_pos_emb; "
+                "set CUDA graph warmup steps > 0 or disable attention capture"
+            )
+        if attn_in_graph and rotary_spec is not None:
+            shape, dtype, rotary_device = rotary_spec
+            # TE copies each microbatch's dynamic mRoPE into this graph input.
+            static_inputs["rotary_pos_emb"] = torch.zeros(shape, dtype=dtype, device=rotary_device)
         # Linear-attention variants (e.g. GatedDeltaNet) sit in the self_attention slot but
         # accept `attention_mask` only for signature compatibility and never read it, and
         # they have no `attn_mask_type`. Building a mask for them costs a persistent
@@ -316,6 +348,19 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         self, hidden_states: Tensor, *, padding_mask: Optional[Tensor] = None, **kwargs
     ):
         """Adapt padding and attention masks, then prepare tensor inputs for TE."""
+        rotary_spec = getattr(self, "_te_mrope_input_spec", None)
+        if rotary_spec is not None and (
+            not self.config.cuda_graph_modules
+            or CudaGraphModule.attn in self.config.cuda_graph_modules
+        ):
+            rotary = kwargs.get("rotary_pos_emb")
+            if (
+                not isinstance(rotary, torch.Tensor)
+                or (tuple(rotary.shape), rotary.dtype, rotary.device) != rotary_spec
+            ):
+                raise RuntimeError(
+                    "mRoPE replay input differs from capture; recapture the TE CUDA graph"
+                )
         # Validation is Python control flow for eager forward/capture. Eager attention
         # has already consumed this flag when it runs outside the captured scope.
         kwargs.pop("strict_runtime_validation", None)
