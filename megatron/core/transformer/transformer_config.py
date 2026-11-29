@@ -3961,6 +3961,8 @@ class TransformerConfig(ModelParallelConfig):
             or self.moe_flex_dispatcher_backend != "deepep"
         ):
             raise ValueError("DeepEP autotune requires MoE with the legacy DeepEP flex dispatcher")
+        if self.moe_deepep_autotune and self.fp16:
+            raise ValueError("DeepEP autotune requires BF16 activations and does not support FP16")
 
         # moe_deepep_num_sms / moe_hybridep_num_sms are deprecated and unified into
         # moe_flex_dispatcher_num_sms. If either is set, route it (an explicit

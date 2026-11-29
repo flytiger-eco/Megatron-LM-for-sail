@@ -2237,6 +2237,19 @@ class TestMoEModules:
         )
         assert not config.moe_deepep_autotune
 
+    def test_deepep_autotune_rejects_fp16_before_dispatch(self):
+        """Reject the unsupported precision before initializing any DeepEP buffers."""
+        with pytest.raises(ValueError, match="DeepEP autotune requires BF16"):
+            _moe_config(
+                moe_token_dispatcher_type="flex",
+                moe_flex_dispatcher_backend="deepep",
+                moe_deepep_autotune=True,
+                deterministic_mode=False,
+                bf16=False,
+                fp16=True,
+                params_dtype=torch.float16,
+            )
+
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])
     def test_moe_layer_replay_topk_idx_replays(self, recompute):
         """Routing replay through ``MoELayer.forward(replay_topk_idx=...)``, which chunked MLPs
