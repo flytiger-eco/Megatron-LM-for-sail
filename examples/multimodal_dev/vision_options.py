@@ -75,3 +75,89 @@ def configure_vision_offload(vision_config, offload_layers, *, recompute_vision)
     vision_config.cpu_offloading_num_layers = offload_layers
     vision_config.cpu_offloading_activations = True
     vision_config.cpu_offloading_weights = False
+
+
+def add_recipe_vision_args(parser):
+    """Register the standalone recipe's optional vision and mock-data flags."""
+    group = parser.add_argument_group("Recipe vision options")
+    group.add_argument(
+        "--image-size-w",
+        type=int,
+        default=None,
+        help=(
+            "Mock image width in pixels. Overrides --image-size for width; "
+            "aspect ratio need not be square."
+        ),
+    )
+    group.add_argument(
+        "--image-size-h",
+        type=int,
+        default=None,
+        help=(
+            "Mock image height in pixels. Overrides --image-size for height; "
+            "aspect ratio need not be square."
+        ),
+    )
+    group.add_argument(
+        "--num-images",
+        type=int,
+        default=1,
+        help=(
+            "Images per mock sample. 0 produces a text-only sample, which "
+            "exercises the pure-language path."
+        ),
+    )
+    group.add_argument(
+        "--vision-offload-num-layers",
+        type=int,
+        default=0,
+        help="Number of vision layers whose activations are offloaded to CPU.",
+    )
+    group.add_argument(
+        "--disable-vision-encoder",
+        action="store_true",
+        default=False,
+        help=(
+            "Do not build the vision encoder. Use for text-only training. "
+            "Required with Megatron-FSDP when no sample carries an image: an "
+            "unused FSDP unit never receives gradients and the job hangs."
+        ),
+    )
+    group.add_argument(
+        "--enable-vision-cp",
+        action="store_true",
+        default=False,
+        help=(
+            "Split the images in a batch across context-parallel ranks and "
+            "all-gather the encoder outputs. Without this flag every CP rank "
+            "runs the vision encoder on the full batch redundantly."
+        ),
+    )
+    return parser
+
+def decode_fixed_vision_frames(decoder, config, hidden_states, rotary, grid_thw):
+    """Decode uniform vision frames with SBHD attention when requested."""
+    if (
+        os.getenv("MEGATRON_VISION_FIXED_LENGTH_ATTENTION") != "1"
+        or config.fused_single_qkv_rope
+        or len(grid_thw) == 0
+        or not bool(torch.all(grid_thw[:, 1:] == grid_thw[0, 1:]))
+    ):
+        return None
+
+    # Compare both spatial axes before batching. Equal areas can have
+    # different positions in the 2D RoPE table.
+    tokens_per_frame = int((grid_thw[0, 1] * grid_thw[0, 2]).item())
+    num_frames = int(grid_thw[:, 0].sum().item())
+    hidden_states = hidden_states.reshape(num_frames, tokens_per_frame, -1).transpose(0, 1)
+    if getattr(config, "mrope_section", None) is not None:
+        rotary = rotary[:, :, :tokens_per_frame].expand(-1, num_frames, -1, -1).contiguous()
+    else:
+        rotary = rotary[:tokens_per_frame]
+    hidden_states = decoder(
+        hidden_states=hidden_states,
+        attention_mask=None,
+        rotary_pos_emb=rotary,
+        packed_seq_params=None,
+    )
+    return hidden_states.transpose(0, 1).reshape(-1, hidden_states.size(-1))

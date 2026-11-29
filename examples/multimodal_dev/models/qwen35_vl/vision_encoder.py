@@ -20,13 +20,13 @@ Key design choices:
     processor) so the merger's simple reshape is correct.
 """
 
-import os
 from typing import List, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from examples.multimodal_dev.vision_options import decode_fixed_vision_frames
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.models.common.vision_module.vision_module import VisionModule
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -593,40 +593,18 @@ class Qwen35VLVisionEncoder(VisionModule):
             emb = torch.cat((rot_freqs, rot_freqs), dim=-1)
             rot_freqs = emb.unsqueeze(1).unsqueeze(1)
 
-        # Uniform image frames can use the same batched attention path as
-        # Bridge. Compare both spatial axes: equal areas can have different
-        # RoPE coordinates. Variable geometry keeps the packed THD path.
-        use_fixed_length = (
-            os.getenv("MEGATRON_VISION_FIXED_LENGTH_ATTENTION", "0") == "1"
-            and not self.config.fused_single_qkv_rope
-            and len(grid_thw) > 0
-            and bool(torch.all(grid_thw[:, 1:] == grid_thw[0, 1:]))
+        # 4. Transformer blocks with optional fixed-length vision attention.
+        decoded = decode_fixed_vision_frames(
+            self.decoder, self.config, hidden_states, rot_freqs, grid_thw
         )
-        if use_fixed_length:
-            tokens_per_frame = int((grid_thw[0, 1] * grid_thw[0, 2]).item())
-            num_frames = int(grid_thw[:, 0].sum().item())
-            hidden_states = hidden_states.reshape(num_frames, tokens_per_frame, -1).transpose(0, 1)
-            if getattr(self.config, "mrope_section", None) is not None:
-                # Raw mRoPE is [3, batch, sequence, rotary_dim / 2].
-                rot_freqs = (
-                    rot_freqs[:, :, :tokens_per_frame].expand(-1, num_frames, -1, -1).contiguous()
-                )
-            else:
-                rot_freqs = rot_freqs[:tokens_per_frame]
-            packed_seq_params = None
-        else:
+        if decoded is None:
             packed_seq_params = self._build_packed_seq_params(grid_thw)
-            hidden_states = hidden_states.unsqueeze(1)
-        hidden_states = self.decoder(
-            hidden_states=hidden_states,
-            attention_mask=None,
-            rotary_pos_emb=rot_freqs,
-            packed_seq_params=packed_seq_params,
-        )
-        if use_fixed_length:
-            hidden_states = hidden_states.transpose(0, 1).reshape(-1, hidden_states.size(-1))
-        else:
-            hidden_states = hidden_states.squeeze(1)
+            decoded = self.decoder(
+                hidden_states=hidden_states.unsqueeze(1),
+                attention_mask=None,
+                rotary_pos_emb=rot_freqs,
+                packed_seq_params=packed_seq_params,
+            ).squeeze(1)
 
         # 5. Patch merger
-        return self.merger(hidden_states)
+        return self.merger(decoded)

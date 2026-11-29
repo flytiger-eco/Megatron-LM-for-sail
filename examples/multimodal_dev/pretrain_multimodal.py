@@ -172,10 +172,18 @@ def datasets_provider(train_val_test_num_samples, vp_stage=None):
     return provider_fn(train_val_test_num_samples)
 
 
+def _add_recipe_multimodal_args(parser):
+    from examples.multimodal_dev.vision_options import add_recipe_vision_args
+
+    return add_recipe_vision_args(add_multimodal_args(parser))
+
+
 if __name__ == "__main__":
     datasets_provider.is_distributed = True
 
-    args = parse_and_validate_args(extra_args_provider=add_multimodal_args, args_defaults={})
+    args = parse_and_validate_args(
+        extra_args_provider=_add_recipe_multimodal_args, args_defaults={}
+    )
     if args.pipeline_model_parallel_size > 1 and not args.use_packed_sequence:
         # The BSHD collate pads to --seq-length and rounds *up* to the CP/SP
         # alignment factor, while the pipeline scheduler sizes its static P2P

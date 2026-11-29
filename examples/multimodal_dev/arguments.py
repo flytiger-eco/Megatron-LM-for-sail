@@ -40,33 +40,6 @@ def add_multimodal_args(parser):
         help="Image size (height and width) for mock data",
     )
     group.add_argument(
-        "--image-size-w",
-        type=int,
-        default=None,
-        help=(
-            "Mock image width in pixels. Overrides --image-size for width; "
-            "aspect ratio need not be square."
-        ),
-    )
-    group.add_argument(
-        "--image-size-h",
-        type=int,
-        default=None,
-        help=(
-            "Mock image height in pixels. Overrides --image-size for height; "
-            "aspect ratio need not be square."
-        ),
-    )
-    group.add_argument(
-        "--num-images",
-        type=int,
-        default=1,
-        help=(
-            "Images per mock sample. 0 produces a text-only sample, which "
-            "exercises the pure-language path."
-        ),
-    )
-    group.add_argument(
         "--total-seq-length",
         type=int,
         default=1024,
@@ -88,12 +61,6 @@ def add_multimodal_args(parser):
         ),
     )
     group.add_argument(
-        "--vision-offload-num-layers",
-        type=int,
-        default=0,
-        help="Number of vision layers whose activations are offloaded to CPU.",
-    )
-    group.add_argument(
         "--hf-processor-path",
         type=str,
         default=None,
@@ -110,26 +77,6 @@ def add_multimodal_args(parser):
             "Enable full activation recomputation for vision encoder layers. "
             "Uses uniform method and recomputes every layer. "
             "Independent of the decoder --recompute-* flags."
-        ),
-    )
-    group.add_argument(
-        "--disable-vision-encoder",
-        action="store_true",
-        default=False,
-        help=(
-            "Do not build the vision encoder. Use for text-only training. "
-            "Required with Megatron-FSDP when no sample carries an image: an "
-            "unused FSDP unit never receives gradients and the job hangs."
-        ),
-    )
-    group.add_argument(
-        "--enable-vision-cp",
-        action="store_true",
-        default=False,
-        help=(
-            "Split the images in a batch across context-parallel ranks and "
-            "all-gather the encoder outputs. Without this flag every CP rank "
-            "runs the vision encoder on the full batch redundantly."
         ),
     )
     group.add_argument(
