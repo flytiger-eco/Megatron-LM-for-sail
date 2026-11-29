@@ -6,6 +6,8 @@ The language decoder uses the standard HybridModel stack spec; its concrete
 GatedDeltaNet / attention / MLP ordering is defined by ``hybrid_layer_pattern``.
 """
 
+import os
+
 from examples.multimodal_dev.models.base import _NO_CP_GROUP
 from megatron.core.models.vision.vit_layer_specs import get_vit_layer_with_transformer_engine_spec
 from megatron.core.transformer.attention import SelfAttention
@@ -105,6 +107,15 @@ def _apply_rope_fp32(
     ):
         reason = rope_utils.get_fused_mrope_unavailable_reason(t, freqs, config.rotary_interleaved)
         if reason is None:
+            if (
+                t.shape[-1] == 2 * freqs.shape[-1]
+                and os.getenv("MEGATRON_VISION_ROPE_TILED") == "1"
+            ):
+                from megatron.core.fusions.vision_mrope_tiled import fused_apply_tiled_vision_mrope
+
+                return fused_apply_tiled_vision_mrope(
+                    t, freqs, config.mrope_section, interleaved_mrope=config.mrope_interleaved
+                )
             return rope_utils.fused_apply_mrope(
                 t,
                 freqs,

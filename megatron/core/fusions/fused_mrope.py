@@ -10,7 +10,6 @@ stride-3 interleaved mRoPE layouts.
 
 from __future__ import annotations
 
-import os
 from typing import List, Optional
 from unittest.mock import MagicMock
 
@@ -580,27 +579,6 @@ def _launch_fused_mrope(
     block_half = _smallest_power_of_2_at_least(half_rotary_dim)
     pass_dim = head_dim - (2 * half_rotary_dim)
     block_pass = _smallest_power_of_2_at_least(max(pass_dim, 1))
-
-    # Opt in from the dense PPU recipes only. Partial language RoPE, THD,
-    # non-FP32 arithmetic and interleaved rotary pairs keep the generic path.
-    if (
-        fp32_compute
-        and pass_dim == 0
-        and not rotary_interleaved
-        and os.getenv("MEGATRON_VISION_ROPE_TILED") == "1"
-    ):
-        from megatron.core.fusions.vision_mrope_tiled import launch_tiled_vision_mrope
-
-        return launch_tiled_vision_mrope(
-            t,
-            freqs,
-            out,
-            (seq, batch, heads, half_rotary_dim),
-            (sec_t, sec_h, sec_w),
-            interleaved_mrope,
-            inverse,
-            block_half,
-        )
 
     grid = (seq, batch, heads)
     _fused_mrope_kernel[grid](
