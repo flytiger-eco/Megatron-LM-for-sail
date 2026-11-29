@@ -6,7 +6,10 @@ Encapsulates all Qwen3.5-VL-specific logic needed by ``pretrain_multimodal.py``
 so that the training entry point remains model-agnostic.
 """
 
+from dataclasses import replace
+
 from examples.multimodal_dev.models.qwen35_vl.configuration import MROPE_SECTION, VISION_KWARGS
+from megatron.core.transformer.enums import CudaGraphModule
 
 
 def post_language_config(language_config, args):
@@ -106,6 +109,20 @@ def build_model(
 
     from examples.multimodal_dev.models.qwen35_vl.model import Qwen35VLModel
     from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+
+    if language_config.cuda_graph_impl == "transformer_engine" and (
+        not language_config.cuda_graph_modules
+        or CudaGraphModule.attn in language_config.cuda_graph_modules
+    ):
+        from examples.multimodal_dev.models.qwen35_vl.graph_attention import (
+            Qwen35GraphAttentionLayer,
+        )
+
+        submodules = hybrid_stack_spec.submodules
+        attention_layer = replace(submodules.attention_layer, module=Qwen35GraphAttentionLayer)
+        hybrid_stack_spec = replace(
+            hybrid_stack_spec, submodules=replace(submodules, attention_layer=attention_layer)
+        )
 
     # When --untie-embeddings-and-output-weights is NOT passed, Megatron
     # defaults to tied embeddings (share_embeddings_and_output_weights=True).
