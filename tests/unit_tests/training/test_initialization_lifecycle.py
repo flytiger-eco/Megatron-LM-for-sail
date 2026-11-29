@@ -413,6 +413,75 @@ def test_parse_restores_checkpoint_args_before_validation_and_config(monkeypatch
     runtime.assert_not_called()
 
 
+@pytest.mark.parametrize("yaml_cfg", [None, "recipe.yaml"], ids=["cli", "yaml"])
+def test_args_policy_overrides_checkpoint_values_before_validation(
+    monkeypatch, isolated_globals, yaml_cfg
+):
+    from megatron.training import checkpointing, yaml_arguments
+
+    args = Namespace(
+        use_checkpoint_args=True,
+        yaml_cfg=yaml_cfg,
+        enable_experimental=False,
+        load="resume",
+        pretrained_checkpoint="pretrained",
+        non_persistent_ckpt_type=None,
+        padded_vocab_size=None,
+    )
+    events = []
+    monkeypatch.setattr(arguments, "parse_args", Mock(return_value=args))
+
+    def restore(received, load_arg="load"):
+        events.append(load_arg)
+        received.padded_vocab_size = 512
+
+    def policy(received):
+        assert received.padded_vocab_size == 512
+        received.padded_vocab_size = 1024
+        events.append("policy")
+
+    def validate(received, _defaults):
+        assert received.padded_vocab_size == 1024
+        events.append("validate")
+        return received
+
+    monkeypatch.setattr(checkpointing, "load_args_from_checkpoint", restore)
+    cli_validation = Mock(side_effect=validate)
+    yaml_validation = Mock(side_effect=validate)
+    monkeypatch.setattr(arguments, "validate_args", cli_validation)
+    monkeypatch.setattr(yaml_arguments, "validate_yaml", yaml_validation)
+    runtime = Mock()
+    monkeypatch.setattr(global_vars, "initialize_runtime_services", runtime)
+
+    assert arguments.parse_and_validate_args(args_policy=policy) is args
+    assert events == ["pretrained_checkpoint", "load", "policy", "validate"]
+    assert global_vars.get_args().padded_vocab_size == 1024
+    assert (cli_validation.call_count, yaml_validation.call_count) == (
+        (1, 0) if yaml_cfg is None else (0, 1)
+    )
+    runtime.assert_not_called()
+
+
+def test_args_policy_error_leaves_global_arguments_and_runtime_uninitialized(
+    monkeypatch, isolated_globals
+):
+    args = Namespace(use_checkpoint_args=False, yaml_cfg=None, enable_experimental=False)
+    monkeypatch.setattr(arguments, "parse_args", Mock(return_value=args))
+    validate = Mock()
+    runtime = Mock()
+    monkeypatch.setattr(arguments, "validate_args", validate)
+    monkeypatch.setattr(global_vars, "initialize_runtime_services", runtime)
+    with pytest.raises(ValueError, match="invalid recipe policy"):
+        arguments.parse_and_validate_args(
+            args_policy=Mock(side_effect=ValueError("invalid recipe policy"))
+        )
+    assert global_vars._GLOBAL_ARGS is None
+    assert global_vars._GLOBAL_RUN_CONFIG is None
+    assert global_vars._GLOBAL_TRAIN_STATE is None
+    validate.assert_not_called()
+    runtime.assert_not_called()
+
+
 @pytest.mark.parametrize("adapter", [gpt_config_from_args, hybrid_config_from_args])
 @pytest.mark.parametrize("checkpoint_vocab", [None, 256])
 def test_vocabulary_resolves_after_config_construction(

@@ -75,3 +75,42 @@ def test_image_seq_length_below_grid_is_rejected():
     """Clamping instead would only surface later, inside get_rope_index."""
     with pytest.raises(ValueError, match="merged vision tokens"):
         MockQwen35VLDataset(num_samples=1, seq_length=64, image_seq_length=1, image_size=224)
+
+
+def test_provider_applies_custom_dataset_and_geometry_to_each_split(monkeypatch):
+    """Recipe hooks preserve the contract between tokens, patches, and MRoPE."""
+    from types import SimpleNamespace
+
+    import megatron.training
+    from examples.multimodal_dev.data.mock import train_valid_test_datasets_provider
+
+    class RectangularMockDataset(MockQwen35VLDataset):
+        def _make_vision_layout(self):
+            height = self.image_size // self.patch_size
+            width = height // 2
+            merge = self.spatial_merge_size
+            return torch.tensor([[1, height, width]]), height * width // merge**2, height * width
+
+    args = SimpleNamespace(total_seq_length=64, image_size=32, padded_vocab_size=512)
+    monkeypatch.setattr(megatron.training, "get_args", lambda: args)
+    datasets = train_valid_test_datasets_provider(
+        [1, 2, 3],
+        dataset_cls=RectangularMockDataset,
+        dataset_options={"image_size": 64, "seq_length": 80},
+    )
+    for dataset, split, count in zip(datasets, ("train", "valid", "test"), (1, 2, 3)):
+        assert isinstance(dataset, RectangularMockDataset)
+        assert dataset.split == split and len(dataset) == count
+        sample = dataset[0]
+        tokens = sample["input_ids"]
+        assert tokens.shape == (80,)
+        assert sample["pixel_values"].shape == (8, 3 * 2 * 16**2)
+        assert sample["image_grid_thw"].tolist() == [[1, 4, 2]]
+        vision = tokens == dataset.image_token_id
+        assert int(vision.sum()) == 2
+        positions = sample["position_ids"]
+        assert positions.shape == (3, 80)
+        vision_positions = positions[:, vision]
+        assert (vision_positions - vision_positions[:, :1]).tolist() == [[0, 0], [0, 1], [0, 0]]
+        repeated = dataset[0]
+        assert all(torch.equal(value, repeated[key]) for key, value in sample.items())

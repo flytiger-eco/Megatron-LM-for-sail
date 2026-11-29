@@ -1913,6 +1913,8 @@ class TestHybridTECudaGraphDiscovery:
         context_parallel_size=1,
         cuda_graph_modules=None,
         num_layers=1,
+        sample_rotary_pos_emb=None,
+        uses_attention_mask=True,
     ):
         """Build a CPU-only TE sample-input helper for rotary contract tests."""
         from megatron.core.transformer.identity_op import IdentityOp
@@ -1925,6 +1927,8 @@ class TestHybridTECudaGraphDiscovery:
             inner = TransformerLayer.__new__(TransformerLayer)
             torch.nn.Module.__init__(inner)
             inner.self_attention = torch.nn.Linear(2, 2) if has_attention else IdentityOp()
+            if not uses_attention_mask:
+                inner.self_attention.uses_attention_mask = False
             inner.cross_attention = IdentityOp()
 
             if layer_kind == 'hybrid':
@@ -1939,6 +1943,8 @@ class TestHybridTECudaGraphDiscovery:
                 static_inputs = {'hidden_states': torch.ones(8, 1, 8, requires_grad=True)}
                 if is_thd:
                     static_inputs['cu_seqlens_q'] = torch.tensor([0, 8], dtype=torch.int32)
+                if sample_rotary_pos_emb is not None:
+                    static_inputs['rotary_pos_emb'] = sample_rotary_pos_emb
                 return static_inputs
 
             object.__setattr__(layer, 'get_layer_static_inputs', get_layer_static_inputs)
@@ -2086,6 +2092,31 @@ class TestHybridTECudaGraphDiscovery:
             if position_embedding_type == 'mrope':
                 assert 'affecting GPTModel.' in records[0][1]
                 assert 'GPTModel and HybridModel' not in records[0][1]
+
+    @pytest.mark.parametrize("provided_rotary,uses_attention_mask", [(True, True), (False, False)])
+    def test_mrope_sample_contract_accepts_layer_inputs(
+        self, monkeypatch, provided_rotary, uses_attention_mask
+    ):
+        records = []
+        monkeypatch.setattr(
+            cuda_graphs_module,
+            'log_on_each_pipeline_stage',
+            lambda **kwargs: records.append(kwargs),
+        )
+        rotary = torch.zeros(3, 8, 1, 2) if provided_rotary else None
+        helper, _ = self._rotary_sample_helper(
+            monkeypatch,
+            layer_kind='transformer',
+            position_embedding_type='mrope',
+            sample_rotary_pos_emb=rotary,
+            uses_attention_mask=uses_attention_mask,
+        )
+        _sample_args, sample_kwargs = helper._get_sample_arguments([1, -1])
+        assert records == []
+        if provided_rotary:
+            assert sample_kwargs[0]['rotary_pos_emb'] is rotary
+        else:
+            assert 'rotary_pos_emb' not in sample_kwargs[0]
 
     def test_rotary_sample_contract_warning_is_deduplicated_for_yarn_thd_cp2(self, monkeypatch):
         records = []
