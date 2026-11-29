@@ -150,6 +150,57 @@ def test_catalogue_real_upstream_intersection(catalogue):
     assert any(row["training_script"].endswith("pretrain_hybrid_flex.py") for row in cases)
 
 
+def test_catalogue_selects_m890_qwen_alongside_h100_recipe(tmp_path):
+    def write(relative, payload):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload)
+
+    parser = "tests/test_utils/python_scripts/recipe_parser.py"
+    write(parser, (ROOT / parser).read_text())
+    qwen_recipe = "tests/test_utils/recipes/m890/qwen35-vl.yaml"
+    qwen = yaml.safe_load((ROOT / qwen_recipe).read_text())
+    qwen_case = qwen["products"][0]["test_case"][0]
+    qwen_script = "examples/multimodal_dev/pretrain_multimodal.py"
+    write(qwen_recipe, yaml.safe_dump(qwen))
+
+    gpt = copy.deepcopy(qwen)
+    gpt["spec"].update(
+        model="gpt",
+        platforms="dgx_h100",
+        script=gpt["spec"]["script"].replace(qwen_script, "pretrain_gpt.py"),
+    )
+    gpt["products"][0]["test_case"] = ["synthetic_gpt"]
+    gpt["products"][0]["products"][0]["platforms"] = ["dgx_h100"]
+    gpt_recipe = "tests/test_utils/recipes/h100/gpt.yaml"
+    write(gpt_recipe, yaml.safe_dump(gpt))
+
+    config = {
+        "TEST_TYPE": "regular",
+        "METRICS": ["lm loss"],
+        "MODEL_ARGS": {"--train-iters": 4, "--tokenizer-type": "NullTokenizer"},
+    }
+    for name, entrypoint in (
+        (f"hybrid/{qwen_case}", qwen_script),
+        ("gpt/synthetic_gpt", "pretrain_gpt.py"),
+    ):
+        write(entrypoint, "raise RuntimeError('must not execute')\n")
+        case_dir = functional.BASELINES / name
+        write(case_dir / "model_config.yaml", yaml.safe_dump(config))
+        write(case_dir / "golden_values_dev_m890.json", json.dumps({"lm loss": metric()}))
+
+    plan = functional.catalogue(
+        tmp_path, tmp_path, functional.select_config({"functional_scope": "L0"})
+    )
+    cases = {row["name"]: row for row in plan["functional"].values()}
+    assert set(cases) == {f"hybrid/{qwen_case}", "gpt/synthetic_gpt"}
+    assert cases[f"hybrid/{qwen_case}"]["training_script"] == qwen_script
+    assert cases[f"hybrid/{qwen_case}"]["recipe_path"] == qwen_recipe
+    assert not cases[f"hybrid/{qwen_case}"]["tokenizer_dependencies"]
+    assert cases["gpt/synthetic_gpt"]["training_script"] == "pretrain_gpt.py"
+    assert cases["gpt/synthetic_gpt"]["recipe_path"] == gpt_recipe
+
+
 def test_skip_policy_only_removes_isolated_cases_without_changing_other_cases(monkeypatch):
     policy = {
         "gpt/gpt3_mcore_te_tp2_pp1_modelopt_distill_resume": "teacher_checkpoint_unavailable",
@@ -360,6 +411,42 @@ def test_tokenizer_source_is_parsed_without_execution(tmp_path):
     )
     with pytest.raises(ValueError, match="Ambiguous"):
         functional.tokenizer_dependencies(tmp_path, config, "entry.py")
+
+
+@pytest.mark.parametrize("tokenizer", ["NullTokenizer", "NullMultimodalTokenizer"])
+@pytest.mark.parametrize("resume", [False, True])
+def test_explicit_null_tokenizers_need_no_defaults_or_mapping(tmp_path, tokenizer, resume):
+    entry = tmp_path / "entry.py"
+    entry.write_text("run()\n")
+    config = {
+        "TEST_TYPE": "ckpt-resume" if resume else "regular",
+        "MODEL_ARGS": {"--tokenizer-type": tokenizer},
+    }
+    if resume:
+        config["MODEL_ARGS_2"] = {"--tokenizer-type": tokenizer}
+    assert functional.tokenizer_dependencies(tmp_path, config, entry.name) == []
+
+
+@pytest.mark.parametrize("second_phase", [{}, {"--tokenizer-type": "Explicit"}])
+def test_null_tokenizer_in_first_phase_does_not_skip_resume_dependencies(tmp_path, second_phase):
+    entry = tmp_path / "entry.py"
+    entry.write_text("run(args_defaults={'tokenizer_type': 'Default'})\n")
+    mapping = tmp_path / "megatron/core/tokenizers/text/libraries/megatron_hf_tokenizer.py"
+    mapping.parent.mkdir(parents=True)
+    mapping.write_text(
+        "MEGATRON_CONFIG_MAP = {"
+        "'Default': {'tokenizer_name': 'default-repo'},"
+        "'Explicit': {'tokenizer_name': 'explicit-repo'}}\n"
+    )
+    config = {
+        "TEST_TYPE": "ckpt-resume",
+        "MODEL_ARGS": {"--tokenizer-type": "NullTokenizer"},
+        "MODEL_ARGS_2": second_phase,
+    }
+    dependencies = functional.tokenizer_dependencies(tmp_path, config, entry.name)
+    assert [(item["section"], item["repository"]) for item in dependencies] == [
+        ("MODEL_ARGS_2", "explicit-repo" if second_phase else "default-repo")
+    ]
 
 
 def test_assets_mock_data_does_not_require_data():
