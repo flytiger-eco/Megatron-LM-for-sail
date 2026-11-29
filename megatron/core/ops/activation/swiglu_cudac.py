@@ -159,6 +159,10 @@ class DenseSwiGLUFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        """Pass a contiguous gradient to the extension."""
+        """Use the differentiable backward when building a higher-order graph."""
         (input_2d,) = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            from megatron.core.fusions.fused_bias_swiglu import swiglu_back
+
+            return swiglu_back(grad_output, input_2d), None
         return ctx.extension.swiglu_cuda(input_2d, grad_output.contiguous(), None, None)[0], None

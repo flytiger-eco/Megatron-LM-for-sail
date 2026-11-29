@@ -62,13 +62,17 @@ def _weights(rows):
 
 
 @pytest.mark.parametrize("weighted", [False, True], ids=["dense", "weighted"])
-@pytest.mark.parametrize("strict", [False, True], ids=["cuda-c", "native-fallback"])
-def test_sail_swiglu_cuda_c_replays(monkeypatch, weighted, strict):
+@pytest.mark.parametrize(
+    "hidden_size,strict",
+    [(1792, False), (512, False), (768, False), (14336, False), (1792, True)],
+    ids=["cuda-c", "warp-512", "flat-768", "flat-14336", "native-fallback"],
+)
+def test_sail_swiglu_cuda_c_replays(monkeypatch, weighted, hidden_size, strict):
     """Replay the public SwiGLU entry points and assert the requested dispatch occurred."""
     if not strict and "890P" not in torch.cuda.get_device_name():
         pytest.skip("Sail CUDA C SwiGLU is enabled only on 890P")
     seeded()
-    inputs = (_act((512, 3584)),)
+    inputs = (_act((512, 2 * hidden_size)),)
     if weighted:
         inputs += (_weights(512),)
 
@@ -102,6 +106,29 @@ def test_sail_swiglu_cuda_c_replays(monkeypatch, weighted, strict):
                 assert bytes_equal(actual[key], expected[key])
             else:
                 torch.testing.assert_close(actual[key], expected[key], rtol=0.02, atol=0.008)
+
+
+def test_sail_swiglu_cuda_c_higher_order_gradients(monkeypatch):
+    """The CUDA C forward keeps the native path for a recorded backward pass."""
+    if "890P" not in torch.cuda.get_device_name():
+        pytest.skip("Sail CUDA C SwiGLU is enabled only on 890P")
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
+    monkeypatch.setattr(swiglu_fusion, "swiglu_cudac", swiglu_cudac)
+    seeded()
+    inputs = _act((512, 1024))
+    reference = inputs.detach().clone().requires_grad_(True)
+
+    def derivatives(x):
+        first = torch.autograd.grad(bias_swiglu_impl(x, None).sum(), x, create_graph=True)[0]
+        second = torch.autograd.grad(first.sum(), x)[0]
+        return first, second
+
+    with deterministic_algorithms(False):
+        assert swiglu_cudac.cuda_extension_plain(inputs) is not None
+        actual = derivatives(inputs)
+        monkeypatch.setattr(swiglu_fusion, "swiglu_cudac", None)
+        expected = derivatives(reference)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 # --- gated / weighted MLP fusions ----------------------------------------------------------
@@ -358,39 +385,35 @@ def test_bias_dropout_add_fused_inference_replays_bit_exactly():
 # --- fused vocab-parallel cross entropy ------------------------------------------------------
 
 
-class TestFusedCrossEntropy:
-    """``--cross-entropy-loss-fusion`` is rejected by ``--deterministic-mode``; this records
-    whether the compiled kernel itself replays bit-exactly (op catalog: non-deterministic)."""
+@pytest.mark.parametrize("tp_size", [1, 2], ids=["tp1", "tp2"])
+def test_fla_cross_entropy_replays_and_matches_native(monkeypatch, tp_size):
+    """Check both local and cross-shard FLA loss and gradients against native CE."""
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
+    with deterministic_algorithms(True):
+        assert select_cross_entropy(True, "fla") is unfused_cross_entropy
+    pytest.importorskip("fla.modules.fused_cross_entropy")
+    if Utils.world_size % tp_size:
+        pytest.skip(f"requires a world size divisible by TP={tp_size}")
 
-    def setup_method(self, method):
-        Utils.initialize_model_parallel()
-
-    def teardown_method(self, method):
-        Utils.destroy_model_parallel()
-
-    def test_fla_cross_entropy_replays_and_matches_native(self, monkeypatch):
-        """Check FLA and its deterministic-mode fallback with a native numerical reference."""
-        monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
-        with deterministic_algorithms(True):
-            assert select_cross_entropy(True, "fla") is unfused_cross_entropy
-        pytest.importorskip("fla.modules.fused_cross_entropy")
-        seeded()
+    Utils.initialize_model_parallel(tensor_model_parallel_size=tp_size)
+    try:
         tp_group = parallel_state.get_tensor_model_parallel_group()
-        inputs = (
-            _act((256, 1, 8192)),
-            torch.randint(8192 * tp_group.size(), (256, 1), device="cuda"),
-        )
+        vocab = 8192
+        seeded(1234 + tp_group.rank())
+        positions = torch.arange(256, device="cuda").view(-1, 1)
+        labels = (positions % tp_size) * vocab + (positions * 127) % vocab
+        inputs = (_act((256, 1, vocab)), labels)
         with deterministic_algorithms(False):
             kernel = select_cross_entropy(True, "fla")
             assert kernel is not unfused_cross_entropy
             output, gradients = assert_replays_bit_exact(
-                lambda logits, labels: kernel(logits, labels, tp_group),
+                lambda logits, targets: kernel(logits, targets, tp_group),
                 inputs,
                 contention=True,
                 what="FLA cross entropy",
             )
             reference, reference_gradients = run_once(
-                lambda logits, labels: unfused_cross_entropy(logits, labels, tp_group),
+                lambda logits, targets: unfused_cross_entropy(logits, targets, tp_group),
                 inputs,
                 None,
                 True,
@@ -402,6 +425,19 @@ class TestFusedCrossEntropy:
             torch.testing.assert_close(
                 gradients[key], reference_gradients[key], rtol=0.01, atol=1e-5
             )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+class TestFusedCrossEntropy:
+    """``--cross-entropy-loss-fusion`` is rejected by ``--deterministic-mode``; this records
+    whether the compiled kernel itself replays bit-exactly (op catalog: non-deterministic)."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel()
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
     @pytest.mark.xfail(
