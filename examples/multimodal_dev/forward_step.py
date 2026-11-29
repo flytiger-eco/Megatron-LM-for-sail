@@ -3,6 +3,7 @@
 """Forward step, TP broadcast, and loss for multimodal_dev training."""
 
 import math
+import os
 from functools import partial
 from itertools import accumulate
 from typing import Any, Dict, Iterator, Optional
@@ -198,6 +199,21 @@ def seqlen_alignment_factor(tp_size: int, cp_size: int, sequence_parallel: bool)
     return tp_size if sequence_parallel else 1
 
 
+def _concat_pixel_values(tensors):
+    """Borrow a singleton CPU sample; the following device transfer owns its copy.
+
+    A one-sample full-HD batch can otherwise copy about 100 MB on the main
+    thread before any GPU work is submitted. Multi-sample batches still concatenate.
+    """
+    if (
+        len(tensors) == 1
+        and tensors[0].is_contiguous()
+        and os.getenv("MEGATRON_SKIP_SINGLETON_PIXEL_CAT") == "1"
+    ):
+        return tensors[0]
+    return torch.concat(tensors)
+
+
 def pack_or_pad_batch(
     batch: Optional[list[Dict[str, Any]]],
     use_packed_sequence: bool = False,
@@ -280,7 +296,7 @@ def pack_or_pad_batch(
             packed_batch["loss_mask"] = torch.concat(loss_mask_list, dim=0).unsqueeze(0)
             packed_batch["padding_mask"] = padding_mask_thd.unsqueeze(0)
             if include_pixel_values:
-                packed_batch["pixel_values"] = torch.concat(pixel_values_list)
+                packed_batch["pixel_values"] = _concat_pixel_values(pixel_values_list)
             packed_batch["image_grid_thw"] = torch.concat(image_grid_thw_list)
             # cu_seqlens / cu_seqlens_padded need to reach non-source TP ranks
             # so each rank can build an identical PackedSeqParams.
@@ -362,7 +378,7 @@ def pack_or_pad_batch(
             positions = torch.arange(target_seqlens).unsqueeze(0)
             padded_batch["padding_mask"] = positions >= torch.tensor(real_seqlens).unsqueeze(1)
         if include_pixel_values:
-            padded_batch["pixel_values"] = torch.concat([x["pixel_values"] for x in batch])
+            padded_batch["pixel_values"] = _concat_pixel_values([x["pixel_values"] for x in batch])
         padded_batch["image_grid_thw"] = torch.concat([x["image_grid_thw"] for x in batch])
 
     return broadcast_data_batch(padded_batch, device=device)
