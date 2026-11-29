@@ -73,6 +73,8 @@ class Qwen35VLModel(MultimodalModel):
         pre_process: bool = True,
         post_process: bool = True,
         vp_stage: Optional[int] = None,
+        enable_vision_cp: bool = False,
+        disable_vision_encoder: bool = False,
     ):
         if position_embedding_type != "mrope":
             raise ValueError(
@@ -90,7 +92,7 @@ class Qwen35VLModel(MultimodalModel):
         self.spatial_merge_size = spatial_merge_size
 
         # Vision encoder lives on the first PP stage only.
-        if pre_process:
+        if pre_process and not disable_vision_encoder:
             vkw = dict(VISION_KWARGS)
             vkw["spatial_merge_size"] = spatial_merge_size
             vkw["out_hidden_size"] = language_config.hidden_size
@@ -120,12 +122,12 @@ class Qwen35VLModel(MultimodalModel):
             rotary_percent=ROTARY_PERCENT,
             rotary_base=ROTARY_BASE,
             parallel_output=parallel_output,
-            share_embeddings_and_output_weights=(
-                share_embeddings_and_output_weights
-            ),
+            share_embeddings_and_output_weights=(share_embeddings_and_output_weights),
             pre_process=pre_process,
             post_process=post_process,
             vp_stage=vp_stage,
+            enable_vision_cp=enable_vision_cp,
+            spatial_merge_size=spatial_merge_size,
         )
 
     def compute_position_ids(

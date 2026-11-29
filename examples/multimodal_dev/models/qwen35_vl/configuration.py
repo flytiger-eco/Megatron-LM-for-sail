@@ -19,6 +19,7 @@ Supported language variants (HuggingFace Qwen3.5 series):
     ``proxy``         Reduced proxy based on 397B for single-node testing
 """
 
+import os
 from typing import Optional
 
 import torch
@@ -120,6 +121,7 @@ def get_qwen35_vl_vision_config(
     )
     vision_rope_axis_dim = vision_head_dim // 4
 
+    fused_vision = os.environ.get("MEGATRON_VISION_FUSION") == "1"
     return TransformerConfig(
         num_layers=num_layers,
         hidden_size=vcfg["hidden_size"],
@@ -131,8 +133,14 @@ def get_qwen35_vl_vision_config(
         layernorm_epsilon=1e-6,
         normalization="LayerNorm",
         gated_linear_unit=False,
-        activation_func=lambda x: torch.nn.functional.gelu(x, approximate="tanh"),
-        bias_activation_fusion=False,
+        # Megatron's fused bias-GELU implements the same tanh approximation.
+        activation_func=(
+            torch.nn.functional.gelu
+            if fused_vision
+            else lambda x: torch.nn.functional.gelu(x, approximate="tanh")
+        ),
+        bias_activation_fusion=fused_vision,
+        bias_dropout_fusion=fused_vision,
         apply_query_key_layer_scaling=False,
         apply_rope_fusion=False,
         # Vision RoPE is 2D row/column RoPE.  Represent it as sectioned raw

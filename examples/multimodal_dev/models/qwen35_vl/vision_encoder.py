@@ -20,21 +20,17 @@ Key design choices:
     processor) so the merger's simple reshape is correct.
 """
 
+import os
 from typing import List, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from megatron.core.models.common.vision_module.vision_module import (
-    VisionModule,
-)
-from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.tensor_parallel.layers import (
-    ColumnParallelLinear,
-    RowParallelLinear,
-)
 from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.models.common.vision_module.vision_module import VisionModule
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -322,9 +318,7 @@ class Qwen35VLVisionEncoder(VisionModule):
 
         # --- Transformer blocks ---
         if transformer_layer_spec is None:
-            from examples.multimodal_dev.models.qwen35_vl.specs import (
-                get_qwen35_vl_vision_spec,
-            )
+            from examples.multimodal_dev.models.qwen35_vl.specs import get_qwen35_vl_vision_spec
             transformer_layer_spec = get_qwen35_vl_vision_spec()
 
         self.decoder = TransformerBlock(
@@ -368,13 +362,13 @@ class Qwen35VLVisionEncoder(VisionModule):
         device = self.pos_embed.weight.device
         n = self.num_grid_per_side
 
-        idx_list: List[List[int]] = [[] for _ in range(4)]
-        weight_list: List[List[float]] = [[] for _ in range(4)]
+        idx_list: List[List[Tensor]] = [[] for _ in range(4)]
+        weight_list: List[List[Tensor]] = [[] for _ in range(4)]
 
         for t, h, w in grid_thw_list:
             t, h, w = int(t), int(h), int(w)
-            h_idxs = torch.linspace(0, n - 1, h)
-            w_idxs = torch.linspace(0, n - 1, w)
+            h_idxs = torch.linspace(0, n - 1, h, device=device)
+            w_idxs = torch.linspace(0, n - 1, w, device=device)
 
             h_floor = h_idxs.int()
             w_floor = w_idxs.int()
@@ -401,16 +395,14 @@ class Qwen35VLVisionEncoder(VisionModule):
             ]
 
             for i in range(4):
-                idx_list[i].extend(indices[i].tolist())
-                weight_list[i].extend(weights[i].tolist())
+                idx_list[i].append(indices[i])
+                weight_list[i].append(weights[i])
 
-        idx_tensor = torch.tensor(
-            idx_list, dtype=torch.long, device=device,
-        )
-        weight_tensor = torch.tensor(
-            weight_list,
-            dtype=self.pos_embed.weight.dtype,
-            device=device,
+        # Keep interpolation metadata on the device. Converting every patch
+        # index and weight to Python lists serializes the full image grid on CPU.
+        idx_tensor = torch.stack([torch.cat(parts) for parts in idx_list]).long()
+        weight_tensor = torch.stack([torch.cat(parts) for parts in weight_list]).to(
+            dtype=self.pos_embed.weight.dtype
         )
         pos_embeds = (
             self.pos_embed(idx_tensor).to(device)
@@ -601,16 +593,40 @@ class Qwen35VLVisionEncoder(VisionModule):
             emb = torch.cat((rot_freqs, rot_freqs), dim=-1)
             rot_freqs = emb.unsqueeze(1).unsqueeze(1)
 
-        # 4. Transformer blocks with PackedSeqParams
-        packed_seq_params = self._build_packed_seq_params(grid_thw)
-        hidden_states = hidden_states.unsqueeze(1)
+        # Uniform image frames can use the same batched attention path as
+        # Bridge. Compare both spatial axes: equal areas can have different
+        # RoPE coordinates. Variable geometry keeps the packed THD path.
+        use_fixed_length = (
+            os.getenv("MEGATRON_VISION_FIXED_LENGTH_ATTENTION", "0") == "1"
+            and not self.config.fused_single_qkv_rope
+            and len(grid_thw) > 0
+            and bool(torch.all(grid_thw[:, 1:] == grid_thw[0, 1:]))
+        )
+        if use_fixed_length:
+            tokens_per_frame = int((grid_thw[0, 1] * grid_thw[0, 2]).item())
+            num_frames = int(grid_thw[:, 0].sum().item())
+            hidden_states = hidden_states.reshape(num_frames, tokens_per_frame, -1).transpose(0, 1)
+            if getattr(self.config, "mrope_section", None) is not None:
+                # Raw mRoPE is [3, batch, sequence, rotary_dim / 2].
+                rot_freqs = (
+                    rot_freqs[:, :, :tokens_per_frame].expand(-1, num_frames, -1, -1).contiguous()
+                )
+            else:
+                rot_freqs = rot_freqs[:tokens_per_frame]
+            packed_seq_params = None
+        else:
+            packed_seq_params = self._build_packed_seq_params(grid_thw)
+            hidden_states = hidden_states.unsqueeze(1)
         hidden_states = self.decoder(
             hidden_states=hidden_states,
             attention_mask=None,
             rotary_pos_emb=rot_freqs,
             packed_seq_params=packed_seq_params,
         )
-        hidden_states = hidden_states.squeeze(1)
+        if use_fixed_length:
+            hidden_states = hidden_states.transpose(0, 1).reshape(-1, hidden_states.size(-1))
+        else:
+            hidden_states = hidden_states.squeeze(1)
 
         # 5. Patch merger
         return self.merger(hidden_states)

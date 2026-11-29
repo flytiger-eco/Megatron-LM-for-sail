@@ -92,6 +92,18 @@ def broadcast_data_batch(data, device="cuda"):
     src = get_tensor_model_parallel_src_rank()
     group = get_tensor_model_parallel_group()
 
+    # A singleton TP group needs only the device transfer. Broadcasting key,
+    # shape and dtype metadata back to ourselves adds repeated GPU/CPU syncs.
+    if group.size() == 1:
+        return {
+            key: (
+                value.to(device, non_blocking=True)
+                if isinstance(value, torch.Tensor) and value.ndim > 0
+                else None
+            )
+            for key, value in (data or {}).items()
+        }
+
     if data is None:
         data = {}
 

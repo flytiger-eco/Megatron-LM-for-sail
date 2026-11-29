@@ -84,6 +84,36 @@ def _apply_rope_fp32(
                 fp32_compute=True,
             )
 
+    # Fixed-length vision attention uses SBHD. Keep the same FP32 rotary
+    # arithmetic as the cast-based fallback, without materializing FP32 Q/K
+    # activations and their backward casts.
+    if (
+        cu_seqlens is None
+        and getattr(config, "apply_rope_fusion", False)
+        and getattr(config, "mrope_section", None) is not None
+        and getattr(config, "rotary_interleaved", False) is False
+        and getattr(config, "multi_latent_attention", False) is False
+        and not inverse
+        and not mla_output_remove_interleaving
+        and mla_rotary_interleaved is False
+        and mscale == 1.0
+        and t.dim() == 4
+        and freqs.dim() == 4
+        and freqs.shape[0] == 3
+        and rope_utils.fused_apply_mrope is not None
+        and rope_utils.get_fused_mrope_unavailable_reason is not None
+    ):
+        reason = rope_utils.get_fused_mrope_unavailable_reason(t, freqs, config.rotary_interleaved)
+        if reason is None:
+            return rope_utils.fused_apply_mrope(
+                t,
+                freqs,
+                config.mrope_section,
+                interleaved_mrope=config.mrope_interleaved,
+                rotary_interleaved=config.rotary_interleaved,
+                fp32_compute=True,
+            )
+
     t_fp32 = t.float()
     out = apply_rotary_pos_emb(
         t_fp32,

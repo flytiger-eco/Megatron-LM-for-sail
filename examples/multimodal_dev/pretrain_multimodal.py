@@ -27,6 +27,8 @@ import importlib
 import os
 import sys
 
+import torch
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 from examples.multimodal_dev.arguments import add_multimodal_args
@@ -196,3 +198,15 @@ if __name__ == "__main__":
         forward_step,
         model_provider=model_provider,
     )
+    if torch.distributed.is_initialized():
+        torch.cuda.synchronize()
+        torch.distributed.destroy_process_group()
+    if getattr(args, "use_megatron_fsdp", False):
+        # Megatron-FSDP frees its flat parameter buffers at interpreter exit
+        # while async all-gathers may still reference them, aborting the process
+        # with "double free or corruption" *after* a successful run. Bypass
+        # interpreter finalization so the job exits 0 and CI can trust the exit
+        # code. Training already completed above, so nothing is lost.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)

@@ -136,4 +136,6 @@ def build_model(
         pre_process=pre_process,
         post_process=post_process,
         vp_stage=vp_stage,
+        enable_vision_cp=getattr(args, "enable_vision_cp", False),
+        disable_vision_encoder=getattr(args, "disable_vision_encoder", False),
     )
