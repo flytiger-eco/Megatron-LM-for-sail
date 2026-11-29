@@ -50,6 +50,7 @@ ENTRYPOINTS = {
     "mamba": "pretrain_hybrid.py",
     "flextron": "megatron/elastification/pretrain_hybrid_flex.py",
     "multimodal-llava": "pretrain_vlm.py",
+    "qwen35-vl": "examples/multimodal_dev/pretrain_multimodal.py",
 }
 OUTPUT_VARIABLES = {
     "CHECKPOINT_SAVE_PATH",
@@ -169,7 +170,13 @@ def load_recipes(control: Path) -> list:
         "ppu_functional_recipe_parser", control / "tests/test_utils/python_scripts/recipe_parser.py"
     )
     rows = []
-    for path in sorted((control / "tests/test_utils/recipes/h100").glob("*.yaml")):
+    recipes_dir = control / "tests/test_utils/recipes"
+    recipe_paths = (
+        (path, platform)
+        for directory, platform in (("h100", "dgx_h100"), ("m890", PLATFORM))
+        for path in sorted((recipes_dir / directory).glob("*.yaml"))
+    )
+    for path, platform in recipe_paths:
         recipe = yaml.safe_load(path.read_text())
         if recipe.get("format_version") != 1 or recipe.get("type") != "basic":
             raise ValueError(f"Unsupported recipe: {path.name}")
@@ -182,7 +189,7 @@ def load_recipes(control: Path) -> list:
                 raise ValueError(f"Recipe requires explicit products adaptation: {path.name}")
         for row in parser.filter_by_environment(parser.load_and_flatten(str(path)), "dev"):
             spec = dict(row.spec)
-            if spec.get("platforms") != "dgx_h100":
+            if spec.get("platforms") != platform:
                 continue
             spec["recipe_path"] = path.relative_to(control).as_posix()
             spec["recipe_sha256"] = sha256(path)
@@ -237,6 +244,13 @@ def tokenizer_dependencies(root: Path, config: dict, entrypoint: str) -> list:
     """Statically read the original entry-point defaults and HF repository names; never import the
     training stack or probe/download caches.
     """
+    sections = ["MODEL_ARGS"]
+    if config["TEST_TYPE"] == "ckpt-resume" and "MODEL_ARGS_2" in config:
+        sections.append("MODEL_ARGS_2")
+    null_tokenizers = ("NullTokenizer", "NullMultimodalTokenizer")
+    if all(config[section].get("--tokenizer-type") in null_tokenizers for section in sections):
+        return []
+
     defaults = []
     for node in ast.walk(ast.parse(safe_file(root, entrypoint).read_text())):
         if isinstance(node, ast.keyword) and node.arg == "args_defaults":
@@ -255,14 +269,11 @@ def tokenizer_dependencies(root: Path, config: dict, entrypoint: str) -> list:
             maps.append(ast.literal_eval(node.value))
     if len(maps) != 1 or not isinstance(maps[0], dict):
         raise ValueError("Unable to read original Megatron tokenizer repository mapping")
-    sections = ["MODEL_ARGS"]
-    if config["TEST_TYPE"] == "ckpt-resume" and "MODEL_ARGS_2" in config:
-        sections.append("MODEL_ARGS_2")
     requirements = []
     for section in sections:
         arguments = config[section]
         kind = arguments.get("--tokenizer-type", defaults[0])
-        if kind in ("NullTokenizer", "NullMultimodalTokenizer"):
+        if kind in null_tokenizers:
             continue
         if kind not in maps[0]:
             raise ValueError(f"Tokenizer assets require explicit adaptation: {section}/{kind}")
