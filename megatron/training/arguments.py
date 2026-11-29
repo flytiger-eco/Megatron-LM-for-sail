@@ -55,7 +55,6 @@ from megatron.training.argument_utils import (  # noqa: F401 # pylint: disable=u
     checkpoint_config_from_args,
     core_transformer_config_from_args,
 )
-from megatron.training.ppu_policy import use_ppu_tp_connections8
 from megatron.training.utils import (
     get_device_arch_version,
     print_rank_0,
@@ -1570,7 +1569,7 @@ def validate_args(args, defaults={}):
                 "which depends on which parallelization you want to prioritize.",
                 args.rank,
             )
-        elif not use_ppu_tp_connections8(args):
+        else:
             assert os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') == "1", (
                 "Using tensor model parallelism or context parallelism require setting the environment variable "
                 "CUDA_DEVICE_MAX_CONNECTIONS to 1"
