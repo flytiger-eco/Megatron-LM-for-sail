@@ -6911,6 +6911,10 @@ def train(
             profile_dir.mkdir(parents=True, exist_ok=True)
             p.export_chrome_trace(f"{profile_dir}/rank-{torch.distributed.get_rank()}.json.gz")
 
+        callback_context = callback_manager.callback_context
+        callback_context.pytorch_profiler_trace_handler = trace_handler
+        callback_manager.trigger("on_pytorch_profiler_setup")
+
         prof = torch.profiler.profile(
             schedule=torch.profiler.schedule(
                 wait=max(cfg.profiling.profile_step_start - 1, 0),
@@ -6918,7 +6922,7 @@ def train(
                 active=cfg.profiling.profile_step_end - cfg.profiling.profile_step_start,
                 repeat=1,
             ),
-            on_trace_ready=trace_handler,
+            on_trace_ready=callback_context.pytorch_profiler_trace_handler,
             record_shapes=cfg.profiling.pytorch_profiler_collect_shapes,
             with_stack=cfg.profiling.pytorch_profiler_collect_callstack,
             execution_trace_observer=et,
@@ -6984,8 +6988,11 @@ def train(
 
     callback_manager.trigger("on_train_start")
 
+    has_iteration_boundary_callback = callback_manager.has_callbacks("on_train_iteration_boundary")
     # Run training iterations till done.
     while not _finished_training(iteration):
+        if has_iteration_boundary_callback:
+            callback_manager.trigger("on_train_iteration_boundary")
         # At each checkpoint-interval boundary, re-root into a new trace so this
         # pass's iteration + (this interval's) checkpoint/eval/sniff form one compact
         # trace instead of accreting into a run-long one. Must be the first thing in
@@ -7535,6 +7542,9 @@ def train(
         )
         if should_exit:
             break
+
+    if has_iteration_boundary_callback:
+        callback_manager.trigger("on_train_iteration_boundary")
 
     # Early-exit paths (exit-duration / exit-interval / signal handler) sys.exit()
     # below before the normal-path logging, so record the train-loop finish time here.
