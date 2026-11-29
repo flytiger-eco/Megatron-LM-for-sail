@@ -2660,6 +2660,14 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if (
+            self.deterministic_mode
+            and self.cross_entropy_loss_fusion
+            and self.cross_entropy_fusion_impl == "fla"
+        ):
+            warn_single_rank("FLA cross entropy fusion is disabled in deterministic mode.")
+            self.cross_entropy_loss_fusion = False
+
         # Dynamic CP can assign a multi-rank group even when configured CP is one.
         has_context_parallelism = self.context_parallel_size > 1 or self.dynamic_context_parallel
 

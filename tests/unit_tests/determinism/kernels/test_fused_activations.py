@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 import megatron.core.extensions.transformer_engine as te_ext
+import megatron.core.fusions.fused_bias_swiglu as swiglu_fusion
 from megatron.core import activations, parallel_state
 from megatron.core.fusions.fused_bias_dropout import (
     bias_dropout_add_fused_inference,
@@ -26,7 +27,9 @@ from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl, weighted_bia
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
-from megatron.core.ops.loss.cross_entropy import vocab_parallel_cross_entropy
+from megatron.core.ops.activation import swiglu_cudac
+from megatron.core.ops.loss.backends import select_cross_entropy
+from megatron.core.ops.loss.cross_entropy import unfused_cross_entropy, vocab_parallel_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
 from megatron.core.ops.norm.torch_norm import L2Norm, WrappedTorchNorm
 from megatron.core.transformer.attention import Attention
@@ -36,6 +39,8 @@ from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     bytes_equal,
+    deterministic_algorithms,
+    run_once,
     seeded,
 )
 from tests.unit_tests.test_utilities import Utils
@@ -53,6 +58,48 @@ def _act(shape, dtype=DTYPE, grad=True):
 
 def _weights(rows):
     return torch.rand(rows, 1, device="cuda", dtype=torch.float32, requires_grad=True)
+
+
+@pytest.mark.parametrize("weighted", [False, True], ids=["dense", "weighted"])
+@pytest.mark.parametrize("strict", [False, True], ids=["cuda-c", "native-fallback"])
+def test_sail_swiglu_cuda_c_replays(monkeypatch, weighted, strict):
+    """Replay the public SwiGLU entry points and assert the requested dispatch occurred."""
+    if not strict and "890P" not in torch.cuda.get_device_name():
+        pytest.skip("Sail CUDA C SwiGLU is enabled only on 890P")
+    seeded()
+    inputs = (_act((512, 3584)),)
+    if weighted:
+        inputs += (_weights(512),)
+
+    def activate(x, weights=None):
+        if weighted:
+            return weighted_bias_swiglu_impl(x, None, weights)
+        return bias_swiglu_impl(x, None)
+
+    selected = []
+    select_extension = swiglu_cudac.cuda_extension_plain
+
+    def record(*args, **kwargs):
+        extension = select_extension(*args, **kwargs)
+        selected.append(extension is not None)
+        return extension
+
+    monkeypatch.setattr(swiglu_cudac, "cuda_extension_plain", record)
+    monkeypatch.setattr(swiglu_fusion, "swiglu_cudac", swiglu_cudac)
+    with deterministic_algorithms(strict):
+        output, gradients = assert_replays_bit_exact(
+            activate, inputs, contention=True, what="Sail SwiGLU"
+        )
+        assert selected and all(used is not strict for used in selected)
+        monkeypatch.setattr(swiglu_fusion, "swiglu_cudac", None)
+        reference, reference_gradients = run_once(activate, inputs, None, True)
+    assert gradients.keys() == reference_gradients.keys()
+    for actual, expected in ((output, reference), (gradients, reference_gradients)):
+        for key in expected:
+            if strict:
+                assert bytes_equal(actual[key], expected[key])
+            else:
+                torch.testing.assert_close(actual[key], expected[key], rtol=0.02, atol=0.008)
 
 
 # --- gated / weighted MLP fusions ----------------------------------------------------------
@@ -318,6 +365,40 @@ class TestFusedCrossEntropy:
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    def test_fla_cross_entropy_replays_and_matches_native(self):
+        """Check FLA and its deterministic-mode fallback with a native numerical reference."""
+        with deterministic_algorithms(True):
+            assert select_cross_entropy(True, "fla") is unfused_cross_entropy
+        pytest.importorskip("fla.modules.fused_cross_entropy")
+        seeded()
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        inputs = (
+            _act((256, 1, 8192)),
+            torch.randint(8192 * tp_group.size(), (256, 1), device="cuda"),
+        )
+        with deterministic_algorithms(False):
+            kernel = select_cross_entropy(True, "fla")
+            assert kernel is not unfused_cross_entropy
+            output, gradients = assert_replays_bit_exact(
+                lambda logits, labels: kernel(logits, labels, tp_group),
+                inputs,
+                contention=True,
+                what="FLA cross entropy",
+            )
+            reference, reference_gradients = run_once(
+                lambda logits, labels: unfused_cross_entropy(logits, labels, tp_group),
+                inputs,
+                None,
+                True,
+            )
+        assert gradients.keys() == reference_gradients.keys()
+        for key in reference:
+            torch.testing.assert_close(output[key], reference[key], rtol=1e-5, atol=1e-5)
+        for key in reference_gradients:
+            torch.testing.assert_close(
+                gradients[key], reference_gradients[key], rtol=0.01, atol=1e-5
+            )
 
     @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
     @pytest.mark.xfail(
