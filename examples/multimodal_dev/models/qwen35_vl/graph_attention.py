@@ -13,15 +13,26 @@ class Qwen35GraphAttentionLayer(TransformerLayer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._rotary_input_spec = None
-        self.self_attention.register_forward_pre_hook(self._record_rotary_input, with_kwargs=True)
 
-    def _record_rotary_input(self, _module, _args, kwargs):
-        rotary = kwargs.get("rotary_pos_emb")
-        if isinstance(rotary, torch.Tensor):
-            spec = (tuple(rotary.shape), rotary.dtype, rotary.device)
+    def _forward_attention(
+        self,
+        hidden_states,
+        /,
+        attention_mask=None,
+        context=None,
+        context_mask=None,
+        rotary_pos_emb=None,
+        *args,
+        **kwargs,
+    ):
+        if isinstance(rotary_pos_emb, torch.Tensor):
+            spec = (tuple(rotary_pos_emb.shape), rotary_pos_emb.dtype, rotary_pos_emb.device)
             if self._rotary_input_spec is not None and self._rotary_input_spec != spec:
                 raise RuntimeError("mRoPE input layout changed. Recapture the TE CUDA graph.")
             self._rotary_input_spec = spec
+        return super()._forward_attention(
+            hidden_states, attention_mask, context, context_mask, rotary_pos_emb, *args, **kwargs
+        )
 
     def get_layer_static_inputs(self, seq_length, micro_batch_size):
         """Add a rotary capture buffer with the actual warmed-up tensor layout."""

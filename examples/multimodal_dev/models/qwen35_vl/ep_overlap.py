@@ -2,7 +2,7 @@
 
 """Qwen3.5 text-only boundaries for the combined 1F1B schedule."""
 
-from dataclasses import replace
+from dataclasses import fields, replace
 
 from megatron.core.models.common.model_chunk_schedule_plan import TransformerModelChunkSchedulePlan
 from megatron.core.models.gpt.fine_grained_callables import weak_method
@@ -12,11 +12,12 @@ from megatron.core.tensor_observation import observe_tensor
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import float16_to_fp32
+from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
 from megatron.core.utils import make_viewless_tensor
 
 
-class _ScheduledIdentityAttention(IdentityOp):
-    """An attention slot without weight gradients in the combined schedule."""
+class _ScheduledIdentity(IdentityOp):
+    """A weightless attention or MLP slot in the combined schedule."""
 
     def backward_dw(self):
         """Leave deferred gradient computation empty for this weightless slot."""
@@ -38,26 +39,23 @@ class _ScheduledHybridStack(HybridStack):
 def get_ep_overlap_stack_spec(stack_spec):
     """Select scheduled implementations without changing the shared Hybrid spec."""
     submodules = stack_spec.submodules
-    mlp_layer = submodules.mlp_layer
-    moe_layer = submodules.moe_layer
+    overrides = {}
+    for field in fields(submodules):
+        layer = getattr(submodules, field.name)
+        layer_submodules = getattr(layer, "submodules", None)
+        if not isinstance(layer_submodules, TransformerLayerSubmodules):
+            continue
+        weightless_slots = {
+            name: _ScheduledIdentity
+            for name in ("self_attention", "mlp")
+            if getattr(layer_submodules, name) is IdentityOp
+        }
+        if weightless_slots:
+            overrides[field.name] = replace(
+                layer, submodules=replace(layer_submodules, **weightless_slots)
+            )
     return replace(
-        stack_spec,
-        module=_ScheduledHybridStack,
-        submodules=replace(
-            submodules,
-            mlp_layer=replace(
-                mlp_layer,
-                submodules=replace(
-                    mlp_layer.submodules, self_attention=_ScheduledIdentityAttention
-                ),
-            ),
-            moe_layer=replace(
-                moe_layer,
-                submodules=replace(
-                    moe_layer.submodules, self_attention=_ScheduledIdentityAttention
-                ),
-            ),
-        ),
+        stack_spec, module=_ScheduledHybridStack, submodules=replace(submodules, **overrides)
     )
 
 
