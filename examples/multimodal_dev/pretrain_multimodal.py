@@ -93,6 +93,22 @@ def model_provider(pre_process: bool = True, post_process: bool = True, **kwargs
     vision_config.fp16 = language_config.fp16
     vision_config.apply_rope_fusion = language_config.apply_rope_fusion
 
+    offload_layers = getattr(args, "vision_offload_num_layers", 0)
+    if offload_layers and not getattr(args, "disable_vision_encoder", False):
+        if not 0 < offload_layers <= vision_config.num_layers:
+            raise ValueError(
+                "--vision-offload-num-layers must not exceed the vision backbone depth"
+            )
+        if offload_layers == vision_config.num_layers:
+            if os.environ.get("NVTE_CPU_OFFLOAD_V1") != "1":
+                raise ValueError("Offloading every vision layer requires NVTE_CPU_OFFLOAD_V1=1")
+        if getattr(args, "recompute_vision", False):
+            raise ValueError("Vision activation offload is incompatible with --recompute-vision")
+        vision_config.cpu_offloading = True
+        vision_config.cpu_offloading_num_layers = offload_layers
+        vision_config.cpu_offloading_activations = True
+        vision_config.cpu_offloading_weights = False
+
     if getattr(args, "recompute_vision", False):
         vision_config.recompute_granularity = "full"
         vision_config.recompute_method = "uniform"

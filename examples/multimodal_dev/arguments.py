@@ -88,6 +88,12 @@ def add_multimodal_args(parser):
         ),
     )
     group.add_argument(
+        "--vision-offload-num-layers",
+        type=int,
+        default=0,
+        help="Number of vision layers whose activations are offloaded to CPU.",
+    )
+    group.add_argument(
         "--hf-processor-path",
         type=str,
         default=None,
