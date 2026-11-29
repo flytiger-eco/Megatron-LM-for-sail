@@ -34,6 +34,7 @@ from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cros
 from megatron.core.ops.norm.torch_norm import L2Norm, WrappedTorchNorm
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.utils import erf_gelu, gelu_impl
+from megatron.core.tuning import policy as tuning_policy
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_module_replays_bit_exact,
@@ -86,6 +87,7 @@ def test_sail_swiglu_cuda_c_replays(monkeypatch, weighted, strict):
 
     monkeypatch.setattr(swiglu_cudac, "cuda_extension_plain", record)
     monkeypatch.setattr(swiglu_fusion, "swiglu_cudac", swiglu_cudac)
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
     with deterministic_algorithms(strict):
         output, gradients = assert_replays_bit_exact(
             activate, inputs, contention=True, what="Sail SwiGLU"
@@ -366,8 +368,9 @@ class TestFusedCrossEntropy:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    def test_fla_cross_entropy_replays_and_matches_native(self):
+    def test_fla_cross_entropy_replays_and_matches_native(self, monkeypatch):
         """Check FLA and its deterministic-mode fallback with a native numerical reference."""
+        monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
         with deterministic_algorithms(True):
             assert select_cross_entropy(True, "fla") is unfused_cross_entropy
         pytest.importorskip("fla.modules.fused_cross_entropy")
