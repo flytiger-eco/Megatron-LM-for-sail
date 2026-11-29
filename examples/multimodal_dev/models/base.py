@@ -191,78 +191,22 @@ class MultimodalModel(MegatronModule):
     def _run_vision_encoder(
         self, pixel_values: Tensor, image_grid_thw: Optional[Tensor]
     ) -> Optional[Tensor]:
-        """Encode every image in the batch, optionally sharded over CP ranks.
+        """Encode local images, optionally distributing the work across CP ranks."""
 
-        With ``--enable-vision-cp`` the image list is split contiguously
-        across context-parallel ranks, each rank encodes its own slice, and
-        the encoder outputs are all-gathered back in original image order.
-        Contiguous (rather than round-robin) partitioning keeps the gathered
-        order aligned with ``masked_scatter``'s row-major fill of the image
-        token positions.
-
-        Without the flag, every CP rank encodes the whole batch redundantly:
-        CP only shards the language sequence downstream.
-        """
         if pixel_values is None or pixel_values.numel() == 0:
             return None
+        if self.enable_vision_cp:
+            from examples.multimodal_dev.vision_options import encode_vision_over_cp
 
-        if not self.enable_vision_cp:
-            return self.vision_model(pixel_values, image_grid_thw)
-
-        cp_group = self.language_model.pg_collection.cp
-        cp_size = cp_group.size() if cp_group is not None else 1
-        if cp_size <= 1:
-            return self.vision_model(pixel_values, image_grid_thw)
-
-        grids = image_grid_thw.tolist()
-        num_images = len(grids)
-        if num_images == 0:
-            return None
-
-        merge = self.spatial_merge_size
-        patches_per_image = [int(t) * int(h) * int(w) for t, h, w in grids]
-        merged_per_image = [int(t) * (int(h) // merge) * (int(w) // merge) for t, h, w in grids]
-
-        cp_rank = cp_group.rank()
-        base_count, remainder = divmod(num_images, cp_size)
-        start = cp_rank * base_count + min(cp_rank, remainder)
-        count = base_count + (1 if cp_rank < remainder else 0)
-        end = start + count
-
-        patch_start = sum(patches_per_image[:start])
-        patch_end = patch_start + sum(patches_per_image[start:end])
-        local_tokens = sum(merged_per_image[start:end])
-
-        out_dim = self.config.hidden_size
-        dtype = next(self.vision_model.parameters()).dtype
-        device = pixel_values.device
-
-        if local_tokens > 0:
-            local_embeddings = self.vision_model(
-                pixel_values[patch_start:patch_end], image_grid_thw[start:end]
+            return encode_vision_over_cp(
+                self.vision_model,
+                pixel_values,
+                image_grid_thw,
+                self.language_model.pg_collection.cp,
+                self.spatial_merge_size,
+                self.config.hidden_size,
             )
-        else:
-            # Keep the encoder in autograd/FSDP hooks even when this rank owns
-            # no images. The empty slice sends zero gradients through it.
-            local_embeddings = self.vision_model(
-                pixel_values[: patches_per_image[0]], image_grid_thw[:1]
-            )[:0]
-
-        local_size = torch.tensor([local_tokens], dtype=torch.long, device=device)
-        sizes = [torch.zeros_like(local_size) for _ in range(cp_size)]
-        torch.distributed.all_gather(sizes, local_size, group=cp_group)
-
-        max_tokens = max(int(size.item()) for size in sizes)
-        padded = torch.zeros(max_tokens, out_dim, dtype=dtype, device=device)
-        padded[:local_tokens] = local_embeddings
-
-        # The ordinary c10d all_gather drops the encoder's autograd history.
-        # Its differentiable counterpart sums every CP consumer in backward.
-        from torch.distributed.nn.functional import all_gather
-
-        gathered = all_gather(padded, group=cp_group)
-
-        return torch.cat([chunk[: int(size.item())] for chunk, size in zip(gathered, sizes)], dim=0)
+        return self.vision_model(pixel_values, image_grid_thw)
 
     def _scatter_vision_embeddings(
         self, input_ids: Tensor, text_embeddings: Tensor, vision_embeddings: Tensor
