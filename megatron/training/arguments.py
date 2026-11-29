@@ -7,7 +7,6 @@ import json
 import os
 import re
 import types
-from importlib.metadata import version as distribution_version
 from pathlib import Path
 
 import torch
@@ -56,6 +55,7 @@ from megatron.training.argument_utils import (  # noqa: F401 # pylint: disable=u
     checkpoint_config_from_args,
     core_transformer_config_from_args,
 )
+from megatron.training.ppu_policy import use_ppu_tp_connections8
 from megatron.training.utils import (
     get_device_arch_version,
     print_rank_0,
@@ -1570,25 +1570,7 @@ def validate_args(args, defaults={}):
                 "which depends on which parallelization you want to prioritize.",
                 args.rank,
             )
-        elif (
-            os.environ.get("MEGATRON_PPU_TP_CONNECTIONS8") == "1"
-            and "ppu" in distribution_version("torch").lower()
-            and os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") == "8"
-            and args.tensor_model_parallel_size == 2
-            and args.context_parallel_size == 1
-            and args.pipeline_model_parallel_size == 1
-            and args.num_experts in (None, 0)
-            and args.bf16
-        ):
-            # This is a launch-order performance policy, not a replacement for
-            # collective completion. TP implementations still wait on Work handles.
-            # Keep the upstream assertion for other devices/topologies/dtypes.
-            warn_rank_0(
-                "Using the explicit PPU dense BF16 TP2/CP1 connection setting (8). "
-                "Set CUDA_DEVICE_MAX_CONNECTIONS=1 to retain the upstream launch policy.",
-                args.rank,
-            )
-        else:
+        elif not use_ppu_tp_connections8(args):
             assert os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') == "1", (
                 "Using tensor model parallelism or context parallelism require setting the environment variable "
                 "CUDA_DEVICE_MAX_CONNECTIONS to 1"
