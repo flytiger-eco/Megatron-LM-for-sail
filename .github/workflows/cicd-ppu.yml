@@ -42,6 +42,10 @@ on:
         type: choice
         options: [assets, regression]
         default: assets
+      functional_dev_sha:
+        description: Full current dev SHA to capture M890 golden candidates from main (regression only)
+        type: string
+        default: ''
       functional_scope:
         description: Exact upstream DEV tier, the mr tier, the deduplicated active L0-L3 union, or auto (L1 nightly cadence for regression, all for assets)
         type: choice

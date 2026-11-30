@@ -58,6 +58,7 @@ FUNCTIONAL_EVENT_POLICIES = {
 }
 FUNCTIONAL_DEFAULTS = {
     "functional_mode": "assets",
+    "functional_dev_sha": "",
     "functional_scope": "all",
     "functional_cases": "all",
     "functional_repeat": "1",
@@ -85,6 +86,8 @@ def validate_route(event_name: str, ref: str, inputs: dict) -> str:
         return kind
     if event_name != "workflow_dispatch" or ref not in REFS:
         raise ValueError("Functional tests require manual dispatch on a trusted branch")
+    if inputs.get("functional_dev_sha") and ref != "refs/heads/main":
+        raise ValueError("Dev golden capture requires the trusted main workflow")
     if any(inputs.get(key) for key in ("pr_number", "pr_sha", "pr_base_sha")):
         raise ValueError("Functional tests cannot authorize or publish PR status")
     unit_defaults = {
@@ -133,6 +136,17 @@ def functional_request(inputs: dict) -> dict:
         *FUNCTIONAL_TIERS,
     ):
         raise ValueError("Invalid functional mode or scope")
+    capture_sha = inputs.get("functional_dev_sha", "")
+    if capture_sha and (
+        not isinstance(capture_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", capture_sha)
+        or mode != "regression"
+        or scope not in ("L0", "all")
+        or str(inputs.get("functional_repeat", 1)) != "1"
+    ):
+        raise ValueError(
+            "Dev golden capture requires a full dev SHA, regression, L0 or all, and one repetition"
+        )
     cadence = "bypass"
     if scope == "auto":
         # Manual regression mirrors the upstream nightly L1 run; asset checks cover everything.
@@ -149,6 +163,7 @@ def functional_request(inputs: dict) -> dict:
     return {
         "test_kind": "functional",
         "functional_mode": mode,
+        **({"golden_capture_dev_sha": capture_sha} if capture_sha else {}),
         "scope": scope,
         "cadence": cadence,
         "lightweight": False,

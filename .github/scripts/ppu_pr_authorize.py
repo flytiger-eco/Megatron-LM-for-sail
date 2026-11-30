@@ -164,6 +164,17 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
             permission = api(f"collaborators/{actor}/permission")["permission"]
             if permission not in policy.MANUAL_RUN_PERMISSIONS:
                 raise ValueError("The actor must have write/maintain/admin permission")
+        capture_sha = inputs.get("functional_dev_sha")
+        if capture_sha:
+            if (
+                result["run_attempt"] != 1
+                or not base_is_current(result["control_sha"], api)
+                or not base_is_current(capture_sha, api, "refs/heads/dev")
+            ):
+                raise ValueError(
+                    "Dev golden capture requires current trusted main and dev SHAs and a new dispatch"
+                )
+            result.update(target_sha=capture_sha, golden_capture_dev_sha=capture_sha)
         if manual_pr:
             if str(context["run_attempt"]) != "1":
                 raise ValueError(
@@ -537,6 +548,15 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
     if not authorization.get("allowed"):
         return False
     if not authorization["pr_number"]:
+        if capture_sha := authorization.get("golden_capture_dev_sha"):
+            return (
+                authorization["test_kind"] == "functional"
+                and authorization["event_name"] == "workflow_dispatch"
+                and authorization["base_ref"] == BRANCH
+                and authorization["target_sha"] == capture_sha
+                and str(authorization["run_id"]) == os.environ.get("GITHUB_RUN_ID")
+                and str(authorization["run_attempt"]) == os.environ.get("GITHUB_RUN_ATTEMPT")
+            )
         return not authorization.get("sync_request") or sync_is_current(
             authorization["sync_request"], api
         )

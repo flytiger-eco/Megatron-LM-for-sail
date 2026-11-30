@@ -153,6 +153,8 @@ def repeat_environment(
 ) -> Iterator[dict]:
     config = control.m890_model_config(root / case["config_path"], case["name"])
     config.setdefault("ENV_VARS", {})["N_REPEAT"] = 1
+    if case["observation"] == "golden_capture":
+        config["ENV_VARS"]["SKIP_PYTEST"] = 1
     (directory / "model_config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
     # Upstream consumes these through the environment; no arguments reach its eval parser.
     env = dict(os.environ)
@@ -298,6 +300,33 @@ def run_repeat(manifest, root, case, directory, attempt, repeat, runner, deadlin
                     extraction_exit_code = exit_code
                     if exit_code != 0:
                         break
+                if (
+                    exit_code == 0
+                    and case["observation"] == "golden_capture"
+                    and results.phase_count(case) == 2
+                ):
+                    command = [
+                        sys.executable,
+                        "-m",
+                        "pytest",
+                        str(
+                            root
+                            / "tests/functional_tests/python_test_utils/test_pretraining_resume_checkpoint_pipeline.py"
+                        ),
+                        "--actual-values-first-run-path",
+                        str(directory / "observation.json"),
+                        "--actual-values-second-run-path",
+                        str(directory / "observation_2nd.json"),
+                        "--train-iters",
+                        str(case["effective_train_iters"]),
+                        "--model-config-path",
+                        str(directory / "model_config.yaml"),
+                    ]
+                    if case["approximate"]:
+                        command.append("--allow-nondeterministic-algo")
+                    exit_code = runner.run(
+                        command, cwd=root, env=env, log=directory / "driver.log", deadline=deadline
+                    )
     except (OSError, ValueError) as exc:
         error = str(exc)
     finally:

@@ -200,12 +200,20 @@ jobs:
         with:
           pattern: ${{ inputs.artifact_prefix }}functional-*
           path: results
-      - name: Require complete upstream pytest results for every repetition
+      - name: Verify functional evidence for every repetition
         env:
           PPU_ARTIFACT_PREFIX: ${{ inputs.artifact_prefix }}
         run: |
           python3 -I .ppu-ci/control/ppu_functional_results.py \
             --manifest .ppu-ci/manifest.json --results results
+      - name: Upload verified dev golden candidates
+        uses: actions/upload-artifact@v4
+        if: ${{ always() && !cancelled() && hashFiles('results/golden-candidates/provenance.json') != '' }}
+        with:
+          name: ${{ inputs.artifact_prefix }}ppu-dev-m890-goldens
+          path: results/golden-candidates/
+          if-no-files-found: error
+          retention-days: 7
       - name: Require successful execution and artifact upload for every matrix job
         if: ${{ always() && !cancelled() }}
         env:
