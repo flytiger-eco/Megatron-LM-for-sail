@@ -33,6 +33,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layer_config i
 from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
     CSALayerConfig,
 )
+from megatron.core.transformer.experimental_attention_variant.qsa_layer_config import QSALayerConfig
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.transformer_config import MLATransformerConfig
@@ -47,6 +48,7 @@ _EXPECTED_LAYER_CONFIG_CLASSES = {
     Symbols.HCA: CSALayerConfig,
     Symbols.MLA: MLALayerConfig,
     Symbols.WINDOW: CSALayerConfig,
+    Symbols.QSA: QSALayerConfig,
     Symbols.MLP: MLPLayerConfig,
     Symbols.MOE: MoELayerConfig,
 }
@@ -168,24 +170,6 @@ class TestValidateSegmentLayers:
     def setup_method(self):
         self.config = _make_transformer_config()
 
-    def test_legacy_valid_patterns(self):
-        """Test that valid segment patterns produce the correct layer type lists."""
-        test_cases = [
-            ("M*-M*-M*-", ['M', '*', '-', 'M', '*', '-', 'M', '*', '-']),
-            ("MMMMMMMMM", ['M'] * 9),
-            ("MM*-MM*-", ['M', 'M', '*', '-', 'M', 'M', '*', '-']),
-            ("E", ['E']),
-            ("", []),
-            ("GGG*GGG*", ['G', 'G', 'G', '*', 'G', 'G', 'G', '*']),
-            ("GEGEGE*E", ['G', 'E', 'G', 'E', 'G', 'E', '*', 'E']),
-            ("MDMD", ['M', 'D', 'M', 'D']),
-            ("K+K", ['K', '+', 'K']),
-            ("M+M+", ['M', '+', 'M', '+']),
-        ]
-        for pattern, expected in test_cases:
-            result = validate_segment_layers(pattern)
-            assert result == expected, f"Failed for pattern: {pattern}"
-
     def test_valid_patterns(self):
         """Test that valid segment patterns produce configs in the correct order."""
         for pattern in [
@@ -202,6 +186,20 @@ class TestValidateSegmentLayers:
         ]:
             result = validate_segment_layers(pattern, self.config)
             _assert_layer_config_types(result, pattern)
+
+    def test_qsa_symbol(self):
+        """'Q' (Qwen Sparse Attention) is GQA-based and NOT in the MLA family."""
+        assert Symbols.QSA == "Q"
+        assert layer_utils.is_valid_symbol(Symbols.QSA)
+        assert Symbols.QSA not in Symbols.MLA_ATTENTION
+        # Parses and is counted like any other layer.
+        _assert_layer_config_types(validate_segment_layers("GEGEGEQE", self.config), "GEGEGEQE")
+        assert get_hybrid_layer_counts("GEGEGEQE")["Q"] == 1
+        # Unlike the MLA family, 'Q' coexists with standard '*' attention...
+        validate_segment_layers("MQM*-", self.config)
+        # ...and does not trip the '*'-vs-MLA exclusivity check on its own.
+        with pytest.raises(ValueError):
+            validate_segment_layers("MQM*D", self.config)  # '*' + 'D' still forbidden
 
     def test_all_valid_pattern_characters(self):
         """Make sure all returned layers are valid."""
@@ -296,20 +294,6 @@ class TestValidateSegmentLayers:
         ]
         with pytest.raises(ValueError):
             validate_segment_layers("W*C", self.config)
-
-    def test_window_symbol(self):
-        """'W' (sliding-window-only DSv4 attention) is a first-class MLA layer symbol."""
-        assert Symbols.WINDOW == "W"
-        assert Symbols.WINDOW in Symbols.VALID_LAYERS
-        assert Symbols.WINDOW in Symbols.MLA_ATTENTION
-        # Parses and is counted like any other layer.
-        assert validate_segment_layers("WEWE") == ["W", "E", "W", "E"]
-        assert get_hybrid_layer_counts("WEWE")["W"] == 2
-        # 'W' coexists with the other MLA-family attentions (C/H/D)...
-        validate_segment_layers("WEDECEHE")
-        # ...but not with standard '*' attention.
-        with pytest.raises(ValueError):
-            validate_segment_layers("MWM*-")
 
 
 @pytest.mark.internal
@@ -525,243 +509,243 @@ class TestGetHybridLayerCounts:
 
     def test_simple_pattern(self):
         assert get_hybrid_layer_counts("M*M*") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 2,
+            '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_all_layer_types(self):
         # Not allowed to have both standard Attention and MLA/DSA, so we do separate asserts.
         assert get_hybrid_layer_counts("MG*-E") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 1,
+            'C': 0,
             'D': 0,
             'G': 1,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 1,
+            '+': 0,
             '-': 1,
             'E': 1,
+            'Q': 0,
+            'W': 0,
         }
         assert get_hybrid_layer_counts("MGD-E") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 0,
+            'C': 0,
             'D': 1,
             'G': 1,
+            'H': 0,
             'K': 0,
             'M': 1,
             '+': 0,
             '-': 1,
             'E': 1,
+            'Q': 0,
+            'W': 0,
         }
         assert get_hybrid_layer_counts("MG+-E") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 1,
+            'H': 0,
             'K': 0,
-            '+': 1,
             'M': 1,
+            '+': 1,
             '-': 1,
             'E': 1,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_with_pipes(self):
         # Pipes should be skipped in counting
         assert get_hybrid_layer_counts("M*|M*") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 2,
+            '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
         assert get_hybrid_layer_counts("M-M-|M-M*-") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 1,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 4,
+            '+': 0,
             '-': 4,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_with_mtp(self):
         # MTP pattern "MM" repeated 2 depths -> 4 extra mamba layers
         assert get_hybrid_layer_counts("M*M*/MM/MM") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 6,
+            '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_with_pipes_and_mtp(self):
         # Main: M-M-|M-M*- -> 1 attn, 4 mamba, 4 mlp
         # MTP: MM x 2 depths -> +4 mamba
         assert get_hybrid_layer_counts("M-M-|M-M*-/MM/MM") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 1,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 8,
+            '+': 0,
             '-': 4,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_moe_pattern(self):
         assert get_hybrid_layer_counts("MEME") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 2,
+            '+': 0,
             '-': 0,
             'E': 2,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_mtp_with_attention(self):
         # MTP pattern "*M" repeated 3 depths -> 3 attn + 3 mamba from MTP
         assert get_hybrid_layer_counts("MMMM/*M/*M/*M") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 3,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 7,
+            '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_gdn_pattern(self):
         assert get_hybrid_layer_counts("GMGM") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 2,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 2,
+            '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_gdn_hybrid_pattern(self):
         # GDN + Mamba + Attention
         assert get_hybrid_layer_counts("G*GM*") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 2,
+            'C': 0,
             'D': 0,
             'G': 2,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 1,
+            '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_dsa_pattern(self):
         assert get_hybrid_layer_counts("DMDM") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 0,
+            'C': 0,
             'D': 2,
             'G': 0,
+            'H': 0,
             'K': 0,
             'M': 2,
             '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
     def test_mla_pattern(self):
         assert get_hybrid_layer_counts("+M+M") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
             'M': 2,
             '+': 2,
             '-': 0,
             'E': 0,
-        }
-
-    def test_kda_pattern(self):
-        assert get_hybrid_layer_counts("K+K/K") == {
-            'C': 0,
-            'H': 0,
+            'Q': 0,
             'W': 0,
-            '*': 0,
-            'D': 0,
-            'G': 0,
-            'K': 3,
-            'M': 0,
-            '+': 1,
-            '-': 0,
-            'E': 0,
         }
 
     def test_empty_pattern(self):
         assert get_hybrid_layer_counts("") == {
-            'C': 0,
-            'H': 0,
-            'W': 0,
             '*': 0,
+            'C': 0,
             'D': 0,
             'G': 0,
+            'H': 0,
             'K': 0,
-            '+': 0,
             'M': 0,
+            '+': 0,
             '-': 0,
             'E': 0,
+            'Q': 0,
+            'W': 0,
         }
 
 
@@ -1114,13 +1098,6 @@ class TestGetLayerMapsFromLayerTypeList:
         assert mamba_map == {1: 0}
         assert mlp_map == {2: 0}
         assert moe_map == {3: 0}
-        assert maps[Symbols.KDA] == {}
-
-    def test_kda(self):
-        """KDA layers are tracked independently from MLA and standard attention."""
-        maps = get_layer_maps_from_layer_type_list(["K", "+", "K"])
-        assert maps[Symbols.KDA] == {0: 0, 2: 1}
-        assert maps[Symbols.MLA] == {1: 0}
 
     def test_dsa(self):
         """DSA layers have their own local cache indices."""

@@ -10,7 +10,6 @@ import numpy as np
 import torch
 
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
-from megatron.core.datasets.indexed_dataset import IndexedDataset
 from megatron.core.datasets.megatron_dataset import LowLevelDataset, MegatronDataset
 from megatron.core.datasets.utils import Split
 from megatron.training.datasets.utils import load_json_arg
@@ -40,7 +39,9 @@ class SFTLowLevelDataset:
         try:
             from datasets import load_dataset
         except ImportError:
-            raise ImportError("SFTDataset currently requires datasets library to be installed")
+            raise ImportError(
+                "SFTDataset currently requires datasets library to be installed"
+            )
         self.dataset = load_dataset("json", data_files=dataset_path, split="all")
 
     def __len__(self) -> int:
@@ -87,29 +88,25 @@ class SFTDataset(MegatronDataset):
                     split_conversations.append(current)
                 current = [msg]  # Then start the new conversation
             else:
-                current.append(msg)  # Continue accumulating the current conversation
+                current.append(msg) # Continue accumulating the current conversation
         if current:  # Store any remaining conversation
             split_conversations.append(current)
         return split_conversations
 
     def _calculate_padding_divisor(self) -> int:
         """
-        Calculate the divisor used for sequence padding.
-        tp_pad = tp_size * 2 if tp_size > 1 else 1
-        cp_pad = cp_size * 2 if cp_size > 1 else 1
-        cp_pad = cp_pad * dp_size if dynamic_cp else cp_pad
-        divisor = cp_pad * tp_pad
+            Calculate the divisor used for sequence padding.
+            tp_pad = tp_size * 2 if tp_size > 1 else 1
+            cp_pad = cp_size * 2 if cp_size > 1 else 1
+            cp_pad = cp_pad * dp_size if dynamic_cp else cp_pad
+            divisor = cp_pad * tp_pad
         """
         if self.config.dynamic_context_parallel:
             # Dynamic CP: consider both CP and DP
             cp_pad = self.config.data_parallel_size * self.config.context_parallel_size * 2
         else:
             # Standard CP: only consider CP
-            cp_pad = (
-                self.config.context_parallel_size * 2
-                if self.config.context_parallel_size > 1
-                else 1
-            )
+            cp_pad = self.config.context_parallel_size * 2 if self.config.context_parallel_size > 1 else 1
         tp_pad = self.config.sequence_parallel_size if self.config.sequence_parallel_size > 0 else 1
         divisor = cp_pad * tp_pad
         # TODO(tailaim): do we need to pad for FP8 execution?
@@ -127,7 +124,7 @@ class SFTDataset(MegatronDataset):
         def extend_with_padding(tokens, targets, positions, pad_len):
             tokens.extend([pad] * pad_len)
             targets.extend([pad] * pad_len)
-            positions.extend(range(positions[-1] + 1, positions[-1] + 1 + pad_len))
+            positions.extend(range(positions[-1]+1, positions[-1]+1+pad_len))
 
         pack_tokens = []
         pack_targets = []
@@ -144,6 +141,7 @@ class SFTDataset(MegatronDataset):
 
             tokens_list = tokens.tolist()
             targets_list = targets.tolist()
+
 
             pack_tokens.extend(tokens_list)
             pack_targets.extend(targets_list)
@@ -170,7 +168,7 @@ class SFTDataset(MegatronDataset):
                 pack_targets = pack_targets[:max_body]
                 pack_tokens.append(pad)
                 pack_targets.append(pad)
-                pack_positions = pack_positions[: pack_length + 1]
+                pack_positions = pack_positions[:pack_length+1]
                 # Note len({pack_tokens, pack_targets, pack_positions}) should be pack_length + 1
                 cu_seqlens[-1] = len(pack_tokens) - 1
                 break
@@ -187,8 +185,8 @@ class SFTDataset(MegatronDataset):
         assert len(pack_positions) == pack_length + 1
 
         # Align and convert to tensors
-        input_ids = torch.tensor(pack_tokens[:-1], dtype=torch.int64)
-        labels = torch.tensor(pack_targets[1:], dtype=torch.int64)
+        input_ids    = torch.tensor(pack_tokens[:-1],  dtype=torch.int64)
+        labels       = torch.tensor(pack_targets[1:], dtype=torch.int64)
         position_ids = torch.tensor(pack_positions[:-1], dtype=torch.int64)
 
         # Loss mask.
@@ -211,8 +209,10 @@ class SFTDataset(MegatronDataset):
         # stack samples with different numbers of documents.  Trailing
         # entries are filled with pack_length; the merge helper strips
         # them later.
-        padded_cu_seqlens = torch.full((pack_length + 1,), pack_length, dtype=torch.int32)
-        padded_cu_seqlens[: cu_seqlens.numel()] = cu_seqlens
+        padded_cu_seqlens = torch.full(
+            (pack_length + 1,), pack_length, dtype=torch.int32,
+        )
+        padded_cu_seqlens[:cu_seqlens.numel()] = cu_seqlens
 
         return {
             'tokens': input_ids,
@@ -226,26 +226,14 @@ class SFTDataset(MegatronDataset):
 
 
 class MockSFTLowLevelDataset:
-    """The low-level mock dataset for SFT.
-
-    Sequence lengths count content tokens, excluding the EOD appended by the
-    high-level dataset. The next-token shift therefore preserves the configured
-    length before truncation and padding.
+    """The low-level mock dataset for SFT
 
     Args:
-        mode (str): One of 'file', 'distribution', or 'verification'.
-        vocab_size (Optional[int]): Tokenizer vocabulary size. Required for the generated
-            'file' and 'distribution' modes and ignored by 'verification' mode.
+        mode (str): Either 'file' or 'distribution'.
         **kwargs: Additional arguments depending on mode.
             For mode='file': path (str) - path to a CSV file with sequence lengths.
             For mode='distribution': type (str), min_seq_len (int), max_seq_len (int),
                 mean_seq_len (int), and distribution-specific params (e.g. lognormal_sigma).
-            For mode='verification': data_path (str) - prefix path to an IndexedDataset
-                (.bin/.idx files). Optional lognormal distribution params same as
-                'distribution' mode (defaults: min_seq_len=100, max_seq_len=4096,
-                mean_seq_len=2048, lognormal_sigma=1.1).
-        format (str): Output format for MockSFTDataset. Either 'thd' (default, sequence
-            packing with cu_seqlens) or 'sbhd' (padded to seq_length, no cu_seqlens).
     """
 
     seed: int = 0
@@ -254,17 +242,8 @@ class MockSFTLowLevelDataset:
     size: int = 1000000
     """The hard-coded number of sequence to generate"""
 
-    def __init__(self, mode: str, vocab_size: Optional[int] = None, **kwargs) -> None:
+    def __init__(self, mode: str, **kwargs) -> None:
         np.random.seed(self.seed)
-        self.format = kwargs.get("format", "thd")
-        self.vocab_size = vocab_size
-
-        if mode in ("file", "distribution") and (vocab_size is None or vocab_size < 2):
-            raise ValueError(
-                "Generated mock data requires vocab_size >= 2. If tokenizer.vocab_size is "
-                "unavailable, set vocab_size in the mock dataset config JSON; "
-                f"got {vocab_size}."
-            )
 
         if mode == "file":
             # One sequence length per CSV line; non-numeric cells (e.g. a
@@ -294,22 +273,8 @@ class MockSFTLowLevelDataset:
                 )
             else:
                 raise ValueError(f"Unsupported distribution type {kwargs['type']}")
-        elif mode == "verification":
-            # Load real tokens from an IndexedDataset for realistic loss curves.
-            # Sequence lengths are drawn from a lognormal distribution (same as
-            # "distribution" mode) to allow controlled comparison of THD vs SBHD.
-            self.indexed_dataset = IndexedDataset(kwargs["data_path"])
-            min_seq_len = kwargs.get("min_seq_len", 100)
-            max_seq_len = kwargs.get("max_seq_len", 4096)
-            mean_seq_len = kwargs.get("mean_seq_len", 2048)
-            lognormal_sigma = kwargs.get("lognormal_sigma", 1.1)
-            self.sequence_lengths = self.generate_lognormal_samples(
-                self.size, mean_seq_len, lognormal_sigma, min_seq_len, max_seq_len
-            )
         else:
-            raise ValueError(
-                f"Unsupported mode '{mode}', must be 'file', 'distribution', or 'verification'"
-            )
+            raise ValueError(f"Unsupported mode '{mode}', must be 'file' or 'distribution'")
 
     def generate_lognormal_samples(self, size, mean, sigma, min_seq_len, max_seq_len):
         mu = np.log(mean) - sigma**2 / 2
@@ -320,39 +285,13 @@ class MockSFTLowLevelDataset:
     def __len__(self) -> int:
         return self.size
 
-    def __getitem__(self, idx: int) -> np.ndarray:
-        # Return the configured number of content tokens. The high-level
-        # dataset appends EOD to supply the extra target for the next-token shift.
-        length = int(self.sequence_lengths[idx % self.size])
-        if hasattr(self, 'indexed_dataset'):
-            target = length
-            num_docs = len(self.indexed_dataset)
-            doc_idx = idx % num_docs
-            raw = self.indexed_dataset[doc_idx]
-            if len(raw) >= target:
-                sample = raw[:target]
-            else:
-                # Concatenate documents until we reach the target length.
-                chunks = [raw]
-                total = len(raw)
-                next_doc = doc_idx + 1
-                while total < target:
-                    raw_next = self.indexed_dataset[next_doc % num_docs]
-                    need = target - total
-                    chunks.append(raw_next[:need])
-                    total += min(len(raw_next), need)
-                    next_doc += 1
-                sample = np.concatenate(chunks)[:target]
-            assert len(sample) == target
-            return sample.astype(np.int64)
-        else:
-            assert self.vocab_size is not None and self.vocab_size >= 2
-            sample = np.arange(1, length + 1, dtype=np.int64)
-            # Preserve the original positive-token invariant while bounding IDs to the
-            # tokenizer vocabulary. In particular, do not synthesize token 0, which is
-            # commonly used as EOD/padding and therefore masked out of the loss.
-            sample = (sample - 1) % (self.vocab_size - 1) + 1
-            return sample
+    def __getitem__(self, idx: int) -> List[np.ndarray]:
+        # the length of sample is 'length', but only length-1 elements are generated here,
+        # because an eod token will be appended at the end later in SFTDataset
+
+        length = self.sequence_lengths[idx % self.size]
+        sample = np.arange(1, length, dtype=np.int64)
+        return sample
 
 
 class MockSFTDataset(SFTDataset):
@@ -382,7 +321,6 @@ class MockSFTDataset(SFTDataset):
             }
         else:
             mock_config = load_json_arg(config.sft_mock_dataset_config_json)
-        mock_config.setdefault("vocab_size", getattr(config.tokenizer, "vocab_size", None))
         return MockSFTLowLevelDataset(**mock_config)
 
     def __len__(self) -> int:
@@ -394,68 +332,78 @@ class MockSFTDataset(SFTDataset):
         pack_length = self.config.sequence_length
         eod = tokenizer.eod
         pad = tokenizer.pad
+        # `pad` is a *label* sentinel here and may legitimately be negative -- vocab-parallel
+        # cross-entropy masks targets outside the local vocabulary range, and the loss mask
+        # below keys off it. The input stream has no such freedom: every id it carries is fed
+        # to an embedding and to the hashing of any token-indexed memory, so a negative one
+        # aborts the step in a gather kernel. NullTokenizer, which every mock run uses,
+        # defaults `pad_id` to -1 (set --null-tokenizer-pad-id to choose another), so fall
+        # back to EOD for the tokens while leaving the targets as they were.
+        pad_input = pad if pad is not None and pad >= 0 else eod
 
         tokens = self.dataset[int(self.indices[idx % len(self.indices)])]
 
-        # Add the extra target needed to preserve the content length after shift.
-        tokens_list = tokens.tolist()
-        tokens_list.append(eod)
-        if len(tokens_list) > pack_length + 1:
-            tokens_list = tokens_list[:pack_length] + [eod]
-        valid_len = len(tokens_list) - 1
-
-        if self.dataset.format == "sbhd":
-            # SBHD format: single padded sequence without cu_seqlens.
-            # Pad to pack_length + 1 (offset by 1 for input/label split).
-            pad_len = pack_length + 1 - len(tokens_list)
-            if pad_len > 0:
-                tokens_list = tokens_list + [pad] * pad_len
-            assert len(tokens_list) == pack_length + 1
-            input_ids = torch.tensor(tokens_list[:-1], dtype=torch.int64)
-            labels = torch.tensor(tokens_list[1:], dtype=torch.int64)
-            # Position IDs are sequential across the entire sequence including padding,
-            # matching GPTDataset behavior for standard (non-packed) training.
-            position_ids = torch.arange(pack_length, dtype=torch.int64)
-            loss_mask = torch.ones(pack_length, dtype=torch.float32)
-            loss_mask[valid_len:] = 0.0
-            return {
-                'tokens': input_ids,
-                'labels': labels,
-                'loss_mask': loss_mask,
-                'position_ids': position_ids,
-            }
-
-        # THD format (sequence packing) below.
-        def extend_with_padding(tokens, positions, pad_len):
-            tokens.extend([pad] * pad_len)
+        def extend_with_padding(tokens, targets, positions, pad_len):
+            tokens.extend([pad_input] * pad_len)
+            targets.extend([pad] * pad_len)
             positions.extend(range(positions[-1] + 1, positions[-1] + 1 + pad_len))
 
+        # Convert tokens to list and add EOD
+        tokens_list = tokens.tolist()
+        if tokens_list[-1] != eod:
+            tokens_list.append(eod)
+        targets_list = list(tokens_list)
+
         pack_tokens = list(tokens_list)
-        pack_positions = list(range(len(pack_tokens)))
+        pack_targets = list(targets_list)
+        pack_positions = list(range(len(tokens_list)))
+        cu_seqlens = [0]
 
-        # Pad to pad_granularity alignment (tp * cp * 2).
-        # We need final length (after shift) to be divisible by pad_granularity.
-        pad_granularity = self._calculate_padding_divisor()
-        final_len = len(pack_tokens) - 1
-        mod_token_count = final_len % pad_granularity
-        if mod_token_count != 0:
-            pad_len = pad_granularity - mod_token_count
-            extend_with_padding(pack_tokens, pack_positions, pad_len)
+        # Pad to padding_divisor alignment
+        if self.padding_divisor > 1:
+            mod_token_count = len(pack_tokens) % self.padding_divisor
+            if mod_token_count != 0:
+                pad_len = self.padding_divisor - mod_token_count
+                extend_with_padding(pack_tokens, pack_targets, pack_positions, pad_len)
 
-        # Apply shift for next-token prediction.
+        # Record padded boundary after padding
+        cu_seqlens.append(len(pack_tokens))
+
+        # Handle any necessary truncation
+        if len(pack_tokens) >= pack_length + 1:  # +1 here to account for later alignment
+            max_body = pack_length - 1
+            pack_tokens = pack_tokens[:max_body]
+            pack_targets = pack_targets[:max_body]
+            pack_tokens.extend([eod, pad_input])
+            pack_targets.extend([eod, pad])
+            pack_positions = pack_positions[:pack_length + 1]
+            cu_seqlens[-1] = len(pack_tokens) - 1
+
+        # Handle any necessary padding
+        if len(pack_tokens) < pack_length + 1:  # +1 here to account for later alignment
+            pad_len = pack_length + 1 - len(pack_tokens)
+            extend_with_padding(pack_tokens, pack_targets, pack_positions, pad_len)
+            cu_seqlens[-1] = len(pack_tokens) - 1
+
+        assert len(pack_tokens) == pack_length + 1
+        assert len(pack_targets) == pack_length + 1
+        assert len(pack_positions) == pack_length + 1
+
+        # Align and convert to tensors
         input_ids = torch.tensor(pack_tokens[:-1], dtype=torch.int64)
-        labels = torch.tensor(pack_tokens[1:], dtype=torch.int64)
+        labels = torch.tensor(pack_targets[1:], dtype=torch.int64)
         position_ids = torch.tensor(pack_positions[:-1], dtype=torch.int64)
 
-        seq_len = len(input_ids)
-        cu_seqlens = [0, seq_len]
+        # Loss mask
+        loss_mask = torch.ones(pack_length, dtype=torch.float32)
+        loss_mask[labels == pad] = 0.0
+        loss_mask[labels == IGNORE_INDEX] = 0.0
 
-        # Mask padding by position so a real EOD target stays valid when pad == eod.
-        loss_mask = torch.ones(seq_len, dtype=torch.float32)
-        loss_mask[valid_len:] = 0.0
-
+        assert len(cu_seqlens) >= 2
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32)
-        max_seqlen = torch.tensor(seq_len, dtype=torch.int32)
+        # Calculating max_seqlen here because of possible effects of truncation and padding
+        adjacent_diffs = cu_seqlens[1:] - cu_seqlens[:-1]
+        max_seqlen = adjacent_diffs.max()  # max_seqlen is a 0-D tensor
 
         return {
             'tokens': input_ids,

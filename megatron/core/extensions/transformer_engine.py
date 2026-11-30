@@ -22,13 +22,9 @@ from torch import Tensor
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
-from megatron.core.activations import situlu
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
-from megatron.core.extensions.transformer_engine_int4_fake_qat import (
-    maybe_fake_quantize_int4_weight_tensors,
-)
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.norm.torch_norm import LayerNormInterface
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
@@ -763,13 +759,6 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                     layer_type = te.pytorch.ops.GEGLU
                 elif config.activation_func == F.relu:
                     layer_type = te.pytorch.ops.ReGLU
-                elif config.activation_func is situlu:
-                    layer_type = getattr(te.pytorch.ops, "SiTUGLU", None)
-                    if layer_type is None:
-                        raise RuntimeError(
-                            "SiTU-GLU requires Transformer Engine with "
-                            "pytorch.ops.SiTUGLU support."
-                        )
             else:
                 if config.activation_func == F.gelu:
                     layer_type = te.pytorch.ops.GELU
@@ -783,14 +772,10 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                     layer_type = te.pytorch.ops.SiLU
             if layer_type is None:
                 raise Exception(
-                    'Only SwiGLU, SiTU-GLU, GEGLU, ReGLU, GELU, ReLU, SiLU are supported by '
+                    'Only SwiGLU, GEGLU, ReGLU, GELU, ReLU, SiLU are supported by '
                     'transformer engine. Please set use_te_activation_func=False'
                 )
             activation_func_kwargs = {}
-            if config.activation_func is situlu:
-                activation_func_kwargs.update(
-                    beta1=config.situ_glu_beta1, beta2=config.situ_glu_beta2
-                )
             if config.activation_func_fp8_input_store:
                 activation_func_kwargs["cache_quantized_input"] = True
             layer = layer_type(**activation_func_kwargs)
@@ -1162,17 +1147,9 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         return op
 
     def _make_te_ops_activation(
-        activation_func: Callable,
-        gated_linear_unit: bool,
-        cache_quantized_input: bool,
-        situ_glu_beta1: Optional[float] = None,
-        situ_glu_beta2: Optional[float] = None,
+        activation_func: Callable, gated_linear_unit: bool, cache_quantized_input: bool
     ) -> te.pytorch.ops.FusibleOperation:
-        """Construct a TE activation op.
-
-        ``situ_glu_beta1``/``situ_glu_beta2`` are only used for SiTU-GLU
-        (``activation_func=situlu``, ``gated_linear_unit=True``).
-        """
+        """Construct a TE activation op."""
         op_type = None
         if (activation_func, gated_linear_unit) == (F.gelu, False):
             op_type = te.pytorch.ops.GELU
@@ -1188,12 +1165,6 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             op_type = te.pytorch.ops.ReLU
         elif (activation_func, gated_linear_unit) == (F.relu, True):
             op_type = te.pytorch.ops.ReGLU
-        elif (activation_func, gated_linear_unit) == (situlu, True):
-            op_type = getattr(te.pytorch.ops, "SiTUGLU", None)
-            if op_type is None:
-                raise RuntimeError(
-                    "SiTU-GLU requires Transformer Engine with " "pytorch.ops.SiTUGLU support."
-                )
 
         if op_type is None:
             raise NotImplementedError(
@@ -1203,8 +1174,6 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             )
 
         kwargs = {}
-        if activation_func is situlu:
-            kwargs.update(beta1=situ_glu_beta1, beta2=situ_glu_beta2)
         if is_te_min_version("2.3"):
             kwargs["cache_quantized_input"] = cache_quantized_input
         return op_type(**kwargs)
@@ -1538,11 +1507,8 @@ class TELinear(te.pytorch.Linear):
                     # Reduce the gradient further on the TP group since the weight is
                     # duplicated across TP ranks
                     setattr(param, "sequence_parallel", self.config.sequence_parallel)
-                    # TE stamps partition_dim=0 when parallel_mode=None. Restore the canonical
-                    # tensor-parallel metadata for parameters replicated across TP ranks.
+                    # Mark as NOT tensor parallel since weight is duplicated
                     setattr(param, "tensor_model_parallel", False)
-                    setattr(param, "partition_dim", -1)
-                    setattr(param, "partition_stride", 1)
 
         tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=is_expert)
         self._tp_group = tp_group
@@ -1602,143 +1568,6 @@ class TELinear(te.pytorch.Linear):
             super().backward_dw()
 
 
-class TERMSNormDuplicatedLinear(te.pytorch.LayerNormLinear):
-    """Transformer Engine RMSNormLinear with weights duplicated across TP ranks."""
-
-    def __init__(
-        self,
-        input_size: int,
-        output_size: int,
-        *,
-        parallel_mode: Optional[str],
-        config: TransformerConfig,
-        init_method: Callable,
-        bias: bool,
-        skip_bias_add: bool,
-        skip_weight_param_allocation: bool,
-        is_expert: bool = False,
-        tp_group: Optional[torch.distributed.ProcessGroup] = None,
-        name: str | None = None,
-    ):
-        if not HAVE_TE:
-            raise ImportError(
-                "Transformer Engine is not installed. "
-                "Please install it with `pip install transformer-engine`."
-            )
-        if parallel_mode != "duplicated":
-            raise ValueError("TERMSNormDuplicatedLinear requires parallel_mode='duplicated'.")
-        if is_expert:
-            raise ValueError("TERMSNormDuplicatedLinear does not support expert parameters.")
-        if skip_weight_param_allocation:
-            raise ValueError(
-                "Transformer Engine linear layers do not support skip_weight_param_allocation"
-            )
-
-        self.config = config
-        self.te_return_bias = skip_bias_add and bias
-        self.is_first_microbatch = True
-        self.disable_parameter_transpose_cache = self.config.disable_parameter_transpose_cache
-        self.rng_tracker_name = get_data_parallel_rng_tracker_name()
-
-        extra_kwargs = _get_extra_te_kwargs(config)
-        if self.config.delay_wgrad_compute:
-            if is_te_min_version("2.3.0"):
-                extra_kwargs["delay_wgrad_compute"] = True
-            else:
-                raise RuntimeError("Only TE with version >=2.3.0 supports delay_wgrad_compute now.")
-
-        self.te_quant_params: Optional[TEQuantizationParams] = None
-        quant_config = get_quant_config_or_none(name, config.quant_recipe)
-        self.finish_init(quant_config)
-        init_quant_context = _get_fp8_model_init_for_quant_params(
-            self.te_quant_params, torch.is_grad_enabled()
-        )
-
-        # TODO: When GTP reaches LatentMoE on dev, accept its rematerialization and replica
-        # groups here and wrap TE construction in `_init_gtp_remat_context` with
-        # `rng_via_kwarg=False`. GTP should shard only the linear weight's output dimension
-        # (including any alignment padding); the RMSNorm scale stays replicated at [input_size],
-        # and the rematerialized output keeps the logical [..., output_size] shape.
-        with init_quant_context:
-            super().__init__(
-                in_features=input_size,
-                out_features=output_size,
-                eps=self.config.layernorm_epsilon,
-                sequence_parallel=False,
-                fuse_wgrad_accumulation=self.config.gradient_accumulation_fusion,
-                tp_group=None,
-                tp_size=1,
-                get_rng_state_tracker=(
-                    get_cuda_rng_tracker if get_cuda_rng_tracker().is_initialized() else None
-                ),
-                init_method=condition_init_method(config, init_method),
-                bias=bias,
-                normalization="RMSNorm",
-                return_bias=self.te_return_bias,
-                parallel_mode=None,
-                return_layernorm_output=False,
-                zero_centered_gamma=self.config.layernorm_zero_centered_gamma,
-                **extra_kwargs,
-            )
-
-        # TODO: With GTP, restore the optional bias after pre-sharded TE construction. GTP
-        # shards only the linear weight, so bias must remain replicated at [output_size].
-        self._tp_group = (
-            tp_group
-            if tp_group is not None
-            else get_tensor_model_parallel_group_if_none(tp_group, is_expert=False)
-        )
-        for param in self.parameters():
-            setattr(param, "allreduce", True)
-            setattr(param, "sequence_parallel", self.config.sequence_parallel)
-            setattr(param, "tensor_model_parallel", False)
-            setattr(param, "partition_dim", -1)
-            setattr(param, "partition_stride", 1)
-
-    def finish_init(self, quantization_config: QuantizationConfig):
-        """Post-init of quantization override."""
-        if quantization_config is None:
-            self.te_quant_params = None
-        else:
-            self.te_quant_params = TEQuantizationParams.parse_from_config(quantization_config)
-
-    def will_execute_quantized(self, is_context_quantized: bool) -> bool:
-        """Return whether the module is configured to execute quantized."""
-        return _get_should_context_be_quantized_params(
-            self.te_quant_params, self.training, is_context_quantized
-        )
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Apply RMSNorm followed by the duplicated linear projection."""
-        _is_first_microbatch = (
-            None if self.disable_parameter_transpose_cache else self.is_first_microbatch
-        )
-        quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
-        with quant_context:
-            out = super().forward(x, is_first_microbatch=_is_first_microbatch)
-        self.is_first_microbatch = False
-        if self.te_return_bias:
-            return out
-        return out, None
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Replicate parameters across TP and DP checkpoint coordinates."""
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            None,
-            sharded_offsets,
-            tp_group=self._tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
-    def backward_dw(self):
-        """Compute weight gradients when delayed wgrad computation is enabled."""
-        if self.config.delay_wgrad_compute:
-            super().backward_dw()
-
-
 class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
     """Wrapper for the Transformer-Engine's `LayerNormLinear` layer
     that combines layernorm and linear layers."""
@@ -1759,14 +1588,11 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         stride: int = 1,
         name: str | None = None,
-        eps: float | None = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
         """
         Args:
             name (str | None): module instance name passed top-down from its paranet module
-            eps (float | None): Epsilon for the fused layer norm. Defaults to
-                ``config.layernorm_epsilon`` when ``None``.
             pg_collection (ProcessGroupCollection | None): process groups used by this layer.
                 Falls back to the MPU global process groups when not given.
         """
@@ -1886,7 +1712,7 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             super().__init__(
                 in_features=input_size,
                 out_features=gtp_output_size,
-                eps=self.config.layernorm_epsilon if eps is None else eps,
+                eps=self.config.layernorm_epsilon,
                 sequence_parallel=self.config.sequence_parallel,
                 fuse_wgrad_accumulation=self.config.gradient_accumulation_fusion,
                 tp_group=tp_group if torch.distributed.is_initialized() else None,
@@ -2705,19 +2531,17 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             self.kept_packed_seq_params.discard("cu_seqlens_q_padded")
             self.kept_packed_seq_params.discard("cu_seqlens_kv_padded")
 
-        # These fields are MCore-only and should not be forwarded to TE attention.
-        # total_tokens and seq_idx are only for Mamba; tokens_per_sample is only for
-        # MoE sequence-level aux loss reshaping; cp_partition_mode and cp_partition_route
-        # are MCore CP metadata.
+        # total_tokens and seq_idx are only for Mamba and should not be forwarded to TE attention.
+        # tokens_per_sample is only for MoE sequence-level aux loss reshaping.
         self.kept_packed_seq_params.discard("total_tokens")
         self.kept_packed_seq_params.discard("seq_idx")
         self.kept_packed_seq_params.discard("tokens_per_sample")
-        self.kept_packed_seq_params.discard("cp_partition_mode")
-        self.kept_packed_seq_params.discard("cp_partition_route")
         self.kept_packed_seq_params.discard("cp_scatter_cache")
-        self.kept_packed_seq_params.discard("cp_singleton_group")
         # Runtime groups belong to MCore layout conversion and CP binding, not TE's forward API.
         self.kept_packed_seq_params.difference_update({"cp_group", "local_cp_size", "tp_cp_group"})
+        # padding_mask marks THD padding slots for Megatron-side token aggregates (QSA indexer
+        # loss, Engram buckets); TE attention gets the padding from cu_seqlens instead.
+        self.kept_packed_seq_params.discard("padding_mask")
 
         if get_te_version() < PkgVersion("2.2.0"):
             self.kept_packed_seq_params.discard("pad_between_seqs")
@@ -3328,13 +3152,6 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 return out
             return out, None
 
-        def _get_weight_tensors(self):
-            """Get the weight tensors of the module."""
-            weight_tensors = super()._get_weight_tensors()
-            return maybe_fake_quantize_int4_weight_tensors(
-                self.config, self.delay_wgrad_compute, weight_tensors
-            )
-
         def _encode_extra_state(self, state):
             # TE 2.0 changed the format of extra_state to be a byte tensor
             if is_te_min_version("2.0.0"):
@@ -3683,8 +3500,6 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 self.activation_func,
                 self.config.gated_linear_unit,
                 self.config.activation_func_fp8_input_store,
-                situ_glu_beta1=self.config.situ_glu_beta1,
-                situ_glu_beta2=self.config.situ_glu_beta2,
             )
             fused_impl.append(op)
 
@@ -3777,23 +3592,14 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                     f"{self.__class__.__name__} does not support add_bias_linear=True; "
                     "the CuTeGEMM fused kernel requires bias-free linear layers."
                 )
-            if not self.config.gated_linear_unit or self.config.activation_func not in (
-                F.silu,
-                situlu,
-            ):
+            if self.config.activation_func != F.silu or not self.config.gated_linear_unit:
                 raise ValueError(
-                    f"{self.__class__.__name__} requires SwiGLU or SiTU-GLU activation "
-                    "with gated_linear_unit=True "
+                    f"{self.__class__.__name__} requires SwiGLU activation "
+                    "(activation_func=F.silu, gated_linear_unit=True) "
                     "for the CuTeGEMM fused kernel, but got "
                     f"activation_func={self.config.activation_func}, "
                     f"gated_linear_unit={self.config.gated_linear_unit}."
                 )
-            if self.config.activation_func is situlu:
-                if not hasattr(te.pytorch.ops, "ScaledSiTUGLU"):
-                    raise RuntimeError(
-                        "SiTU-GLU requires Transformer Engine with "
-                        "pytorch.ops.ScaledSiTUGLU support."
-                    )
             self._grouped_linear_kwargs = {}
             if "split_alignment" in inspect.signature(te.pytorch.ops.GroupedLinear).parameters:
                 self._grouped_linear_kwargs["split_alignment"] = (
@@ -3881,19 +3687,9 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             op._glu_interleave_size = _GLU_INTERLEAVE_SIZE  # signals fuser_forward to interleave
             fused_impl.append(op)
 
-            if self.config.activation_func is situlu:
-                # ScaledSiTUGLU with glu_interleave_size=32.
-                fused_impl.append(
-                    te.pytorch.ops.ScaledSiTUGLU(
-                        glu_interleave_size=32,
-                        beta1=self.config.situ_glu_beta1,
-                        beta2=self.config.situ_glu_beta2,
-                    )
-                )
-            else:
-                # ScaledSwiGLU with glu_interleave_size=32
-                # Required by ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8
-                fused_impl.append(te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=32))
+            # ScaledSwiGLU with glu_interleave_size=32
+            # Required by ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8
+            fused_impl.append(te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=32))
 
             # FC2: GroupedLinear(num_groups=1) instead of BasicLinear
             weight = self.linear_fc2.weight
@@ -4037,13 +3833,8 @@ if HAVE_TE and is_te_min_version("1.13.0"):
 
             return out, bias
 
-    # ``TEFusedDenseMLP`` is the original dev name for the main-side
-    # ``TEFusedMLPWithGroupedLinear`` class. Keep it importable for dev callers.
-    TEFusedDenseMLP = TEFusedMLPWithGroupedLinear
-
 else:
     TEFusedMLP = None  # type: ignore[assignment, misc]
-    TEFusedDenseMLP = None  # type: ignore[assignment, misc]
     TEFusedMLPWithGroupedLinear = None  # type: ignore[assignment, misc]
 
 
@@ -4130,9 +3921,6 @@ def te_checkpoint(
 
     from transformer_engine.pytorch.distributed import checkpoint
 
-    from megatron.core.utils import with_current_cuda_device
-
-    forward_func = with_current_cuda_device(forward_func)
     initial_forward = True
 
     def forward_func_without_recomputed_observations(*forward_args, **forward_kwargs):
@@ -4329,6 +4117,9 @@ try:
 except ImportError:
     fused_permute_and_pad_with_probs = None
 
+# The label TE's cross entropy skips (the default of its CrossEntropyFunction).
+_TE_CROSS_ENTROPY_IGNORE_INDEX = -100
+
 try:
     from transformer_engine.pytorch.cross_entropy import parallel_cross_entropy
 
@@ -4366,8 +4157,7 @@ try:
         if _TE_SUPPORTS_CG_CAPTURABLE:
             # Use the CUDA graph-capturable version of the loss function.
             parallel_cross_entropy_kwargs["is_cg_capturable"] = is_cg_capturable
-            # According to TE CrossEntropyFunction, ignore_idx defaults to -100
-            parallel_cross_entropy_kwargs["ignore_idx"] = -100
+            parallel_cross_entropy_kwargs["ignore_idx"] = _TE_CROSS_ENTROPY_IGNORE_INDEX
         if return_argmax:
             if not _TE_FUSED_PARALLEL_CE_RETURN_ARGMAX:
                 return parallel_cross_entropy(logits, labels, **parallel_cross_entropy_kwargs), None
@@ -4394,6 +4184,10 @@ def te_cross_entropy(
     if te_parallel_cross_entropy is None:
         raise RuntimeError("Trying to use a TE block when it's not present.")
     labels = torch.as_strided(labels, labels.size(), (labels.size()[1], 1))
+    # TE skips only its ignore index. Callers mark the positions their loss mask drops with any id
+    # outside the vocabulary (the null tokenizer pads with -1); TE would index the logits with it
+    # and return a NaN there, which the mask cannot remove (NaN * 0).
+    labels = labels.masked_fill(labels < 0, _TE_CROSS_ENTROPY_IGNORE_INDEX)
     return te_parallel_cross_entropy(
         logits,
         labels,

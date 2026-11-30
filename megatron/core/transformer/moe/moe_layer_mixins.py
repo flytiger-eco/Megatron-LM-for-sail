@@ -32,6 +32,20 @@ class TEPartialCaptureMoEMixin:
             ):
                 self.run_shared_experts_after_router = False
 
+    def _te_cuda_graph_outputs_shared_expert(self) -> bool:
+        """Whether a ``moe_router`` partial CUDA graph outputs the shared expert's result.
+
+        True when the shared expert runs inside the graph: it exists and is not overlapped
+        with the expert-parallel communication. A megakernel layer's router-prefix graph has
+        no shared-expert output: the shared expert is fused into the eager megakernel (capture
+        is refused otherwise, see MoELayer._megakernel_capture_outputs).
+        """
+        return (
+            self.config.moe_shared_expert_intermediate_size is not None
+            and not self.config.moe_shared_expert_overlap
+            and getattr(self, "megakernel_experts", None) is None
+        )
+
     def _te_cuda_graph_resume(self, cuda_graph_output, padding_mask, packed_seq_params=None):
         """Restore captured intermediates and resume the eager MoE steps.
 
@@ -39,10 +53,7 @@ class TEPartialCaptureMoEMixin:
         remaining work and receives (hidden_states, probs, shared_expert_output).
         """
         shared_expert_output, routing_map = None, None
-        if (
-            self.config.moe_shared_expert_intermediate_size is not None
-            and not self.config.moe_shared_expert_overlap
-        ):
+        if self._te_cuda_graph_outputs_shared_expert():
             # The shared expert output is the last second element in the CUDA graph output.
             shared_expert_output = cuda_graph_output.pop()
 
@@ -56,7 +67,11 @@ class TEPartialCaptureMoEMixin:
                 valid_cudagraph_attrs
             ), f"attr_outputs: {len(attr_outputs)} != {len(valid_cudagraph_attrs)}"
             for i, attr_name in enumerate(valid_cudagraph_attrs):
-                self.token_dispatcher.set_cudagraph_attr(attr_name, attr_outputs[i])
+                hier_attr_name = attr_name.split('.')
+                attr = self.token_dispatcher
+                for name in hier_attr_name[:-1]:
+                    attr = getattr(attr, name)
+                setattr(attr, hier_attr_name[-1], attr_outputs[i])
         else:
             # CUDA graph output is [hidden_states, probs, routing_map].
             assert len(cuda_graph_output) == 3, (
@@ -141,7 +156,12 @@ class TEMoECudaGraphPartialCaptureSignal(Exception):
             outputs = [self.kwargs['hidden_states'], self.kwargs['probs']]
             valid_cudagraph_attrs = []
             for attr_name in self.moe_layer.token_dispatcher.cudagraph_attrs:
-                attr = self.moe_layer.token_dispatcher.get_cudagraph_attr(attr_name)
+                hier_attr_name = attr_name.split('.')
+                attr = self.moe_layer.token_dispatcher
+                for name in hier_attr_name:
+                    attr = getattr(attr, name, None)
+                    if attr is None:
+                        break
                 if isinstance(attr, torch.Tensor):
                     outputs.append(attr)
                     valid_cudagraph_attrs.append(attr_name)

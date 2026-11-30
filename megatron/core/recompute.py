@@ -31,11 +31,9 @@ def checkpointed_forward(
     padding_mask_by_layout: Optional[dict[CPLayout, Optional[Tensor]]] = None,
     extract_layer_indices: Optional[Set[int]] = None,
     layer_offset: int = 0,
-    input_ids: Optional[Tensor] = None,
-    input_ids_by_layout: Optional[dict[str, Tensor]] = None,
     cp_layout_state: Optional[ContextParallelLayoutState] = None,
     packed_sequence_cp_metadata: object | None = None,
-    strict_runtime_validation_frequency: Optional[str] = None,
+    input_ids: Optional[Tensor] = None,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     """Forward method with activation checkpointing.
 
@@ -48,14 +46,8 @@ def checkpointed_forward(
             global indices when checking extract_layer_indices.
         cp_layout_state (ContextParallelLayoutState, optional): CP layout state for this forward.
         packed_sequence_cp_metadata (optional): Packed-sequence CP metadata for Mamba layers.
-        input_ids (Tensor, optional): Boundary-layout token IDs for hash-routed MoE
-            and custom layers.
-        strict_runtime_validation_frequency (str, optional):
-            ``config.strict_runtime_validation_frequency`` of the calling stack. When given,
-            per-layer ``strict_runtime_validation`` flags are derived once per checkpointed
-            forward for layers that support validation, keyed on their config type, so a
-            recompute does not re-validate layers that the first forward already validated.
-            Other layers keep their original interface and need no validation config.
+        input_ids (Tensor, optional): Boundary-layout token IDs for hash-routed MoE,
+            Engram and custom layers.
 
     Returns:
         If extract_layer_indices is empty: hidden_states tensor
@@ -64,7 +56,6 @@ def checkpointed_forward(
     if extract_layer_indices is None:
         extract_layer_indices = set()
     intermediate_hidden_states: List[Tensor] = []
-    strictly_validated_layer_types: Set[type] = set()
 
     dsa_index_share_carrier = None
     dsa_index_share_carrier_scope = None
@@ -120,22 +111,6 @@ def checkpointed_forward(
                         index, padding_mask, padding_mask_by_layout
                     )
 
-                strict_runtime_validation = None
-                if strict_runtime_validation_frequency is not None and (
-                    isinstance(layer, TransformerLayer)
-                    or getattr(layer, "supports_hybrid_recompute_kwargs", False)
-                    or getattr(layer, "supports_strict_runtime_validation", False)
-                ):
-                    # Key on the per-layer config type (HybridStack builds every layer and mHC
-                    # wrapper with ``config=layer_config``); ``layer_type_list`` is a derived
-                    # property that is recomputed on every access.
-                    layer_type = type(layer.config)
-                    strict_runtime_validation = strict_runtime_validation_frequency == "always" or (
-                        strict_runtime_validation_frequency == "once_per_microbatch"
-                        and layer_type not in strictly_validated_layer_types
-                    )
-                    strictly_validated_layer_types.add(layer_type)
-
                 # Get appropriate inner quantization context
                 if use_inner_quantization_context:
                     if self.config.fp8:
@@ -174,16 +149,14 @@ def checkpointed_forward(
                 layer_input_ids = input_ids
                 if is_custom_layer and cp_layout_state is not None:
                     layer_input_ids = cp_layout_state.get_layer_input_ids(index, input_ids)
-                elif input_ids_by_layout is not None:
-                    layer_input_ids = input_ids_by_layout[
-                        cp_layout_state.manager.layer_layouts[index]
-                    ]
+                # Engram layers hash the token IDs too (before attention), so they need them
+                # whether or not their MLP is hash-routed.
                 if input_ids is not None and (
-                    is_custom_layer or getattr(router, "is_hash_layer", False)
+                    is_custom_layer
+                    or getattr(router, "is_hash_layer", False)
+                    or getattr(inner_layer, "engram", None) is not None
                 ):
                     layer_kwargs["input_ids"] = layer_input_ids
-                if strict_runtime_validation is not None:
-                    layer_kwargs["strict_runtime_validation"] = strict_runtime_validation
                 with inner_quantization_context:
                     if is_custom_layer and not getattr(
                         layer, "supports_hybrid_recompute_kwargs", False
@@ -206,16 +179,12 @@ def checkpointed_forward(
                         # around a MambaLayer; the wrapper narrows kwargs for its inner layer.
                         for k in ("context", "context_mask", "attention_bias"):
                             layer_kwargs.pop(k, None)
-                        if (
-                            packed_sequence_cp_metadata is not None
-                            and type(layer.config) is MambaLayerConfig
-                            and layer.config.linear_cp_mode == "chunkwise"
-                        ):
+                        if packed_sequence_cp_metadata is not None:
                             layer_kwargs["packed_sequence_cp_metadata"] = (
                                 packed_sequence_cp_metadata
                             )
                         hidden_states, context = layer(hidden_states, **layer_kwargs)
-                    else:  # An unwrapped layer with a narrower interface, e.g. MambaLayer.
+                    else:  # MambaLayer (HybridStack `M` slot)
                         for k in (
                             "context",
                             "context_mask",

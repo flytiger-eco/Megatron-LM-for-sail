@@ -7,13 +7,10 @@ import warnings
 from abc import ABC
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
 if TYPE_CHECKING:
-    from megatron.core.tensor_parallel.random import (
-        MHCCheckpointManager,
-        CheckpointWithoutOutputManager,
-    )
+    from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 
 import torch
 import torch.distributed
@@ -32,12 +29,6 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.attention_residual import (
-    AttentionResidual,
-    attn_res_final_num_sources,
-    attn_res_num_sources,
-    is_attn_res_block_start,
-)
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
 from megatron.core.transformer.mlp import MLP
@@ -70,7 +61,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-@functools.lru_cache(maxsize=None)
 def _get_offloading_interface():
     """Get the offloading interface for fine-grained activation offloading."""
     # Keep this import lazy to avoid a transformer/pipeline circular import.
@@ -293,6 +283,8 @@ class TransformerLayerSubmodules:
             after the MLP.
         sharded_state_dict_keys_map (Dict[str, str]): Mapping for sharded tensor keys to be applied
             in the `sharded_state_dict` method.
+        engram (Union[ModuleSpec, type]): Optional residual injection before attention. Kept last
+            to preserve the established positional constructor order.
     """
 
     input_layernorm: LayerNormBuilder = IdentityOp
@@ -312,6 +304,10 @@ class TransformerLayerSubmodules:
 
     # Mapping for sharded tensor keys to be applied in `sharded_state_dict` method
     sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
+
+    # Keep extension points after the established positional fields for backward compatibility.
+    # Engram consumes the real multi-stream residual before native mHC applies H_pre.
+    engram: Union[ModuleSpec, type] = IdentityOp
 
 
 class BaseTransformerLayer(ABC):
@@ -370,8 +366,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
     ):
         """
         Args:
-            hash_moe_layer_threshold (int, optional): Explicit layer-number threshold passed
-                to an MoE router when constructing a HybridStack layer.
             name (str | None): module instance name passed top-down from its paranet module
         """
         self.submodules_config = submodules
@@ -412,6 +406,24 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         self.hidden_dropout = config.hidden_dropout if hidden_dropout is None else hidden_dropout
         self.is_mtp_layer = is_mtp_layer
 
+        self.engram = None
+        if submodules.engram is not IdentityOp and not is_mtp_layer:
+            # MTP layers use their own local layer numbering, which would collide with the
+            # decoder's global Engram layer IDs; Engram never attaches to MTP layers.
+            if not isinstance(submodules.engram, ModuleSpec):
+                raise TypeError("The Engram composition point must be a ModuleSpec or IdentityOp.")
+            engram_spec = submodules.engram
+            engram_config = engram_spec.params.get("engram_config")
+            if engram_config is None:
+                raise ValueError("The Engram ModuleSpec must provide engram_config.")
+            if self.layer_number in engram_config.layer_ids:
+                self.engram = build_module(
+                    engram_spec,
+                    config=self.config,
+                    layer_number=self.layer_number,
+                    pg_collection=pg_collection,
+                )
+
         # [Module 1: Input Layernorm] Optional Layernorm on the input data
         # TODO: add pytorch only layernorm
         self.input_layernorm = submodules.input_layernorm(
@@ -424,9 +436,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
 
         attention_optional_kwargs = {}
-        if (
-            config.context_parallel_size > 1 or config.dynamic_context_parallel
-        ) and config.cp_comm_type is not None:
+        if config.context_parallel_size > 1 and config.cp_comm_type is not None:
             if isinstance(config.cp_comm_type, list):
                 # layer_number is 1-indexed, so we need to subtract 1 to get the correct index
                 attention_optional_kwargs["cp_comm_type"] = config.cp_comm_type[
@@ -520,8 +530,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         self.is_moe_layer = isinstance(self.mlp, MoELayer)
 
-        # Cache whether these optional layernorms are materialized. The split hybrid mHC
-        # recompute and fine-grained activation-offloading paths share these predicates.
+        # Split Hybrid mHC runs these base-layer norms through the wrapper's recompute manager.
         self.mhc_checkpoint_input_layernorm = not isinstance(self.input_layernorm, IdentityOp)
         self.mhc_checkpoint_pre_mlp_layernorm = not isinstance(self.pre_mlp_layernorm, IdentityOp)
 
@@ -685,25 +694,15 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         inference_context: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         sequence_len_offset: Optional[Tensor] = None,
-        strict_runtime_validation: Optional[bool] = None,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
-        input_is_normalized: bool = False,
         *,
         inference_params: Optional[Any] = None,
     ):
-        """Run input norm and self-attention, returning the raw output before BDA.
-
-        ``input_is_normalized`` (AttnRes norm fusion): ``hidden_states`` is already the
-        input_layernorm output (the depth aggregation applied the norm with this layer's
-        weight inside the fused kernel), so the norm module and its checkpoint are bypassed.
-        """
+        """Run input norm and self-attention, returning the raw output before BDA."""
         inference_context = deprecate_inference_params(inference_context, inference_params)
 
-        norm_kwargs = {"mhc_recompute_manager": mhc_recompute_manager}
-        if input_is_normalized:
-            norm_kwargs["input_is_normalized"] = True
         input_layernorm_output, residual, attn_state = self._run_input_layernorm(
-            hidden_states, **norm_kwargs
+            hidden_states, mhc_recompute_manager=mhc_recompute_manager
         )
         if attn_state:
             raise RuntimeError(
@@ -717,12 +716,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if using_fused_tp_inference_kernel:
             self._set_proj_residual(residual)
 
-        runtime_validation_kwargs = {}
-        if strict_runtime_validation is not None and getattr(
-            self.self_attention, "supports_strict_runtime_validation", False
-        ):
-            runtime_validation_kwargs["strict_runtime_validation"] = strict_runtime_validation
-
         nvtx_range_push(suffix="self_attention")
         attention_output_with_bias = self.self_attention(
             input_layernorm_output,
@@ -735,7 +728,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             attention_bias=attention_bias,
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
-            **runtime_validation_kwargs,
         )
         nvtx_range_pop(suffix="self_attention")
 
@@ -808,9 +800,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         padding_mask: Optional[Tensor] = None,
         input_ids: Optional[Tensor] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-        strict_runtime_validation: Optional[bool] = None,
         *,
         inference_params: Optional[Any] = None,
+        skip_engram: bool = False,
     ):
         """
         Perform a forward pass through the attention layer and the layernorms before and after
@@ -833,10 +825,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             sequence_len_offset (Tensor, optional): Offset along sequence dimension
                 during inference.
             input_ids (Tensor, optional): Token IDs retained in the shared layer-forward
-                signature for the MLP phase. Self-attention does not consume them; hash-routed
+                signature for the MLP phase. Self-attention does not consume them; an Engram
+                memory on this layer hashes them before the input layernorm, and hash-routed
                 MoE layers use them later in ``_forward_mlp``.
             residual_stream_recompute_context (ResidualStreamRecomputeContext, optional):
                 Call-local ordered replay state for configured residual connections.
+            skip_engram (bool): Set by an outer hyper-connection wrapper that already added the
+                Engram memory to its n-stream tensor.
 
         Returns:
             Tuple[Tensor, Tensor]: A tuple containing:
@@ -845,6 +840,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 otherwise None.
         """
         inference_context = deprecate_inference_params(inference_context, inference_params)
+
+        if not skip_engram:
+            # skip_engram=True means an outer hyper-connection wrapper already added the memory
+            # residual to the n-stream tensor, before its read gate.
+            hidden_states = self._maybe_apply_engram(hidden_states, input_ids, packed_seq_params)
+
         if residual_stream_recompute_context is None:
             input_layernorm_output, residual, attn_state = self._run_input_layernorm(hidden_states)
         else:
@@ -856,13 +857,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             InferenceMode.is_active() and self.config.inference_fuse_tp_communication
         )
         if using_fused_tp_inference_kernel:
+            # Set the residual for fused reduce-scatter + add + layer-norm + all-gather
+            # operation in attention's out_proj (linear_proj)
             self._set_proj_residual(residual)
-
-        runtime_validation_kwargs = {}
-        if strict_runtime_validation is not None and getattr(
-            self.self_attention, "supports_strict_runtime_validation", False
-        ):
-            runtime_validation_kwargs["strict_runtime_validation"] = strict_runtime_validation
 
         nvtx_range_push(suffix="self_attention")
         with _otel_managed_span('layer', 'megatron.layer.self_attention'):
@@ -877,7 +874,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 attention_bias=attention_bias,
                 packed_seq_params=packed_seq_params,
                 sequence_len_offset=sequence_len_offset,
-                **runtime_validation_kwargs,
             )
         nvtx_range_pop(suffix="self_attention")
 
@@ -906,6 +902,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
     ):
         """Run the training path through pre-attention and core attention."""
         assert self.supports_two_stage_attention()
+        assert self.engram is None, (
+            "Engram is not wired into the two-stage attention path (fine-grained 1F1B / "
+            "attention-MLP overlap). Running it here would silently drop the Engram residual."
+        )
 
         input_layernorm_output, residual, attn_state = self._run_input_layernorm(
             hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
@@ -1050,7 +1050,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         hidden_states,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-        input_is_normalized: bool = False,
     ):
         """Run input layernorm with optional output-discarding checkpoint and
         fine-grained activation offloading.
@@ -1058,10 +1057,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         Sets ``self._input_layernorm_checkpoint_active`` so the caller can gate
         the post-attention discard-and-register hook on the same condition. The
         flag is consumed by the next ``self._apply_self_attn_bda_step`` step.
-
-        ``input_is_normalized`` (AttnRes norm fusion): ``hidden_states`` is already
-        the input_layernorm output, so the norm module and its checkpoint are
-        bypassed and the norm input doubles as the returned residual.
 
         Returns:
             Tuple ``(input_layernorm_output, residual, attn_state)`` where
@@ -1086,12 +1081,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         self.attn_norm_manager = self.off_interface(
             self.offload_attn_norm and recompute_context is None, hidden_states, "attn_norm"
         )
-        if input_is_normalized:
-            # AttnRes norm fusion: the depth aggregation already applied input_layernorm
-            # (with this layer's weight) inside the fused kernel; bypass the module and
-            # leave no norm checkpoint for the post-attention discard hook.
-            self._input_layernorm_checkpoint_active = False
-            return hidden_states, hidden_states, connection_state
         replay_input_layernorm = recompute_context is not None and not isinstance(
             self.input_layernorm, IdentityOp
         )
@@ -1237,6 +1226,18 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         return hidden_states, context
 
+    def _maybe_apply_engram(self, hidden_states, input_ids, packed_seq_params=None):
+        """Add the Engram residual for the layers that carry an Engram module.
+
+        Unsupported inputs are rejected by GPTModel.forward / HybridModel.forward, which every
+        pipeline stage executes; raising here would only fire on the stages that own an Engram layer and
+        would hang the remaining stages in their pipeline collectives.
+        """
+        engram = getattr(self, "engram", None)
+        if engram is None:
+            return hidden_states
+        return hidden_states + engram(hidden_states, input_ids, packed_seq_params)
+
     @copy_signature(_forward_attention)
     def forward(self, hidden_states: Tensor, /, *args, **kwargs):
         """
@@ -1245,37 +1246,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         This method calls the core computation of a transformer layer, including
         self-attention, cross-attention (if applicable), and feed-forward operations.
         """
-        # CUDA-graph key metadata and the dev mHC wrapper marker are not layer kwargs.
-        kwargs.pop("dynamic_inference_decode_only", None)
-        called_from_hybrid_mhc_wrapper = kwargs.pop("_called_from_hybrid_mhc_wrapper", False)
-        if self.config.enable_hyper_connections and not called_from_hybrid_mhc_wrapper:
-            raise RuntimeError(
-                "Use the mHC TransformerLayer/Hybrid wrapper when hyper connections are enabled."
-            )
-        called_from_hybrid_attn_res_wrapper = kwargs.pop(
-            "_called_from_hybrid_attn_res_wrapper", False
-        )
-        return_layer_delta = kwargs.pop("_return_layer_delta", False)
-        input_is_normalized = kwargs.pop("_input_is_normalized", False)
-        if self.config.enable_attention_residuals and not called_from_hybrid_attn_res_wrapper:
-            raise RuntimeError(
-                "TransformerLayer.forward() must not be called directly when "
-                "enable_attention_residuals=True. Use AttnResTransformerLayer (selected "
-                "automatically by the GPT layer specs); AttnResHybridLayer drives the "
-                "wrapped layer through this path automatically for hybrid stacks."
-            )
-        if return_layer_delta:
-            if not called_from_hybrid_attn_res_wrapper:
-                raise RuntimeError(
-                    "Layer deltas are only supported for the hybrid AttnRes wrapper."
-                )
-            return self._forward_hybrid_attn_res_delta(
-                hidden_states, *args, input_is_normalized=input_is_normalized, **kwargs
-            )
-        if input_is_normalized:
-            raise RuntimeError(
-                "Pre-normalized inputs are only supported for the hybrid AttnRes wrapper."
-            )
         with _otel_managed_span(
             'layer', 'megatron.layer.forward', **{'megatron.layer_number': self.layer_number}
         ):
@@ -1299,77 +1269,17 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 )
             return output, context
 
-    def _forward_hybrid_attn_res_delta(
-        self, hidden_states: Tensor, *, input_is_normalized: bool = False, **kwargs
-    ):
-        """Return a split hybrid entry's contribution without rounding a local residual.
-
-        This is dispatched from ``forward``, not called by the wrapper directly:
-        normal module hooks (in particular parameter all-gather hooks) must run.
-        Adding a scalar zero through the entry's BDA preserves its bias/dropout
-        implementation without the lossy BF16 ``(input + branch) - input`` round trip.
-        With ``input_is_normalized`` (AttnRes norm fusion) ``hidden_states`` is already
-        the output of this entry's pre-norm, which is bypassed.
-        """
-        has_attention = not isinstance(self.self_attention, IdentityOp)
-        has_mlp = not isinstance(self.mlp, IdentityOp)
-        if has_attention == has_mlp or not isinstance(self.cross_attention, IdentityOp):
-            raise ValueError(
-                "Hybrid AttnRes requires exactly one attention or MLP branch per entry."
-            )
-        if kwargs.get("inference_context") is not None:
-            raise NotImplementedError("Attention residuals do not support inference yet.")
-
-        if has_attention:
-            output_with_bias, norm_manager, norm_input = (
-                self._forward_self_attention_output_with_bias(
-                    hidden_states,
-                    attention_mask=kwargs.get("attention_mask"),
-                    rotary_pos_emb=kwargs.get("rotary_pos_emb"),
-                    sequence_len_offset=kwargs.get("sequence_len_offset"),
-                    packed_seq_params=kwargs.get("packed_seq_params"),
-                    strict_runtime_validation=kwargs.get("strict_runtime_validation"),
-                    input_is_normalized=input_is_normalized,
-                )
-            )
-            with self.bias_dropout_add_exec_handler():
-                delta = self.self_attn_bda(self.training, self.config.bias_dropout_fusion)(
-                    output_with_bias, output_with_bias[0].new_zeros(()), self.hidden_dropout
-                )
-            # Same post-step as _apply_self_attn_bda_step: commit the attention-norm offload
-            # group now that the BDA no longer needs the norm input, then release the manager.
-            delta = norm_manager.group_offload(delta, forced_released_tensors=[norm_input])
-            self.attn_norm_manager = None
-            return delta, kwargs.get("context")
-
-        output_with_bias, residual = self._forward_mlp_output_with_bias(
-            hidden_states,
-            padding_mask=kwargs.get("padding_mask"),
-            input_ids=kwargs.get("input_ids"),
-            packed_seq_params=kwargs.get("packed_seq_params"),
-            input_is_normalized=input_is_normalized,
-        )
-        delta = self._apply_mlp_bda_step(output_with_bias, residual, _return_layer_delta=True)
-        return delta, kwargs.get("context")
-
     def _forward_pre_mlp_layernorm(
         self,
         hidden_states: Tensor,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-        input_is_normalized: bool = False,
     ):
         self.mlp_norm_manager = self.off_interface(
             self.offload_mlp_norm and residual_stream_recompute_context is None,
             hidden_states,
             "mlp_norm",
         )
-        if input_is_normalized:
-            # AttnRes norm fusion: the depth aggregation already applied pre_mlp_layernorm
-            # (with this layer's weight) inside the fused kernel; bypass the module and
-            # leave no norm checkpoint for _apply_mlp_bda_step to discard.
-            self.pre_mlp_norm_checkpoint = None
-            return hidden_states
         replay_pre_mlp_layernorm = residual_stream_recompute_context is not None and not isinstance(
             self.pre_mlp_layernorm, IdentityOp
         )
@@ -1457,13 +1367,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         hidden_states,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-        input_is_normalized: bool = False,
     ):
         """Run pre-MLP layernorm (with optional recompute and offload), unpack a
         tuple-output layernorm, and apply the fp32-residual cast.
-
-        ``input_is_normalized`` (AttnRes norm fusion) bypasses the norm module; see
-        ``_forward_pre_mlp_layernorm``.
 
         Returns:
             Tuple ``(pre_mlp_layernorm_output, residual, mlp_state)`` where
@@ -1486,7 +1392,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             hidden_states,
             mhc_recompute_manager=mhc_recompute_manager,
             residual_stream_recompute_context=recompute_context,
-            input_is_normalized=input_is_normalized,
         )
 
         if residual_connection is not None:
@@ -1514,18 +1419,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         packed_seq_params=None,
         input_ids: Optional[Tensor] = None,
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
-        input_is_normalized: bool = False,
     ) -> tuple[tuple[Tensor, Tensor | None], Tensor]:
-        """Run pre-MLP norm and MLP/MoE, returning the raw output before BDA.
-
-        ``input_is_normalized`` (AttnRes norm fusion): ``hidden_states`` is already the
-        pre_mlp_layernorm output, so the norm module and its checkpoint are bypassed.
-        """
-        norm_kwargs = {"mhc_recompute_manager": mhc_recompute_manager}
-        if input_is_normalized:
-            norm_kwargs["input_is_normalized"] = True
+        """Run pre-MLP norm and MLP/MoE, returning the raw output before BDA."""
         pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-            hidden_states, **norm_kwargs
+            hidden_states, mhc_recompute_manager=mhc_recompute_manager
         )
         if mlp_state:
             raise RuntimeError(
@@ -1647,8 +1544,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         Picks between the recompute (te_checkpoint / tensor_parallel.checkpoint),
         chunked-prefill, and direct-call paths. Shared by both
         :class:`TransformerLayer` and :class:`HyperConnectionTransformerLayer` so
-        the MLP-call branching stays in one place. ``input_ids`` (hash-based routing)
-        and ``packed_seq_params`` are forwarded to MoE layers only.
+        the MLP-call branching stays in one place.
 
         Returns:
             ``mlp_output_with_bias``: tuple of (mlp_output, mlp_bias).
@@ -1675,7 +1571,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         moe_kwargs = {}
         if self.is_moe_layer and input_ids is not None:
             moe_kwargs["input_ids"] = input_ids
-        if self.is_moe_layer and packed_seq_params is not None:
+        if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
 
         if self.recompute_mlp:
@@ -1688,25 +1584,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 **moe_kwargs,
             )
         elif should_chunk_mlp_for_prefill or should_chunk_mlp_for_training:
-            if self.is_moe_layer and self.config.sequence_parallel:
-                # Slice replicated metadata into the same TP ownership frame as the
-                # activations before chunking. Newer callers may already provide local masks.
-                local_length = pre_mlp_layernorm_output.shape[0]
-
-                def local_metadata(value):
-                    if value is None or value.shape[1] == local_length:
-                        return value
-                    assert value.shape[1] == local_length * self.pg_collection.tp.size()
-                    return (
-                        tensor_parallel.scatter_to_sequence_parallel_region(
-                            value.transpose(0, 1).contiguous(), group=self.pg_collection.tp
-                        )
-                        .transpose(0, 1)
-                        .contiguous()
-                    )
-
-                padding_mask = local_metadata(padding_mask)
-                input_ids = local_metadata(input_ids)
             mlp_output_with_bias = self._run_mlp_in_chunks(
                 pre_mlp_layernorm_output,
                 padding_mask,
@@ -1828,9 +1705,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         residual: Tensor,
         mlp_state: tuple = (),
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-        *,
-        _return_layer_delta: bool = False,
-        mlp_norm_input: Optional[Tensor] = None,
     ) -> Tensor:
         """
         Perform operations after the MLP computation: bias-dropout-add for
@@ -1844,11 +1718,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             mlp_output_with_bias (Tensor): Output tensor of the MLP layer with bias.
             residual (Tensor): Residual tensor.
             mlp_state: Opaque payload from ``_pre_mlp_layernorm_and_residual``. Default ``()``.
-            _return_layer_delta (bool): Internal split-hybrid AttnRes mode: omit the residual
-                addition while retaining norm ownership and recompute hooks.
-            mlp_norm_input (Tensor, optional): Input owned by the pre-MLP norm offload group.
-                Defaults to ``residual``. AttnRes supplies this separately because its BDA
-                residual is the running partial sum, not the aggregated norm input.
 
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
@@ -1878,10 +1747,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         recompute_context = (
             residual_stream_recompute_context if residual_connection is not None else None
         )
-        if self.recompute_pre_mlp_layernorm and self.pre_mlp_norm_checkpoint is not None:
+        if self.recompute_pre_mlp_layernorm:
             # discard the output of the pre-mlp layernorm and register the recompute
-            # as a gradient hook of mlp_output_with_bias[0] (no checkpoint exists when the
-            # AttnRes norm fusion bypassed the norm)
+            # as a gradient hook of mlp_output_with_bias[0]
             self.pre_mlp_norm_checkpoint.discard_output_and_register_recompute(
                 mlp_output_with_bias[0]
             )
@@ -1918,16 +1786,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         else:
             with self.bias_dropout_add_exec_handler():
                 hidden_states = self.mlp_bda(self.training, self.config.bias_dropout_fusion)(
-                    mlp_output_with_bias,
-                    residual.new_zeros(()) if _return_layer_delta else residual,
-                    self.hidden_dropout,
+                    mlp_output_with_bias, residual, self.hidden_dropout
                 )
         nvtx_range_pop(suffix="mlp_bda")
         # Delay the offload of the mlp norm until after the mlp_bda has been computed
         # because the residual is needed in the mlp_bda.
         if self.mlp_norm_manager is not None:
-            norm_input = residual if mlp_norm_input is None else mlp_norm_input
-            forced_released_tensors = [norm_input] if residual_connection is None else []
+            forced_released_tensors = [residual] if residual_connection is None else []
             hidden_states = self.mlp_norm_manager.group_offload(
                 hidden_states, forced_released_tensors=forced_released_tensors
             )
@@ -2028,6 +1893,32 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         """
         return self.self_attention.linear_qkv.layer_norm_weight.data
 
+    def is_cuda_graph_capturable(self) -> bool:
+        """Whether per-layer CUDA graph capture may take this layer.
+
+        A layer that hosts an Engram module is never capturable: its hashed lookup and the
+        lookup's all-to-all have data-dependent shapes and host synchronizations. Otherwise
+        the layer defers to its attention and MLP submodules, each of which may declare
+        itself uncapturable through an ``is_cuda_graph_capturable()`` method of its own;
+        submodules that do not define one are assumed capturable.
+        """
+        if self.engram is not None:
+            return False
+        return self.submodules_are_cuda_graph_capturable()
+
+    def submodules_are_cuda_graph_capturable(self) -> bool:
+        """Whether the attention and MLP submodules allow per-layer CUDA graph capture.
+
+        This is ``is_cuda_graph_capturable`` without the Engram rule. A caller that runs the
+        Engram lookup itself, outside the layer's graph (``HyperConnectionHybridLayer`` with
+        ``cuda_graph_capture_engram_host``), consults it for the remaining part of the layer.
+        """
+        for submodule in (self.self_attention, self.cross_attention, self.mlp):
+            predicate = getattr(submodule, "is_cuda_graph_capturable", None)
+            if predicate is not None and not predicate():
+                return False
+        return True
+
     def _should_call_local_cudagraph(self, *args, **kwargs):
         """
         Check if we should call the local cudagraph path.
@@ -2064,79 +1955,24 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 return True
         return False
 
-    def backward_dw_cudagraph(self, microbatch_idx):
-        """
-        CUDA Graph backward weight gradient computation for this layer.
-        """
-        cg_index = microbatch_idx % len(self.te_cuda_graphs)
-        if not hasattr(self.te_cuda_graphs[cg_index], 'backward_dw'):
-            return
-        self.te_cuda_graphs[cg_index].backward_dw()
-
-    def offload_scope_in_cuda_graph(self, *, require_concrete_modules: bool = False) -> bool:
-        """Return whether this layer's CUDA Graph scope contains an offload boundary.
-
-        Args:
-            require_concrete_modules: When ``True``, ignore configured scopes whose branch is an
-                ``IdentityOp``. HybridStack uses this mode because it represents attention and
-                MLP/MoE branches as separate ``TransformerLayer`` instances that share one config.
-                The default preserves the regular GPT ``TransformerLayer`` scope semantics.
-
-        An empty ``cuda_graph_modules`` list means whole-layer capture, but the legacy
-        fine-grained-offload integration does not install a per-module event boundary for that
-        scope. ``TransformerConfig`` warns about that shared GPT/Hybrid limitation; keep returning
-        ``False`` here until whole-layer attention, norm, and expert boundaries are handled
-        together.
-        """
-        if not self.config.fine_grained_activation_offloading:
-            return False
-
-        cuda_graph_modules = self.config.cuda_graph_modules
-        if not cuda_graph_modules:
-            return False
-
-        if CudaGraphModule.attn in cuda_graph_modules and (
-            self.offload_core_attn or self.offload_attn_proj or self.offload_qkv_linear
-        ):
-            has_attention = not (
-                isinstance(self.self_attention, IdentityOp)
-                and isinstance(self.cross_attention, IdentityOp)
-            )
-            if not require_concrete_modules or has_attention:
-                return True
-
-        if (
-            not self.is_moe_layer
-            and CudaGraphModule.mlp in cuda_graph_modules
-            and self.offload_mlp_norm
-        ):
-            if not require_concrete_modules or not isinstance(self.mlp, IdentityOp):
-                return True
-
-        return False
-
     def _set_offload_modules(self):
         """Set the offload modules for the transformer layer."""
         if self.config.fine_grained_activation_offloading:
-            self.offload_attn_norm = (
-                "attn_norm" in self.config.offload_modules and self.mhc_checkpoint_input_layernorm
+            self.offload_attn_norm = "attn_norm" in self.config.offload_modules and not isinstance(
+                self.input_layernorm, IdentityOp
             )
             self.offload_qkv_linear = "qkv_linear" in self.config.offload_modules
             self.offload_core_attn = "core_attn" in self.config.offload_modules
             self.offload_attn_proj = "attn_proj" in self.config.offload_modules
-            self.offload_mlp_norm = (
-                "mlp_norm" in self.config.offload_modules and self.mhc_checkpoint_pre_mlp_layernorm
+            self.offload_mlp_norm = "mlp_norm" in self.config.offload_modules and not isinstance(
+                self.pre_mlp_layernorm, IdentityOp
             )
-            self.offload_expert_fc1 = "expert_fc1" in self.config.offload_modules
-            self.offload_moe_act = "moe_act" in self.config.offload_modules
         else:
             self.offload_attn_norm = False
             self.offload_qkv_linear = False
             self.offload_core_attn = False
             self.offload_attn_proj = False
             self.offload_mlp_norm = False
-            self.offload_expert_fc1 = False
-            self.offload_moe_act = False
 
     def get_layer_norm_weights(self):
         """
@@ -2154,27 +1990,294 @@ class TransformerLayer(TECudaGraphTransformerLayerMixin, _TransformerLayer):
     graph state after layer construction. TE behavior is enabled only by config.
     """
 
-    def __call__(self, *args, **kwargs):
-        # Defined on this class so it runs before TECudaGraphMixin.__call__ in the MRO.
-        # Extract mhc_recompute_manager before CUDA graph manager processes kwargs,
-        # since MHCCheckpointManager is not a CUDA-graph-supported type. mHC layers
-        # take it in their own __call__ and arrive here without the kwarg, so keep
-        # the manager they already stored.
-        if "mhc_recompute_manager" in kwargs or not self.supports_mhc_connections:
-            self._mhc_recompute_manager = kwargs.pop("mhc_recompute_manager", None)
-        kwargs.pop("is_last_layer_in_recompute_block", None)
 
-        if self._should_call_local_cudagraph(*args, **kwargs):
-            # Inference mode.
-            if kwargs.get('inference_context') is not None:
-                # dynamic_inference_decode_only is not a real argument to forward, it is only used
-                # to differentiate the cuda graph used for decode from the one used for non-decode
-                # inference.
-                kwargs["dynamic_inference_decode_only"] = kwargs[
-                    'inference_context'
-                ].is_decode_only()
+class MoETransformerLayer(TransformerLayer):
+    """
+    A Transformer layer specialized for Mixture-of-Experts (MoE) architectures.
 
-        return super().__call__(*args, **kwargs)
+    Implements specific functionality to support CUDA graph capture for MoE layers.
+    Due to the dynamic nature of MoE, capturing the entire layer in a single CUDA graph
+    can be challenging. This class supports "partial" CUDA graphs by decomposing the
+    MLP forward pass into router, expert-compute, and post-process stages.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self.is_moe_layer = True
+        self.use_partial_cudagraphs = False
+        self.moe_layer_recompute = False
+        self._local_cudagraph_attr_names = None
+
+        super().__init__(*args, **kwargs)
+
+    def _should_call_local_cudagraph(self, *args, **kwargs):
+        """
+        Controls whether the full-layer cudagraph_manager captures the entire forward call
+        as a single graph. Returns False to skip full-layer capture and route through _forward_mlp.
+
+        MoE layers have two cudagraph modes:
+        - Full-layer (use_partial_cudagraphs=False): the full-layer cudagraph_manager captures
+          the forward pass as one graph. This is used during inference.
+        - Partial (use_partial_cudagraphs=True): the full-layer manager is bypassed (returns
+          False), and _forward_mlp routes through cudagraph_manager_router and
+          cudagraph_manager_postprocess, which are monkey-patched onto _forward_mlp_router
+          and _forward_mlp_postprocess by CudaGraphManager.__init__. The expert dispatch
+          in between runs eagerly. This is used during training.
+        """
+        if self.use_partial_cudagraphs:
+            return False
+        if self.config.cuda_graph_impl != "local":
+            return False
+        return super()._should_call_local_cudagraph(*args, **kwargs)
+
+    def transition_cudagraph_scope(self, mode):
+        """Transition between full-layer and partial CUDA graph capture.
+
+        Args:
+            mode: 'full' for inference (full-layer capture) or 'partial' for training
+            (router + postprocess captured, expert dispatch runs eagerly).
+        """
+        from megatron.core.transformer.cuda_graphs import CudaGraphManager
+
+        if mode == 'partial':
+            self.use_partial_cudagraphs = True
+            self.moe_layer_recompute = (
+                self.config.recompute_granularity == 'selective'
+                and "moe" in self.config.recompute_modules
+                and self.config.cuda_graph_impl == "local"
+            )
+            if not hasattr(self, 'cudagraph_manager_router'):
+                self.cudagraph_manager_router = CudaGraphManager(
+                    self.config, self, function_name="_forward_mlp_router"
+                )
+            if not hasattr(self, 'cudagraph_manager_postprocess'):
+                self.cudagraph_manager_postprocess = CudaGraphManager(
+                    self.config, self, function_name="_forward_mlp_postprocess"
+                )
+        elif mode == 'full':
+            self.use_partial_cudagraphs = False
+            self.mlp.fwd_execution_map = ["route", "expert_compute", "postprocess"]
+            assert hasattr(self, 'cudagraph_manager'), (
+                "MoETransformerLayer missing full cudagraph_manager; "
+                "expected it to be created at __init__ with scope = [] "
+            )
+        else:
+            raise ValueError(f"Unknown MoE cudagraph mode: {mode}, expected 'full' or 'partial'")
+
+    def create_mcore_cudagraph_manager(self, config):
+        """
+        Initializes the CUDA graph manager(s) for the MoE layer.
+
+        Unlike the standard layer which typically uses a single manager, this method
+        can configure multiple graph managers if partial CUDA graphs are enabled via
+        `cuda_graph_modules`. This allows capturing the static parts of the MoE pass
+        while leaving the expert computation to execute eagerly.
+        """
+
+        assert self.config.cuda_graph_impl == "local"
+
+        from megatron.core.transformer.cuda_graphs import CudaGraphManager
+
+        if (
+            not self.config.cuda_graph_modules
+            and self.config.inference_cuda_graph_scope != InferenceCudaGraphScope.block
+        ) or CudaGraphModule.moe in self.config.cuda_graph_modules:
+            self.cudagraph_manager = CudaGraphManager(config)
+        elif (
+            CudaGraphModule.moe_router in self.config.cuda_graph_modules
+            or CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
+        ):
+            self.transition_cudagraph_scope('partial')
+
+    def _resolve_token_dispatcher_attr(self, attr_name: str) -> tuple[Any, str]:
+        parent_attr_name, _, leaf_attr_name = attr_name.rpartition('.')
+        obj = self.mlp.token_dispatcher
+        for parent_name in parent_attr_name.split('.') if parent_attr_name else ():
+            obj = getattr(obj, parent_name)
+        return obj, leaf_attr_name or attr_name
+
+    def _restore_token_dispatcher_attrs(self, attr_outputs):
+        assert len(attr_outputs) == len(self._local_cudagraph_attr_names)
+        for attr_name, attr in zip(self._local_cudagraph_attr_names, attr_outputs):
+            obj, name = self._resolve_token_dispatcher_attr(attr_name)
+            setattr(obj, name, attr)
+
+    def _get_token_dispatcher_attrs(self):
+        attr_names = []
+        token_dispatcher_attr_outputs = []
+        for attr_name in self.mlp.token_dispatcher.cudagraph_attrs:
+            obj, name = self._resolve_token_dispatcher_attr(attr_name)
+            attr = getattr(obj, name)
+            if torch.is_tensor(attr):
+                attr_names.append(attr_name)
+                token_dispatcher_attr_outputs.append(attr)
+
+        return tuple(attr_names), token_dispatcher_attr_outputs
+
+    def _synchronize_router_host_outputs(self, attr_outputs):
+        """Wait for partial-router graph outputs only when they reside on the host."""
+        if not any(attr.device.type == "cpu" for attr in attr_outputs):
+            return
+
+        if not hasattr(self, '_router_dtoh_event'):
+            self._router_dtoh_event = torch.cuda.Event()
+        self._router_dtoh_event.record()
+        self._router_dtoh_event.synchronize()
+
+    def _forward_mlp_router(self, hidden_states, padding_mask=None, input_ids=None):
+        """
+        Executes the router phase of the MoE block.
+
+        This includes the pre-MLP layernorm and the routing logic.
+        This method is isolated so it can be captured by `cudagraph_manager_router`.
+        """
+
+        self.mlp.fwd_execution_map = "route"
+        pre_mlp_layernorm_output, residual, _ = self._pre_mlp_layernorm_and_residual(hidden_states)
+
+        hidden_states, probs, shared_expert_output = apply_module(self.mlp)(
+            pre_mlp_layernorm_output,
+            intermediate_tensors=(),
+            padding_mask=padding_mask,
+            input_ids=input_ids,
+        )
+
+        if self.use_partial_cudagraphs:
+            attr_names, token_dispatcher_attr_outputs = self._get_token_dispatcher_attrs()
+            if self._local_cudagraph_attr_names is None:
+                self._local_cudagraph_attr_names = attr_names
+            else:
+                assert attr_names == self._local_cudagraph_attr_names
+        else:
+            # For eager mode, no need to pass the token_dispatcher attributes
+            token_dispatcher_attr_outputs = []
+
+        return (
+            residual,
+            hidden_states,
+            probs,
+            shared_expert_output,
+            *token_dispatcher_attr_outputs,
+        )
+
+    def _forward_mlp_expert_compute(self, hidden_states, probs, token_dispatcher_attr_outputs):
+        """
+        Executes the actual computation of the experts.
+
+        This phase takes the routing information and inputs, dispatches them to the
+        appropriate experts, and computes the results. In partial graph modes, this
+        step runs eagerly between the router and postprocess graph replays.
+        """
+
+        if self.use_partial_cudagraphs:
+            # Restore the token dispatcher attrs returned on the router graph's output surface.
+            self._restore_token_dispatcher_attrs(token_dispatcher_attr_outputs)
+
+        self.mlp.fwd_execution_map = "expert_compute"
+        return apply_module(self.mlp)(None, intermediate_tensors=(hidden_states, probs))
+
+    def _forward_mlp_postprocess(self, residual, output, shared_expert_output, mlp_bias):
+        """
+        Executes the post-processing phase of the MoE block.
+
+        Handles combining the expert outputs, applying biases, re-registering
+        activation recomputation hooks if necessary, and performing the final
+        Bias-Dropout-Add. This method is isolated so it can be captured by cudagraphs.
+
+        """
+
+        self.mlp.fwd_execution_map = "postprocess"
+        output = apply_module(self.mlp)(None, intermediate_tensors=(output, shared_expert_output))
+        return self._apply_mlp_bda_step((output, mlp_bias), residual)
+
+    def _forward_mlp(
+        self,
+        hidden_states,
+        inference_context=None,
+        padding_mask=None,
+        packed_seq_params=None,
+        input_ids=None,
+    ):
+        """
+        Orchestrates the MLP forward pass, handling partial CUDA graph execution logic.
+
+        If `use_partial_cudagraphs` is True, this method stitches together the
+        router, expert_compute, and postprocess calls.
+        """
+
+        if inference_context is not None:
+            assert not self.use_partial_cudagraphs, (
+                "Partial cudagraphs for MoEs were detected during inference!"
+                "Please do not use --cuda-graph-modules moe_router moe_preprocess "
+                "alongside inference."
+            )
+
+        def _forward_mlp_partial_cudagraphs(
+            hidden_states, inference_context=None, padding_mask=None, input_ids=None
+        ):
+            router_outputs = self._forward_mlp_router(
+                hidden_states, padding_mask=padding_mask, input_ids=input_ids
+            )
+            (
+                residual,
+                hidden_states,
+                probs,
+                shared_expert_output,
+                *token_dispatcher_attr_outputs,
+            ) = router_outputs
+
+            # CUDA outputs remain ordered by the graph-completion event. Only host outputs need
+            # a CPU-blocking wait before the eager dispatcher can consume them.
+            self._synchronize_router_host_outputs(token_dispatcher_attr_outputs)
+
+            expert_output, mlp_bias = self._forward_mlp_expert_compute(
+                hidden_states, probs, token_dispatcher_attr_outputs
+            )
+            return self._forward_mlp_postprocess(
+                residual, expert_output, shared_expert_output, mlp_bias
+            )
+
+        if self.use_partial_cudagraphs:
+            hidden_states, padding_mask, input_ids, moe_unflatten_mbs = (
+                self._maybe_unflatten_for_moe(
+                    hidden_states, padding_mask, input_ids, packed_seq_params
+                )
+            )
+
+            if self.moe_layer_recompute:
+                result = precision_aware_checkpoint(
+                    _forward_mlp_partial_cudagraphs,
+                    self.config,
+                    self.pg_collection.tp,
+                    hidden_states,
+                    padding_mask=padding_mask,
+                    input_ids=input_ids,
+                )
+            else:
+                result = _forward_mlp_partial_cudagraphs(
+                    hidden_states, padding_mask=padding_mask, input_ids=input_ids
+                )
+
+            result = self._maybe_reflatten_from_moe(result, packed_seq_params, moe_unflatten_mbs)
+
+            return result
+        else:
+            return super()._forward_mlp(
+                hidden_states,
+                padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
+                input_ids=input_ids,
+            )
+
+
+def __getattr__(name):
+    """Resolve the legacy mHC layer import to its canonical implementation."""
+    if name == "HyperConnectionTransformerLayer":
+        from megatron.core.transformer.hyper_connection_transformer_layer import (
+            HyperConnectionTransformerLayer,
+        )
+
+        return HyperConnectionTransformerLayer
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class AttnResTransformerLayer(TransformerLayer):
@@ -2440,306 +2543,3 @@ class AttnResTransformerLayer(TransformerLayer):
         # checkpoint's hook (on the MLP output), so the aggregation is rebuilt first.
         self.mlp_attn_res.discard_output_and_register_recompute(output)
         return output
-
-
-class MoETransformerLayer(TransformerLayer):
-    """
-    A Transformer layer specialized for Mixture-of-Experts (MoE) architectures.
-
-    Implements specific functionality to support CUDA graph capture for MoE layers.
-    Due to the dynamic nature of MoE, capturing the entire layer in a single CUDA graph
-    can be challenging. This class supports "partial" CUDA graphs by decomposing the
-    MLP forward pass into router, expert-compute, and post-process stages.
-    """
-
-    def __init__(self, *args, **kwargs):
-        self.is_moe_layer = True
-        self.use_partial_cudagraphs = False
-        self.moe_layer_recompute = False
-        self._local_cudagraph_attr_names = None
-
-        super().__init__(*args, **kwargs)
-
-    def _should_call_local_cudagraph(self, *args, **kwargs):
-        """
-        Controls whether the full-layer cudagraph_manager captures the entire forward call
-        as a single graph. Returns False to skip full-layer capture and route through _forward_mlp.
-
-        MoE layers have two cudagraph modes:
-        - Full-layer (use_partial_cudagraphs=False): the full-layer cudagraph_manager captures
-          the forward pass as one graph. This is used during inference.
-        - Partial (use_partial_cudagraphs=True): the full-layer manager is bypassed (returns
-          False), and _forward_mlp routes through cudagraph_manager_router and
-          cudagraph_manager_postprocess, which are monkey-patched onto _forward_mlp_router
-          and _forward_mlp_postprocess by CudaGraphManager.__init__. The expert dispatch
-          in between runs eagerly. This is used during training.
-        """
-        if self.use_partial_cudagraphs:
-            return False
-        if self.config.cuda_graph_impl != "local":
-            return False
-        return super()._should_call_local_cudagraph(*args, **kwargs)
-
-    def transition_cudagraph_scope(self, mode):
-        """Transition between full-layer and partial CUDA graph capture.
-
-        Args:
-            mode: 'full' for inference (full-layer capture) or 'partial' for training
-            (router + postprocess captured, expert dispatch runs eagerly).
-        """
-        from megatron.core.transformer.cuda_graphs import CudaGraphManager
-
-        if mode == 'partial':
-            self.use_partial_cudagraphs = True
-            self.moe_layer_recompute = (
-                self.config.recompute_granularity == 'selective'
-                and "moe" in self.config.recompute_modules
-                and self.config.cuda_graph_impl == "local"
-            )
-            if not hasattr(self, 'cudagraph_manager_router'):
-                self.cudagraph_manager_router = CudaGraphManager(
-                    self.config, self, function_name="_forward_mlp_router"
-                )
-            if not hasattr(self, 'cudagraph_manager_postprocess'):
-                self.cudagraph_manager_postprocess = CudaGraphManager(
-                    self.config, self, function_name="_forward_mlp_postprocess"
-                )
-        elif mode == 'full':
-            self.use_partial_cudagraphs = False
-            self.mlp.fwd_execution_map = ["route", "expert_compute", "postprocess"]
-            assert hasattr(self, 'cudagraph_manager'), (
-                "MoETransformerLayer missing full cudagraph_manager; "
-                "expected it to be created at __init__ with scope = [] "
-            )
-        else:
-            raise ValueError(f"Unknown MoE cudagraph mode: {mode}, expected 'full' or 'partial'")
-
-    def create_mcore_cudagraph_manager(self, config):
-        """
-        Initializes the CUDA graph manager(s) for the MoE layer.
-
-        Unlike the standard layer which typically uses a single manager, this method
-        can configure multiple graph managers if partial CUDA graphs are enabled via
-        `cuda_graph_modules`. This allows capturing the static parts of the MoE pass
-        while leaving the expert computation to execute eagerly.
-        """
-
-        assert self.config.cuda_graph_impl == "local"
-
-        from megatron.core.transformer.cuda_graphs import CudaGraphManager
-
-        if (
-            not self.config.cuda_graph_modules
-            and self.config.inference_cuda_graph_scope != InferenceCudaGraphScope.block
-        ) or CudaGraphModule.moe in self.config.cuda_graph_modules:
-            self.cudagraph_manager = CudaGraphManager(config)
-        elif (
-            CudaGraphModule.moe_router in self.config.cuda_graph_modules
-            or CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
-        ):
-            self.transition_cudagraph_scope('partial')
-
-    def _resolve_token_dispatcher_attr(self, attr_name: str) -> tuple[Any, str]:
-        parent_attr_name, _, leaf_attr_name = attr_name.rpartition('.')
-        obj = self.mlp.token_dispatcher
-        for parent_name in parent_attr_name.split('.') if parent_attr_name else ():
-            obj = getattr(obj, parent_name)
-        return obj, leaf_attr_name or attr_name
-
-    def _restore_token_dispatcher_attrs(self, attr_outputs):
-        assert len(attr_outputs) == len(self._local_cudagraph_attr_names)
-        for attr_name, attr in zip(self._local_cudagraph_attr_names, attr_outputs):
-            obj, name = self._resolve_token_dispatcher_attr(attr_name)
-            setattr(obj, name, attr)
-
-    def _get_token_dispatcher_attrs(self):
-        attr_names = []
-        token_dispatcher_attr_outputs = []
-        for attr_name in self.mlp.token_dispatcher.cudagraph_attrs:
-            obj, name = self._resolve_token_dispatcher_attr(attr_name)
-            attr = getattr(obj, name)
-            if torch.is_tensor(attr):
-                attr_names.append(attr_name)
-                token_dispatcher_attr_outputs.append(attr)
-
-        return tuple(attr_names), token_dispatcher_attr_outputs
-
-    def _synchronize_router_host_outputs(self, attr_outputs):
-        """Wait for partial-router graph outputs only when they reside on the host."""
-        if not any(attr.device.type == "cpu" for attr in attr_outputs):
-            return
-
-        if not hasattr(self, '_router_dtoh_event'):
-            self._router_dtoh_event = torch.cuda.Event()
-        self._router_dtoh_event.record()
-        self._router_dtoh_event.synchronize()
-
-    def _forward_mlp_router(
-        self, hidden_states, padding_mask=None, input_ids=None, packed_seq_params=None
-    ):
-        """
-        Executes the router phase of the MoE block.
-
-        This includes the pre-MLP layernorm and the routing logic.
-        This method is isolated so it can be captured by `cudagraph_manager_router`.
-        """
-
-        self.mlp.fwd_execution_map = "route"
-        pre_mlp_layernorm_output, residual, _ = self._pre_mlp_layernorm_and_residual(hidden_states)
-
-        hidden_states, probs, shared_expert_output = apply_module(self.mlp)(
-            pre_mlp_layernorm_output,
-            intermediate_tensors=(),
-            padding_mask=padding_mask,
-            input_ids=input_ids,
-            packed_seq_params=packed_seq_params,
-        )
-
-        if self.use_partial_cudagraphs:
-            attr_names, token_dispatcher_attr_outputs = self._get_token_dispatcher_attrs()
-            if self._local_cudagraph_attr_names is None:
-                self._local_cudagraph_attr_names = attr_names
-            else:
-                assert attr_names == self._local_cudagraph_attr_names
-        else:
-            # For eager mode, no need to pass the token_dispatcher attributes
-            token_dispatcher_attr_outputs = []
-
-        return (
-            residual,
-            hidden_states,
-            probs,
-            shared_expert_output,
-            *token_dispatcher_attr_outputs,
-        )
-
-    def _forward_mlp_expert_compute(self, hidden_states, probs, token_dispatcher_attr_outputs):
-        """
-        Executes the actual computation of the experts.
-
-        This phase takes the routing information and inputs, dispatches them to the
-        appropriate experts, and computes the results. In partial graph modes, this
-        step runs eagerly between the router and postprocess graph replays.
-        """
-
-        if self.use_partial_cudagraphs:
-            # Restore the token dispatcher attrs returned on the router graph's output surface.
-            self._restore_token_dispatcher_attrs(token_dispatcher_attr_outputs)
-
-        self.mlp.fwd_execution_map = "expert_compute"
-        return apply_module(self.mlp)(None, intermediate_tensors=(hidden_states, probs))
-
-    def _forward_mlp_postprocess(self, residual, output, shared_expert_output, mlp_bias):
-        """
-        Executes the post-processing phase of the MoE block.
-
-        Handles combining the expert outputs, applying biases, re-registering
-        activation recomputation hooks if necessary, and performing the final
-        Bias-Dropout-Add. This method is isolated so it can be captured by cudagraphs.
-
-        """
-
-        self.mlp.fwd_execution_map = "postprocess"
-        output = apply_module(self.mlp)(None, intermediate_tensors=(output, shared_expert_output))
-        return self._apply_mlp_bda_step((output, mlp_bias), residual)
-
-    def _forward_mlp(
-        self,
-        hidden_states,
-        inference_context=None,
-        padding_mask=None,
-        input_ids=None,
-        packed_seq_params=None,
-    ):
-        """
-        Orchestrates the MLP forward pass, handling partial CUDA graph execution logic.
-
-        If `use_partial_cudagraphs` is True, this method stitches together the
-        router, expert_compute, and postprocess calls.
-        """
-
-        if inference_context is not None:
-            assert not self.use_partial_cudagraphs, (
-                "Partial cudagraphs for MoEs were detected during inference!"
-                "Please do not use --cuda-graph-modules moe_router moe_preprocess "
-                "alongside inference."
-            )
-
-        def _forward_mlp_partial_cudagraphs(
-            hidden_states,
-            inference_context=None,
-            padding_mask=None,
-            input_ids=None,
-            packed_seq_params=None,
-        ):
-            router_outputs = self._forward_mlp_router(
-                hidden_states,
-                padding_mask=padding_mask,
-                input_ids=input_ids,
-                packed_seq_params=packed_seq_params,
-            )
-            (
-                residual,
-                hidden_states,
-                probs,
-                shared_expert_output,
-                *token_dispatcher_attr_outputs,
-            ) = router_outputs
-
-            # CUDA outputs remain ordered by the graph-completion event. Only host outputs need
-            # a CPU-blocking wait before the eager dispatcher can consume them.
-            self._synchronize_router_host_outputs(token_dispatcher_attr_outputs)
-
-            expert_output, mlp_bias = self._forward_mlp_expert_compute(
-                hidden_states, probs, token_dispatcher_attr_outputs
-            )
-            return self._forward_mlp_postprocess(
-                residual, expert_output, shared_expert_output, mlp_bias
-            )
-
-        if self.use_partial_cudagraphs:
-            hidden_states, padding_mask, input_ids, moe_unflatten_mbs = (
-                self._maybe_unflatten_for_moe(
-                    hidden_states, padding_mask, input_ids, packed_seq_params
-                )
-            )
-
-            if self.moe_layer_recompute:
-                result = precision_aware_checkpoint(
-                    _forward_mlp_partial_cudagraphs,
-                    self.config,
-                    self.pg_collection.tp,
-                    hidden_states,
-                    padding_mask=padding_mask,
-                    input_ids=input_ids,
-                    packed_seq_params=packed_seq_params,
-                )
-            else:
-                result = _forward_mlp_partial_cudagraphs(
-                    hidden_states,
-                    padding_mask=padding_mask,
-                    input_ids=input_ids,
-                    packed_seq_params=packed_seq_params,
-                )
-
-            result = self._maybe_reflatten_from_moe(result, packed_seq_params, moe_unflatten_mbs)
-
-            return result
-        else:
-            return super()._forward_mlp(
-                hidden_states,
-                padding_mask=padding_mask,
-                packed_seq_params=packed_seq_params,
-                input_ids=input_ids,
-            )
-
-
-def __getattr__(name):
-    """Resolve the legacy mHC layer import to its canonical implementation."""
-    if name == "HyperConnectionTransformerLayer":
-        from megatron.core.transformer.hyper_connection_transformer_layer import (
-            HyperConnectionTransformerLayer,
-        )
-
-        return HyperConnectionTransformerLayer
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

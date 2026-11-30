@@ -1,21 +1,16 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import warnings
 from typing import List, Optional
 
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.backends import BackendSpecProvider, get_backend_from_config
-from megatron.core.ssm.gated_delta_net import (
-    GatedDeltaNet,
-    GatedDeltaNet2,
-    GatedDeltaNetSubmodules,
-    KimiDeltaAttention,
-    KimiDeltaAttentionSubmodules,
-)
+from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2, GatedDeltaNetSubmodules
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.experimental_attention_variant import (
     deepseek_v4_hybrid_attention_module_specs as dsv4_hybrid_specs,
 )
+from megatron.core.transformer.experimental_attention_variant import qsa_module_specs as qsa_specs
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
     AbsorbedMLASelfAttentionSubmodules,
@@ -47,8 +42,14 @@ from megatron.core.transformer.transformer_layer import (
 )
 from megatron.core.typed_torch import not_none
 
-# All canonical GDN-family variants, including dev KDA and incoming GDN2.
-GDN_ATTENTION_VARIANTS = ("gdn", "gdn2", "kda")
+##########
+# Experimental Attention Variant Names
+##########
+
+# Canonical ``experimental_attention_variant`` names served by the gated delta net family.
+GDN_ATTENTION_VARIANTS = ("gdn", "gdn2")
+
+# Deprecated ``experimental_attention_variant`` spellings mapped to their canonical name.
 _DEPRECATED_ATTENTION_VARIANT_ALIASES = {"gated_delta_net": "gdn"}
 
 
@@ -60,43 +61,25 @@ _DEPRECATED_ATTENTION_VARIANT_ALIASES = {"gated_delta_net": "gdn"}
 def get_gated_delta_net_module_spec(
     config: TransformerConfig, backend: BackendSpecProvider = None
 ) -> ModuleSpec:
-    """Build a module spec for a GDN-family attention variant."""
+    """Build module spec for GatedDeltaNet attention."""
 
     if backend is None:
         backend = _get_backend_spec_provider(config=config)
 
     rms_norm = config.normalization == "RMSNorm"
-    if config.experimental_attention_variant == "kda":
-        attention = ModuleSpec(
-            module=KimiDeltaAttention,
-            submodules=KimiDeltaAttentionSubmodules(
-                in_proj=backend.column_parallel_linear(),
-                beta_proj=backend.linear(),
-                f_proj=backend.column_parallel_linear(),
-                f_a_proj=backend.linear(),
-                f_b_proj=backend.column_parallel_linear(),
-                g_proj=backend.column_parallel_linear(),
-                g_a_proj=backend.linear(),
-                g_b_proj=backend.column_parallel_linear(),
-                out_norm=backend.layer_norm(rms_norm=rms_norm, for_qk=False),
-                out_proj=backend.row_parallel_linear(),
-            ),
-            metainfo={"fuse_input_layernorm": False},
-        )
-    else:
-        # gdn2 reuses the GDN submodules and spec structure with the GatedDeltaNet2 module.
-        gdn_module = (
-            GatedDeltaNet2 if config.experimental_attention_variant == "gdn2" else GatedDeltaNet
-        )
-        attention = ModuleSpec(
-            module=gdn_module,
-            submodules=GatedDeltaNetSubmodules(
-                in_proj=backend.column_parallel_layer_norm_linear(),
-                out_norm=backend.layer_norm(rms_norm=rms_norm, for_qk=False),
-                out_proj=backend.row_parallel_linear(),
-            ),
-            metainfo={"fuse_input_layernorm": True},
-        )
+    # gdn2 reuses the GDN submodules and spec structure with the GatedDeltaNet2 module.
+    gdn_module = (
+        GatedDeltaNet2 if config.experimental_attention_variant == "gdn2" else GatedDeltaNet
+    )
+    attention = ModuleSpec(
+        module=gdn_module,
+        submodules=GatedDeltaNetSubmodules(
+            in_proj=backend.column_parallel_layer_norm_linear(),
+            out_norm=backend.layer_norm(rms_norm=rms_norm, for_qk=False),
+            out_proj=backend.row_parallel_linear(),
+        ),
+        metainfo={"fuse_input_layernorm": True},
+    )
     return attention
 
 
@@ -142,7 +125,6 @@ def get_dsa_module_spec_for_backend(
             linear_kv_down_proj=backend.linear(),
             linear_kv_up_proj=backend.column_parallel_linear(),
             core_attention=core_attention,
-            linear_gate=backend.column_parallel_linear(),
             linear_proj=backend.row_parallel_linear(),
             q_layernorm=qk_norm,
             kv_layernorm=qk_norm,
@@ -151,15 +133,6 @@ def get_dsa_module_spec_for_backend(
     )
 
     return attention
-
-
-def get_dsv4_hybrid_module_spec_for_backend(
-    config: TransformerConfig, backend: BackendSpecProvider = None
-) -> ModuleSpec:
-    """Compatibility entry point for the shared DSv4 component-spec factory."""
-    if backend is None:
-        backend = _get_backend_spec_provider(config)
-    return dsv4_hybrid_specs.get_dsv4_hybrid_module_spec_for_backend(config, backend)
 
 
 def get_experimental_attention_variant_module_spec(
@@ -175,7 +148,11 @@ def get_experimental_attention_variant_module_spec(
     elif config.experimental_attention_variant == "dsa":
         return get_dsa_module_spec_for_backend(config=config, backend=backend)
     elif config.experimental_attention_variant == "dsv4_hybrid":
-        return get_dsv4_hybrid_module_spec_for_backend(config=config, backend=backend)
+        return dsv4_hybrid_specs.get_dsv4_hybrid_module_spec_for_backend(
+            config=config, backend=backend
+        )
+    elif config.experimental_attention_variant == "qsa":
+        return qsa_specs.get_qsa_module_spec_for_backend(config=config, backend=backend)
     else:
         raise ValueError(
             f"Invalid experimental attention variant: {config.experimental_attention_variant}"
@@ -335,6 +312,18 @@ def get_transformer_block_with_experimental_attention_variant_spec(
         Currently only supports transformer_engine backend. Kitchen backend can be used as a
         wrapper with TE fallback for unsupported operations.
     """
+
+    if (
+        is_gated_delta_net_variant(config.experimental_attention_variant)
+        and config.linear_cp_mode == "chunkwise"
+        and config.context_parallel_size > 1
+    ):
+        # Chunkwise CP needs the GDN layers in the contiguous CP layout while softmax
+        # attention stays zigzag. Only HybridStack converts between the two per layer.
+        raise ValueError(
+            "Gated DeltaNet with linear_cp_mode='chunkwise' is supported only in HybridModel, "
+            "which converts layers between attention_cp_layout and linear_cp_layout."
+        )
 
     backend = _get_backend_spec_provider(config=config)
 
@@ -552,7 +541,6 @@ def _get_self_attention_module_spec(
         qk_l2_norm=config.qk_l2_norm,
         use_kitchen=config.use_kitchen,
         use_te_activation_func=config.use_te_activation_func,
-        fallback_to_eager_attn=config.fallback_to_eager_attn,
         use_kitchen_attention=config.use_kitchen_attention,
         kitchen_attention_backend=config.kitchen_attention_backend,
         mla_down_proj_fusion=getattr(config, "mla_down_proj_fusion", False),

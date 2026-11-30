@@ -22,9 +22,9 @@ import torch.nn.functional as F
 
 import megatron.core.extensions.transformer_engine as te_ext
 from megatron.core import parallel_state
-from megatron.core.activations import situlu, squared_relu
+from megatron.core.activations import squared_relu
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor, te_post_all_gather_processing
+from megatron.core.fp8_utils import get_fp8_context, is_mxfp8tensor
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_local_submodules,
@@ -458,9 +458,8 @@ def test_virtual_expert_planner_graph_replay(virtual_expert_planner_group, ep_si
                             f"graph {num_tokens=} {topk=} {alignment=} {skew=} {replay=} {label}",
                             errors,
                         )
-                    # Finish inspecting every symmetric-memory window before a peer
-                    # publishes the next replay's histogram into it.
-                    dist.barrier(group=group, device_ids=[device.index])
+                    # Finish reading before peers overwrite the shared histogram on replay.
+                    dist.barrier(group=group)
         _report(errors, dist.group.WORLD)
     finally:
         workspace.destroy()
@@ -758,42 +757,20 @@ def test_batch_invariant_sigmoid_topk_routing_replays(num_tokens, topk, scaling_
         )
 
 
-@pytest.mark.parametrize(
-    "fused",
-    [
-        False,
-        pytest.param(
-            True,
-            marks=pytest.mark.skipif(
-                not moe_utils.fused_topk_with_score_function_supports_qb,
-                reason="requires the Transformer Engine QB fused-router API",
-            ),
-        ),
-    ],
-    ids=["unfused", "fused"],
-)
-@pytest.mark.parametrize("masked", [False, True], ids=["all-tokens", "padding-masked"])
 @pytest.mark.parametrize("det_algos", [True, False])
-def test_quantile_balancing_histogram_and_bias_replay(det_algos, masked, fused):
-    """Replay accumulated integer histograms, routing gradients, and the batch update.
-
-    ``masked`` passes a ``qb_valid_mask`` (padded packed-sequence slots are False) so only
-    the valid tokens contribute margin samples on the fused and the unfused path.
-    """
+def test_quantile_balancing_histogram_and_bias_replay(det_algos):
+    """Replay accumulated integer histograms, routing gradients, and the batch update."""
     seeded()
     num_tokens, num_experts, num_bins = 8192, 64, 128
     logits = torch.randn(num_tokens, num_experts, device="cuda", requires_grad=True)
     bias = torch.linspace(-0.1, 0.1, num_experts, device="cuda")
     bounds = torch.tensor([-1.0, 1.0], device="cuda")
     histogram = torch.zeros(num_experts, num_bins, device="cuda", dtype=torch.int32)
-    valid_mask = torch.rand(num_tokens, device="cuda") > 0.25 if masked else None
-    counted_tokens = int(valid_mask.sum()) if masked else num_tokens
 
     def fn(logits, histogram):
         # The harness clones the caller-owned histogram before every replay.
         outputs = []
-        masks = valid_mask.chunk(2) if masked else (None, None)
-        for microbatch, microbatch_mask in zip(logits.chunk(2), masks):
+        for microbatch in logits.chunk(2):
             outputs.append(
                 moe_utils.topk_routing_with_score_function(
                     microbatch,
@@ -802,8 +779,6 @@ def test_quantile_balancing_histogram_and_bias_replay(det_algos, masked, fused):
                     expert_bias=bias,
                     qb_histogram=histogram,
                     qb_bin_bounds=bounds,
-                    qb_valid_mask=microbatch_mask,
-                    fused=fused,
                 )
             )
         probs = torch.cat([output[0] for output in outputs])
@@ -824,7 +799,7 @@ def test_quantile_balancing_histogram_and_bias_replay(det_algos, masked, fused):
         )
     assert torch.equal(
         outputs["out[2]"].sum(dim=-1),
-        torch.full((num_experts,), counted_tokens, device="cuda", dtype=torch.int64),
+        torch.full((num_experts,), num_tokens, device="cuda", dtype=torch.int64),
     )
     assert torch.all(outputs["out[1]"].sum(dim=-1) == 8)
     assert torch.isfinite(outputs["out[3]"]).all()
@@ -984,7 +959,6 @@ class TestMoEModules:
         Utils.initialize_model_parallel(expert_model_parallel_size=ep)
         model_parallel_cuda_manual_seed(123)
 
-    @pytest.mark.parametrize("backend", ["mok", "cutemok"])
     @pytest.mark.parametrize(
         "tp,latent,shared,mxfp8,gated",
         [
@@ -995,25 +969,15 @@ class TestMoEModules:
             (1, None, 256, False, True),
         ],
     )
-    def test_mok_moe_layer_replays(self, tp, latent, shared, mxfp8, gated, backend, monkeypatch):
+    def test_mok_moe_layer_replays(self, tp, latent, shared, mxfp8, gated):
         """Replay real routed-only SiTU and legacy fused SwiGLU, including MXFP8 and dP."""
         if not HAVE_TE or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             pytest.skip("MOK requires Transformer Engine and SM100/SM103 GPUs")
         if Utils.world_size < 4 or Utils.world_size % 4:
             pytest.skip("MOK EP4 requires a world size divisible by four")
-        from megatron.core.transformer.moe.megakernel.mok import package
-        from megatron.core.transformer.moe.megakernel.mok.package import clear_mok_caches
-
-        if backend == "cutemok":
-            pytest.importorskip("cudnn.moe_ep.cutemok")
-        else:
-            functional = pytest.importorskip("mok.functional")
-            # Deprecated "mok" runs the standalone package only where CuTe MoK is not available.
-            monkeypatch.setattr(package, "cutemok_available", lambda: False)
-            if "situ_beta" not in inspect.signature(functional.forward).parameters:
-                pytest.skip("MOK build with routed-only and SiTU support is required")
-        if mxfp8 and te_post_all_gather_processing is None:
-            pytest.skip("MOK MXFP8 requires TE post_all_gather_processing support")
+        functional = pytest.importorskip("mok.functional")
+        if "situ_beta" not in inspect.signature(functional.forward).parameters:
+            pytest.skip("MOK build with routed-only and SiTU support is required")
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp,
             expert_model_parallel_size=4,
@@ -1031,12 +995,13 @@ class TestMoEModules:
             expert_model_parallel_size=4,
             expert_tensor_parallel_size=1,
             moe_latent_size=latent,
-            moe_latent_up_projection_rmsnorm=latent is not None,
+            moe_use_norm_before_up_proj=latent is not None,
+            normalization="RMSNorm",
             moe_shared_expert_intermediate_size=shared,
             moe_shared_expert_gate=gated,
-            activation_func=F.silu if fused else situlu,
-            situ_glu_beta1=2.0,
-            situ_glu_beta2=8.0,
+            activation_func=F.silu,
+            activation_func_tanh_clamp_scale=None if fused else 2.0,
+            activation_func_tanh_clamp_scale_linear=None if fused else 8.0,
             bias_activation_fusion=False,
             moe_router_load_balancing_type="none",
             moe_aux_loss_coeff=0.0,
@@ -1045,7 +1010,7 @@ class TestMoEModules:
             fp8="e4m3" if mxfp8 else None,
             fp8_recipe="mxfp8",
             fp8_param=mxfp8,
-            moe_megakernel_backend=backend,
+            moe_megakernel_backend="mok",
             moe_megakernel_backend_config=dict(
                 shared_expert_mode="fused" if fused else "native",
                 fwd_num_comm_sms=2,
@@ -1060,16 +1025,15 @@ class TestMoEModules:
         ).submodules.mlp
         with get_fp8_context(config, is_init=True):
             layer = MoELayer(config, get_submodules(spec)).cuda()
-        megakernel = layer.megakernel_experts
-        assert (megakernel.cutemok is None) == (backend == "mok")
+        backend = layer.megakernel_experts
         assert layer.token_dispatcher is None and layer.megakernel_fuses_shared_expert == fused
-        assert (megakernel.shared_fc1_weight is not None) == fused
-        assert (megakernel.shared_output_gate_weight is not None) == gated
-        assert megakernel.situ_beta == (None if fused else (2.0, 8.0))
-        assert megakernel.use_mxfp8_weights == mxfp8
+        assert (backend.shared_fc1_weight is not None) == fused
+        assert (backend.shared_output_gate_weight is not None) == gated
+        assert backend.situ_beta == (None if fused else (2.0, 8.0))
+        assert backend.use_mxfp8_weights == mxfp8
         assert all(
             is_mxfp8tensor(p) == mxfp8
-            for p in megakernel.routed_fc1_parameters + megakernel.routed_fc2_parameters
+            for p in backend.routed_fc1_parameters + backend.routed_fc2_parameters
         )
         model = DistributedDataParallel(
             config,
@@ -1119,7 +1083,7 @@ class TestMoEModules:
                 assert param.main_grad.dtype == torch.float32
         finally:
             handle.remove()
-            clear_mok_caches()
+            functional.clear_workspace_cache()
 
     @pytest.mark.parametrize("dispatcher", ["allgather", "alltoall"])
     @pytest.mark.parametrize("balancing", ["aux_loss", "seq_aux_loss"])
@@ -1415,46 +1379,6 @@ class TestMoEModules:
         assert torch.all(outputs["out[2]"].sum(dim=-1) == (8192 if accumulate else 0))
         assert grads["in[0]"].abs().sum() > 0
 
-    def test_global_batch_quantile_router_padding_mask_replays(self):
-        """Padded tokens stay out of the global-batch histogram and the routing replays."""
-        self._init()
-        seeded()
-        config = _moe_config(
-            num_moe_experts=64,
-            moe_router_topk=8,
-            moe_router_load_balancing_type="quantile_balancing",
-            moe_router_quantile_balancing_estimation_scope="global_batch",
-            moe_router_score_function="sigmoid",
-            moe_aux_loss_coeff=0.0,
-        )
-        router = TopKRouter(
-            config, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
-        ).cuda()
-        router.set_layer_number(0)
-        router.train(True)
-        with torch.no_grad():
-            router.expert_bias.copy_(torch.linspace(-0.1, 0.1, 64, device="cuda"))
-        logits = torch.randn(2048, 4, 64, device="cuda", requires_grad=True)
-        # [seq_length, bsz] padding mask of packed-sequence filler slots.
-        padding_mask = torch.rand(2048, 4, device="cuda") < 0.25
-        valid_tokens = int((~padding_mask).sum())
-
-        def fn(logits):
-            router.qb_histogram.zero_()
-            probs, routing_map = router.routing(logits, padding_mask=padding_mask)
-            return probs, routing_map, router.qb_histogram.clone()
-
-        outputs, grads = assert_replays_bit_exact(
-            fn,
-            (logits,),
-            grad_outputs={"out[0]": torch.randn(8192, 64, device="cuda")},
-            replays=3,
-            contention=True,
-            what="global-batch TopKRouter with padding mask",
-        )
-        assert torch.all(outputs["out[2]"].sum(dim=-1) == valid_tokens)
-        assert grads["in[0]"].abs().sum() > 0
-
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
     @pytest.mark.parametrize(
         "use_grouped_tensor",
@@ -1554,6 +1478,49 @@ class TestMoEModules:
                 what="MoELayer[inference, flashinfer per-token NVFP4]",
             )
         assert layer.experts._nvfp4_weights is not None
+
+    def test_inference_vllm_moe_layer_replays(self):
+        """Inference MoELayer through the vLLM BF16 experts (parallel alignment and tiled
+        top-k sum included)."""
+        from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
+        from megatron.core.transformer.moe.token_dispatcher_inference import NCCLAllGatherDispatcher
+
+        self._init(ep=1)
+        seeded()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=1024,
+            num_attention_heads=8,
+            num_moe_experts=8,
+            moe_ffn_hidden_size=1024,
+            moe_router_topk=2,
+            moe_router_score_function="sigmoid",
+            moe_router_enable_expert_bias=True,
+            moe_router_dtype="fp32",
+            moe_grouped_gemm=True,
+            activation_func=squared_relu,
+            add_bias_linear=False,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=True,
+            normalization="RMSNorm",
+            transformer_impl="inference_optimized",
+            inference_grouped_gemm_backend="vllm",
+            inference_moe_token_dispatcher_type="nccl",
+        )
+        NCCLAllGatherDispatcher.allocate_buffers()
+        layer = get_inference_optimized_moe_spec()(config=config).cuda().eval()
+        # 64 tokens: 32-row tiles, which the parallel alignment covers.
+        hidden = torch.randn(64, 1, 1024, device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad(), deterministic_algorithms(True), InferenceMode.active():
+            assert_module_replays_bit_exact(
+                layer,
+                (hidden,),
+                replays=3,
+                backward=False,
+                contention=True,
+                what="MoELayer[inference, vllm]",
+            )
 
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
     @pytest.mark.parametrize(
@@ -1732,74 +1699,6 @@ class TestMoEModules:
         )
         assert experts._fused_ops is not None
         assert contexts == [False] * 3
-
-    @pytest.mark.skipif(
-        not HAVE_TE or not is_te_min_version("2.14.0"), reason="TE grouped op fuser unavailable"
-    )
-    @pytest.mark.parametrize("activation_recompute", [False, True])
-    @pytest.mark.parametrize("activation_func", [F.silu, situlu], ids=["swiglu", "situ-glu"])
-    def test_te_grouped_mlp_glu_recompute_contract_replays(
-        self, activation_recompute, activation_func
-    ):
-        """Replay supported BF16 paths and reject unsupported fused GLU recompute early."""
-        from transformer_engine.pytorch import ops as te_ops
-
-        op_name = "ScaledSiTUGLU" if activation_func is situlu else "ScaledSwiGLU"
-        if not activation_recompute and not hasattr(te_ops, op_name):
-            pytest.skip(f"Installed TE lacks {op_name}")
-        self._init()
-        seeded()
-        config_kwargs = dict(
-            hidden_size=128,
-            ffn_hidden_size=256,
-            num_moe_experts=2,
-            # Exercise TE op fusion or the checkpointed torch activation, not bias fusion.
-            bias_activation_fusion=False,
-            use_cpu_initialization=False,
-            gradient_accumulation_fusion=False,
-            activation_func=activation_func,
-            recompute_granularity="selective" if activation_recompute else None,
-            recompute_modules=["moe_act"] if activation_recompute else [],
-        )
-        spec = get_gpt_layer_with_transformer_engine_spec(num_experts=2, moe_grouped_gemm=True)
-        factory = get_submodules(spec.submodules.mlp).experts
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        if activation_recompute:
-            unsupported_config = _moe_config(use_transformer_engine_op_fuser=True, **config_kwargs)
-            with pytest.raises(AssertionError, match="Fused GroupedMLP is not supported"):
-                factory(num_local_experts=2, config=unsupported_config, pg_collection=pg_collection)
-        config = _moe_config(
-            use_transformer_engine_op_fuser=not activation_recompute, **config_kwargs
-        )
-        experts = factory(num_local_experts=2, config=config, pg_collection=pg_collection).cuda()
-        assert isinstance(experts, TEGroupedMLP)
-        assert experts._with_fused_impl is (not activation_recompute)
-        assert experts.activation_recompute is activation_recompute
-        params = dict(experts.named_parameters())
-        assert params and all(param.dtype == torch.bfloat16 for param in params.values())
-        tokens_per_expert = torch.tensor(
-            [32, 64], device="cpu" if activation_recompute else "cuda", dtype=torch.int64
-        )
-        hidden = torch.randn(96, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        probs = torch.rand(96, device="cuda", requires_grad=True)
-        with deterministic_algorithms(True):
-            outputs, grads = assert_module_replays_bit_exact(
-                experts,
-                (hidden, tokens_per_expert, probs),
-                replays=3,
-                contention=True,
-                what=f"TE grouped MLP[{op_name}, unfused_recompute={activation_recompute}]",
-            )
-        if activation_recompute:
-            assert experts._fused_ops is None
-            assert experts.activation_checkpoint is not None
-        else:
-            assert experts._fused_ops is not None and len(experts._fused_ops) == 1
-            assert isinstance(experts._fused_ops[0], te_ops.Sequential)
-        assert {f"chunk0.{name}" for name in params} <= grads.keys()
-        assert {"in[0]", "in[2]"} <= grads.keys(), "input and router-probability gradients required"
-        for tensor in (*outputs.values(), *grads.values()):
-            assert torch.isfinite(tensor).all()
 
     @pytest.mark.skipif(
         not hasattr(torch, "float8_e8m0fnu") or torch.cuda.get_device_capability()[0] < 10,

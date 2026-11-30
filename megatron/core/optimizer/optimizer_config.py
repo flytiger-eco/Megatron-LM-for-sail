@@ -1,9 +1,9 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import copy
 import fnmatch
 import logging
 import math
-import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Tuple, Union
 
@@ -147,6 +147,7 @@ class OptimizerConfig:
     ##############
     # General
     ##############
+
     lr: Optional[float] = None
     """Initial learning rate. Depending on decay style and initial warmup, the learning rate at each
        iteration would be different.
@@ -284,19 +285,6 @@ class OptimizerConfig:
     muon_split_qkv: bool = True
     """Whether to split QKV parameters for Muon optimizer."""
 
-    muon_split_qkv_per_head: bool = False
-    """Whether to orthogonalize each Q, gate, K, and V head independently. Requires
-    ``muon_split_qkv``. Uniform head sizes use the batched Newton-Schulz implementation
-    from the Emerging-Optimizers revision pinned in ``pyproject.toml``. By default, Muon
-    orthogonalizes the Q, gate, K, and V projection matrices separately. MLA up-projections
-    are only split when ``muon_split_mla_qkv`` is also enabled."""
-
-    muon_split_mla_qkv: bool = False
-    """Whether to split MLA up-projection weights (MLA, Absorbed MLA, and DSv4 hybrid attention
-    query/key-value up-projections) for Muon. Requires ``muon_split_qkv``. When disabled, these
-    weights are orthogonalized as whole matrices. Combine with ``muon_split_qkv_per_head`` to
-    orthogonalize each MLA head independently."""
-
     muon_nesterov: bool = False
     """Whether to use Nesterov-style momentum in the internal SGD."""
 
@@ -304,8 +292,7 @@ class OptimizerConfig:
     """The mode to use for the scale factor. Defaults to "spectral"."""
 
     muon_fp32_matmul_prec: str = "medium"
-    """PyTorch FP32 matmul precision for Newton-Schulz: "medium", "high", or "highest".
-    Use "highest" to retain full FP32 arithmetic. Defaults to "medium"."""
+    """The precision to use for the fp32 matmul. Defaults to "medium"."""
 
     muon_coefficient_type: str = "quintic"
     """Newton-Schulz coefficient type for the Muon optimizer. Valid types are discovered
@@ -354,6 +341,14 @@ class OptimizerConfig:
     all groups are live at once — disable (or lower muon_ns_batch_size) if peak memory is
     tight. Only used when muon_tp_mode='layer_sharded'. Defaults to True."""
 
+    muon_store_param_remainders: bool = False
+    """Keep each Muon-managed param as its BF16 model param plus an int16 remainder instead of
+    an FP32 main copy, saving 2 bytes per param (the scheme TE FusedAdam uses for
+    ``store_param_remainders``). The FP32 main value is rebuilt exactly for each update, so the
+    optimizer math is unchanged; the BF16 model copy rounds ties away from zero instead of to
+    even. Requires muon_tp_mode='layer_sharded', bf16 and use_precision_aware_optimizer (the
+    FP32 grads are read from ``param.decoupled_grad``)."""
+
     muon_scalar_optimizer: str = 'adam'
     """Optimizer for nonlinear parameters (embeddings, biases, norms) when using muon.
     One of 'adam' or 'lion'. Defaults to 'adam'."""
@@ -393,12 +388,8 @@ class OptimizerConfig:
     arguments layer sets this flag and resets ``use_distributed_optimizer`` to False so
     that the standard distributed-optimizer path is not triggered."""
 
-    use_layer_wise_param_layout: bool = False
-    """Layer-wise (Muon) optimizer only. When True, LayerWise-managed buffers use
-    the shard-aligned padded LayerWise param layout. When False (default), the compact decoupled
-    layout is selected: LayerWise-managed (Muon) buffers use a compact no-padding DDP layout with
-    all-reduce gradients and legacy whole-param ping-pong ownership + ``allgather_params``
-    param sync."""
+    use_layer_wise_param_layout: bool = True
+    """Use shard-aligned parameter layouts with the layer-wise distributed optimizer."""
 
     overlap_param_gather: bool = False
     """If true, overlap param all-gather with forward compute. 
@@ -438,22 +429,6 @@ class OptimizerConfig:
     pin_cpu_params: bool = True
     """If True, pin the optimizer parameters to CPU memory."""
 
-    chunked_optimizer_state_offload: bool = False
-    """Keep selected optimizer tensor states and master weights on CPU between updates."""
-
-    optimizer_state_offload_chunk_size_mb: int = 0
-    """Target GPU staging-window size for optimizer tensor state, in MiB.
-
-    Zero restores all selected tensor state together. Master weights are restored in one full
-    window and are not bounded by this value.
-    """
-
-    optimizer_state_offload_fraction: float = 1.0
-    """Fraction of optimizer parameter bundles whose state and master weights are offloaded."""
-
-    offload_optimizer_states: bool = False
-    """Deprecated alias for :attr:`chunked_optimizer_state_offload`."""
-
     ################
     # Miscellaneous
     ################
@@ -483,85 +458,20 @@ class OptimizerConfig:
     """When non-empty, dumps entry-point configs to config_logger_dir"""
 
     optimizer_cuda_graph: bool = False
+
+    muon_split_qkv_per_head: bool = False
+
+    muon_split_mla_qkv: bool = False
+
+    chunked_optimizer_state_offload: bool = False
+
+    optimizer_state_offload_chunk_size_mb: int = 0
+
+    optimizer_state_offload_fraction: float = 1.0
+
+    offload_optimizer_states: bool = False
+
     """If true, enables CUDA graph for optimizer step."""
-
-    def __post_init__(self):
-        """Resolve and check the chunked optimizer-state offload options at construction.
-
-        The remaining checks are explicit through validate(), validate_run() and validate_model().
-        Dtypes may still be the CLI strings here; finalize_optimizer_config() maps them later.
-        """
-
-        used_deprecated_optimizer_state_offload = self.offload_optimizer_states
-        if self.offload_optimizer_states:
-            warnings.warn(
-                "offload_optimizer_states is deprecated; use "
-                "chunked_optimizer_state_offload instead. The deprecated option now enables "
-                "the replacement with its legacy-equivalent defaults: chunk size 0 and "
-                "offload fraction 1.0 unless those settings were explicitly changed.",
-                FutureWarning,
-                stacklevel=2,
-            )
-            self.chunked_optimizer_state_offload = True
-            self.offload_optimizer_states = False
-
-        assert (
-            self.optimizer_state_offload_chunk_size_mb >= 0
-        ), "optimizer_state_offload_chunk_size_mb must be non-negative"
-        assert (
-            0.0 <= self.optimizer_state_offload_fraction <= 1.0
-        ), "optimizer_state_offload_fraction must be in [0.0, 1.0]"
-
-        if self.chunked_optimizer_state_offload and self.optimizer_state_offload_fraction > 0.0:
-            if used_deprecated_optimizer_state_offload:
-                assert self.optimizer == 'adam', (
-                    "the deprecated --offload-optimizer-states alias currently supports only "
-                    "Adam; use --chunked-optimizer-state-offload for supported Muon offload"
-                )
-            else:
-                assert self.optimizer in (
-                    'adam',
-                    'muon',
-                ), "chunked optimizer state offload currently supports Adam and Muon"
-
-            assert (
-                not self.optimizer_cpu_offload
-            ), "chunked_optimizer_state_offload and optimizer_cpu_offload are mutually exclusive"
-            assert (
-                not self.optimizer_cuda_graph
-            ), "chunked optimizer state offload does not support optimizer CUDA graphs"
-
-            if self.use_precision_aware_optimizer:
-                assert self.main_params_dtype in (torch.float32, 'fp32'), (
-                    "chunked optimizer state offload with precision-aware optimizer requires "
-                    "main_params_dtype=torch.float32"
-                )
-                supported_state_dtypes = (torch.float32, torch.bfloat16, 'fp32', 'bf16')
-                assert self.exp_avg_dtype in supported_state_dtypes, (
-                    "chunked optimizer state offload with precision-aware optimizer requires "
-                    "exp_avg_dtype to be torch.float32 or torch.bfloat16"
-                )
-                assert self.exp_avg_sq_dtype in supported_state_dtypes, (
-                    "chunked optimizer state offload with precision-aware optimizer requires "
-                    "exp_avg_sq_dtype to be torch.float32 or torch.bfloat16"
-                )
-
-            if self.optimizer == 'muon':
-                assert (
-                    self.use_layer_wise_distributed_optimizer
-                ), "Muon optimizer state offload requires LayerWiseDistributedOptimizer"
-                assert self.bf16, "Muon optimizer state offload currently requires bf16"
-                assert not self.use_layer_wise_param_layout, (
-                    "Muon optimizer state offload requires --use-layer-wise-param-layout to be "
-                    "disabled so the decoupled compact LayerWise DDP layout is used"
-                )
-            else:
-                assert not self.use_layer_wise_distributed_optimizer, (
-                    "Adam optimizer state offload does not support " "LayerWiseDistributedOptimizer"
-                )
-                assert (
-                    self.use_distributed_optimizer
-                ), "Adam optimizer state offload requires use_distributed_optimizer"
 
     def validate(self) -> None:
         """Check optimizer-local settings without modifying the config."""
@@ -597,6 +507,8 @@ class OptimizerConfig:
 
         if self.fp8_recipe == "mxfp8":
             if not self.reuse_grad_buf_for_mxfp8_param_ag:
+                import warnings
+
                 warnings.warn(
                     "mxfp8 without using reuse_grad_buf_for_mxfp8_param_ag and fp8_param_gather"
                     "will use significant amount additional GPU memory."
@@ -614,6 +526,18 @@ class OptimizerConfig:
             assert not math.isfinite(
                 self.grad_norm_skip_threshold
             ), 'Setting grad_norm_skip_threshold not supported with optimizer CUDA graph'
+            # The captured step must read lr from a device tensor, or every replay reuses the
+            # capture-time lr: capturable Adam and Muon do, the other optimizers read a float.
+            if self.optimizer not in ('adam', 'muon', 'dist_muon'):
+                raise ValueError(
+                    f"optimizer_cuda_graph supports optimizer='adam' or 'muon', got "
+                    f"{self.optimizer!r}."
+                )
+            if self.optimizer != 'adam' and self.muon_scalar_optimizer != 'adam':
+                raise ValueError(
+                    "optimizer_cuda_graph with Muon requires muon_scalar_optimizer='adam', got "
+                    f"{self.muon_scalar_optimizer!r}."
+                )
 
         # finalize_optimizer_config() enables the layer-wise path for non-sgd/adam optimizers
         # that use the distributed optimizer (or the deprecated dist_muon alias), so check the
@@ -644,10 +568,33 @@ class OptimizerConfig:
 
         # Dtypes may still be CLI strings here; finalize_optimizer_config maps them to torch.dtype.
         fp32 = (torch.float32, 'fp32')
+        if self.muon_store_param_remainders:
+            if self.muon_tp_mode != 'layer_sharded':
+                raise ValueError(
+                    "muon_store_param_remainders requires muon_tp_mode='layer_sharded'."
+                )
+            if not (self.bf16 and self.use_precision_aware_optimizer):
+                raise ValueError(
+                    "muon_store_param_remainders requires bf16 and use_precision_aware_optimizer."
+                )
+            if self.main_params_dtype not in fp32 or self.optimizer_cpu_offload:
+                raise ValueError(
+                    "muon_store_param_remainders requires FP32 main params on the GPU "
+                    "(main_params_dtype=fp32, no optimizer_cpu_offload)."
+                )
         if self.use_precision_aware_optimizer:
-            assert (
-                self.optimizer == 'adam'
-            ), '--use-precision-aware-optimizer only supported with adam'
+            # Under Muon the flag applies to the scalar Adam that owns the non-matrix params
+            # (embeddings, norms, Engram tables); Muon's own state is unaffected.
+            assert self.optimizer == 'adam' or (
+                self.optimizer in ('muon', 'dist_muon') and self.muon_scalar_optimizer == 'adam'
+            ), (
+                '--use-precision-aware-optimizer only supported with adam, or with muon whose '
+                'scalar optimizer is adam'
+            )
+            # TE FusedAdam cannot store param remainders in capturable mode, which the
+            # optimizer CUDA graph turns on; keep full FP32 master params there.
+            if self.optimizer_cuda_graph:
+                self.store_param_remainders = False
 
             # Only the FusedAdam in TE and HybridDeviceOptimizer supports
             # --use-precision-aware-optimizer.
@@ -697,82 +644,6 @@ class OptimizerConfig:
                 "`--use-precision-aware-optimizer`, as the hybrid device optimizer reuses the "
                 "code path of this flag."
             )
-
-        # Chunked optimizer state offload. finalize_optimizer_config() resolves the deprecated
-        # offload_optimizer_states alias into chunked_optimizer_state_offload, so accept either
-        # form here.
-        used_deprecated_optimizer_state_offload = self.offload_optimizer_states
-        if self.offload_optimizer_states:
-            warnings.warn(
-                "offload_optimizer_states is deprecated; use "
-                "chunked_optimizer_state_offload instead. The deprecated option now enables "
-                "the replacement with its legacy-equivalent defaults: chunk size 0 and "
-                "offload fraction 1.0 unless those settings were explicitly changed.",
-                FutureWarning,
-                stacklevel=2,
-            )
-        chunked_optimizer_state_offload = (
-            self.chunked_optimizer_state_offload or self.offload_optimizer_states
-        )
-
-        assert (
-            self.optimizer_state_offload_chunk_size_mb >= 0
-        ), "optimizer_state_offload_chunk_size_mb must be non-negative"
-        assert (
-            0.0 <= self.optimizer_state_offload_fraction <= 1.0
-        ), "optimizer_state_offload_fraction must be in [0.0, 1.0]"
-
-        if chunked_optimizer_state_offload and self.optimizer_state_offload_fraction > 0.0:
-            # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
-            is_muon = self.optimizer in ('muon', 'dist_muon')
-            if used_deprecated_optimizer_state_offload:
-                assert self.optimizer == 'adam', (
-                    "the deprecated --offload-optimizer-states alias currently supports only "
-                    "Adam; use --chunked-optimizer-state-offload for supported Muon offload"
-                )
-            else:
-                assert (
-                    self.optimizer == 'adam' or is_muon
-                ), "chunked optimizer state offload currently supports Adam and Muon"
-
-            assert (
-                not self.optimizer_cpu_offload
-            ), "chunked_optimizer_state_offload and optimizer_cpu_offload are mutually exclusive"
-            assert (
-                not self.optimizer_cuda_graph
-            ), "chunked optimizer state offload does not support optimizer CUDA graphs"
-
-            if self.use_precision_aware_optimizer:
-                assert self.main_params_dtype in fp32, (
-                    "chunked optimizer state offload with precision-aware optimizer requires "
-                    "main_params_dtype=torch.float32"
-                )
-                supported_state_dtypes = (torch.float32, torch.bfloat16, 'fp32', 'bf16')
-                assert self.exp_avg_dtype in supported_state_dtypes, (
-                    "chunked optimizer state offload with precision-aware optimizer requires "
-                    "exp_avg_dtype to be torch.float32 or torch.bfloat16"
-                )
-                assert self.exp_avg_sq_dtype in supported_state_dtypes, (
-                    "chunked optimizer state offload with precision-aware optimizer requires "
-                    "exp_avg_sq_dtype to be torch.float32 or torch.bfloat16"
-                )
-
-            if is_muon:
-                assert (
-                    will_be_layer_wise
-                ), "Muon optimizer state offload requires LayerWiseDistributedOptimizer"
-                assert self.bf16, "Muon optimizer state offload currently requires bf16"
-                assert not self.use_layer_wise_param_layout, (
-                    "Muon optimizer state offload requires --use-layer-wise-param-layout to be "
-                    "disabled so the decoupled compact LayerWise DDP layout is used"
-                )
-            else:
-                assert not self.use_layer_wise_distributed_optimizer, (
-                    "Adam optimizer state offload does not support " "LayerWiseDistributedOptimizer"
-                )
-                assert (
-                    self.use_distributed_optimizer
-                ), "Adam optimizer state offload requires use_distributed_optimizer"
 
         if self.overlap_param_gather_with_optimizer_step:
             assert self.use_distributed_optimizer, (
@@ -857,6 +728,8 @@ class OptimizerConfig:
         This is also the flag to determine the usage of param.grad or param.decoupled_grad
         Derived on access so configs built directly (without finalize_optimizer_config) work.
         """
+        if getattr(self, "_decoupled_grads_forced", False):
+            return True
         return bool(
             self.use_precision_aware_optimizer
             and (
@@ -887,12 +760,6 @@ class OptimizerConfig:
         if self.use_precision_aware_optimizer and not is_te_min_version("2.1.0"):
             self.store_param_remainders = False
 
-        # Resolve the deprecated optimizer-state offload alias; validate() warns about it and
-        # checks the resulting chunked_optimizer_state_offload configuration.
-        if self.offload_optimizer_states:
-            self.chunked_optimizer_state_offload = True
-            self.offload_optimizer_states = False
-
         # emerging optimizer check
         if self.optimizer not in ('sgd', 'adam'):
             if self.optimizer == 'dist_muon':
@@ -902,6 +769,33 @@ class OptimizerConfig:
             if self.use_distributed_optimizer:
                 self.use_layer_wise_distributed_optimizer = True
                 self.use_distributed_optimizer = False
+
+    def with_decoupled_grads(self) -> "OptimizerConfig":
+        """Copy of this config that reads grads from ``.decoupled_grad`` whatever the FP8 recipe.
+
+        Used for an optimizer that steps the BF16 params and keeps their FP32 grads in
+        ``.decoupled_grad`` (Muon with param remainders), so grad-norm, clipping and zero
+        counting read them there too.
+        """
+        config = copy.copy(self)
+        config._decoupled_grads_forced = True
+        return config
+
+    def without_precision_aware_optimizer(self) -> "OptimizerConfig":
+        """Copy of this config with the precision-aware optimizer turned off.
+
+        Used for the optimizers that keep plain FP32 main params and ``.grad`` next to a
+        precision-aware scalar Adam (e.g. Muon's), and to compare chained configs that differ
+        only in that respect.
+        """
+        config = copy.copy(self)
+        config.use_precision_aware_optimizer = False
+        config.main_grads_dtype = torch.float32
+        config.main_params_dtype = torch.float32
+        config.exp_avg_dtype = torch.float32
+        config.exp_avg_sq_dtype = torch.float32
+        config.muon_store_param_remainders = False
+        return config
 
 
 # Backward-compatible aliases (deprecated; use OptimizerConfig directly).

@@ -76,15 +76,17 @@ class GatedDeltaNet2(_GDNBase):
 
     def _setup_variant_attrs(self):
         """Set the GDN2 in_proj sizing, split tables, gate parameter dims, and kernel."""
-        if self.cp_size > 1 and self.config.linear_cp_mode != "headwise":
-            raise ValueError("GDN2 context parallelism requires linear_cp_mode='headwise'.")
-        head_parallel_size = self.tp_size * self.cp_size
-        if self.num_key_heads % head_parallel_size or self.num_value_heads % head_parallel_size:
-            raise ValueError("GDN2 key and value head counts must be divisible by TP * CP.")
         # f (decay pre-activation), b (erase gate), w (write gate), on top of the
         # q/k/v/z sections the base class already accounts for.
         # TODO: for now, output gate is forced for GDN2.
         # We may remove this restriction in the future.
+        if self.chunkwise_context_parallel:
+            # GDN2 has no chunkwise CP kernel path: it always shards heads over CP and
+            # expects the zigzag layout, which chunkwise mode replaces with contiguous.
+            raise ValueError(
+                "GDN2 supports only headwise context parallelism; "
+                "linear_cp_mode='chunkwise' with context parallelism is not supported."
+            )
         self.in_proj_extra_dim = self.qk_dim * 2 + self.v_dim
 
         # Per-section sizes (and names) of the in_proj output, local to this TP rank.
@@ -112,8 +114,8 @@ class GatedDeltaNet2(_GDNBase):
             raise ValueError(
                 "deterministic_mode=True requires gdn_kernel_backend='torch' for GDN2."
             )
-        if backend == "transformer_engine":
-            raise ValueError("GDN2 does not support gdn_kernel_backend='transformer_engine'.")
+        if backend in ("transformer_engine", "cudnn", "internal"):
+            raise ValueError(f"GDN2 does not support gdn_kernel_backend={backend!r}.")
         if backend == "torch":
             self.gdn_backend = "torch"
             self.gated_delta_rule = torch_chunk_gdn2

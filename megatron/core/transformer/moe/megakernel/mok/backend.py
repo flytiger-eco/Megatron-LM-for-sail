@@ -15,14 +15,8 @@ import torch
 from torch import nn
 from torch.distributed import ProcessGroup
 
-from megatron.core.activations import situlu
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.factory import split_megakernel_backend_config
-from megatron.core.transformer.moe.megakernel.mok.package import (
-    cutemok_api,
-    mok_modules,
-    resolve_mok_backend,
-)
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
 from megatron.core.transformer.moe.megakernel.mok.weights import (
@@ -35,16 +29,10 @@ from megatron.core.transformer.moe.megakernel.parameter_bridge import (
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
     main_grad_buffer as _main_grad_buffer,
 )
+from megatron.core.utils import nvtx_decorator
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
-
-
-def _address_table(tensors) -> torch.Tensor:
-    """CuTe MoK's main-grad storage table: per-expert base addresses, int64 [E_local] on device."""
-    return torch.tensor(
-        [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
-    )
 
 
 class MoKMegakernel(MegakernelBackend):
@@ -59,26 +47,16 @@ class MoKMegakernel(MegakernelBackend):
         num_local_experts: int,
     ) -> None:
         super().__init__()
-        # "cutemok": cuDNN frontend's CuTe MoK, an optimized version of MOK, called through its
-        # public API: https://github.com/NVIDIA/cudnn-frontend/pull/2767
-        # "mok" (deprecated; runs as "cutemok" when available): our MCore-integration version of
-        # MOK: https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
-        backend = getattr(config, "moe_megakernel_backend", None)
-        self._use_cutemok = resolve_mok_backend(backend) == "cutemok"
         try:
-            if self._use_cutemok:
-                MoKConfig = cutemok_api().CuteMoKConfig
-            else:
-                MoKConfig = mok_modules()[0].MoKConfig
+            # This adapter targets our MCore-integration version of MOK rather than the
+            # upstream package API:
+            # https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
+            from mok.functional import MoKConfig
         except ImportError as exc:
             raise ImportError(
-                "moe_megakernel_backend='cutemok' requires cuDNN frontend with CuTe MoK "
-                "(cudnn.moe_ep.cutemok, NVIDIA/cudnn-frontend#2767); see the CuTe MoK "
-                "installation instructions in megatron/core/transformer/moe/README.md"
-                if self._use_cutemok
-                else "moe_megakernel_backend='mok' requires cuDNN frontend with CuTe MoK or the "
-                "MCore integration fork of mixture-of-kittens; see the MOK installation "
-                "instructions in megatron/core/transformer/moe/README.md"
+                "moe_megakernel_backend='mok' requires the MCore integration fork of "
+                "mixture-of-kittens; see the MOK installation instructions in "
+                "megatron/core/transformer/moe/README.md"
             ) from exc
 
         if not config.gradient_accumulation_fusion:
@@ -106,8 +84,11 @@ class MoKMegakernel(MegakernelBackend):
         self.topk = config.moe_router_topk
         self.swiglu_limit = config.activation_func_clamp_value
         self.situ_beta = (
-            (config.situ_glu_beta1, config.situ_glu_beta2)
-            if config.activation_func == situlu
+            (
+                config.activation_func_tanh_clamp_scale,
+                config.activation_func_tanh_clamp_scale_linear,
+            )
+            if config.activation_func_tanh_clamp_scale is not None
             else None
         )
         self.use_mxfp8_weights = bool(
@@ -180,11 +161,6 @@ class MoKMegakernel(MegakernelBackend):
         self._split_main_grad_descriptor_cache = None
 
     @property
-    def cutemok(self):
-        """cuDNN frontend's CuTe MoK module for the "cutemok" backend, else None ("mok")."""
-        return cutemok_api() if getattr(self, "_use_cutemok", False) else None
-
-    @property
     def routed_fc1_parameters(self) -> tuple[nn.Parameter, ...]:
         """Return the MCore-owned routed FC1 parameters."""
         if self.native_single_grouped_weights:
@@ -221,11 +197,8 @@ class MoKMegakernel(MegakernelBackend):
         if self.native_single_grouped_weights:
             return main_grads, None
 
-        make_table = (
-            _address_table
-            if self.cutemok is not None
-            else mok_modules()[1].make_routed_d_weight_storage_table
-        )
+        from mok import ops
+
         fingerprint = tuple(
             (grad.data_ptr(), grad.dtype, tuple(grad.shape))
             for grad in fc1_main_grads + fc2_main_grads
@@ -234,8 +207,8 @@ class MoKMegakernel(MegakernelBackend):
             self._split_main_grad_descriptor_cache is None
             or self._split_main_grad_descriptor_cache[0] != fingerprint
         ):
-            fc1_table = make_table(list(fc1_main_grads))
-            fc2_table = make_table(list(fc2_main_grads))
+            fc1_table = ops.make_routed_d_weight_storage_table(list(fc1_main_grads))
+            fc2_table = ops.make_routed_d_weight_storage_table(list(fc2_main_grads))
             self._split_main_grad_descriptor_cache = (fingerprint, (fc1_table, fc2_table))
         return main_grads, self._split_main_grad_descriptor_cache[1]
 
@@ -339,15 +312,12 @@ class MoKMegakernel(MegakernelBackend):
                 use_mxfp8=self.use_mxfp8_weights,
                 cached_view=cached_view,
             )
-        # The mok package's call is unchanged; CuTe MoK builds its CuteMoKSplitWeight instead.
-        api_kwargs = {} if self.cutemok is None else {"api": self.cutemok}
         return _native_split_weight_view(
             parameters,
             rows=rows,
             columns=columns,
             use_mxfp8=self.use_mxfp8_weights,
             cached_view=cached_view,
-            **api_kwargs,
         )
 
     # Checkpoint contract: native MCore expert modules own the canonical parameters,
@@ -411,27 +381,74 @@ class MoKMegakernel(MegakernelBackend):
         self.is_first_microbatch = True
         return out
 
+    def compact_routes(
+        self, num_tokens: int, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compact the authoritative dense route set into MOK's fixed ``[tokens, K]`` inputs.
+
+        Missing routes are encoded as expert -1 with zero weight. Shapes depend only on
+        ``num_tokens`` and the static top-k, and the conversion never reads device data on
+        the host, so it may run inside a captured CUDA graph (the ``moe_router`` scope captures
+        it together with the router; see ``MoELayer.forward``).
+
+        Args:
+            num_tokens: Number of token rows of the MoE input (all dims but the hidden one).
+            probs: Router probabilities, flattened to ``[num_tokens, num_experts]``.
+            routing_map: Token-to-expert routing map matching ``probs``.
+
+        Returns:
+            ``(router_weights, top_experts)``: float32 and int32 tensors of shape
+            ``[num_tokens, topk]``.
+        """
+        probs = probs.reshape(num_tokens, -1)
+        routing_map = routing_map.reshape(num_tokens, -1)
+        return routing_map_to_mok_inputs(probs, routing_map, self.topk)
+
+    @nvtx_decorator(message="MoE::megakernel")
     def forward(
-        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        routes_are_compact: bool = False,
     ) -> torch.Tensor:
         """Run dispatch, routed experts, optional fused shared experts, and combine.
 
         Args:
             hidden_states: Input activations of shape ``[..., hidden_size]``.
-            probs: Router probabilities, flattened to ``[num_tokens, num_experts]``.
-            routing_map: Token-to-expert routing map matching ``probs``.
+            probs: Router probabilities, flattened to ``[num_tokens, num_experts]``; or, when
+                ``routes_are_compact``, the ``[num_tokens, topk]`` float32 router weights
+                returned by :meth:`compact_routes`.
+            routing_map: Token-to-expert routing map matching ``probs``; or, when
+                ``routes_are_compact``, the ``[num_tokens, topk]`` int32 expert indices
+                returned by :meth:`compact_routes`.
+            routes_are_compact: Whether ``probs``/``routing_map`` were already compacted
+                (e.g. inside the router's CUDA graph).
 
         Returns:
             MoE output with the same shape as ``hidden_states``.
         """
         original_shape = hidden_states.shape
         x = hidden_states.reshape(-1, original_shape[-1]).contiguous()
-        probs = probs.reshape(x.shape[0], -1)
-        routing_map = routing_map.reshape(x.shape[0], -1)
 
-        # Compact the authoritative route set directly into MOK's fixed [tokens, K]
-        # representation. Missing routes are encoded as expert -1 with zero weight.
-        router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
+        if routes_are_compact:
+            router_weights, top_experts = probs, routing_map
+            expected = (x.shape[0], self.topk)
+            if (
+                tuple(router_weights.shape) != expected
+                or tuple(top_experts.shape) != expected
+                or router_weights.dtype != torch.float32
+                or top_experts.dtype != torch.int32
+            ):
+                raise ValueError(
+                    "compact MOK routes must be float32 weights and int32 experts of shape "
+                    f"{expected}, got {router_weights.dtype}{tuple(router_weights.shape)} and "
+                    f"{top_experts.dtype}{tuple(top_experts.shape)}"
+                )
+        else:
+            # Compact the authoritative route set directly into MOK's fixed [tokens, K]
+            # representation. Missing routes are encoded as expert -1 with zero weight.
+            router_weights, top_experts = self.compact_routes(x.shape[0], probs, routing_map)
 
         output = _MoKAutograd.apply(
             self,

@@ -1,16 +1,22 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """Layout helpers for DeepSeek sparse attention."""
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 
 import torch
 
+from megatron.core.utils import move_host_tensor_to_device
+
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.utils import get_pg_size, move_host_tensor_to_device
+from megatron.core.utils import get_pg_size
 
 __all__ = [
+    "build_packed_allgather_cp_query_positions_and_key_reorder_from_host",
+    "build_packed_allgather_cp_local_positions_from_host",
+    "_host_packed_cp_spans",
+    "CPPackingLayout",
     "PackedCPIndexerLayout",
     "build_packed_cp_indexer_layout",
     "build_packed_allgather_cp_local_positions",
@@ -22,9 +28,26 @@ __all__ = [
     "get_cp_positions_from_layout",
     "get_packed_qk_cu_seqlens",
     "normalize_cp_comm_type",
-    "build_packed_allgather_cp_local_positions_from_host",
-    "build_packed_allgather_cp_query_positions_and_key_reorder_from_host",
 ]
+
+
+CPPackingLayout = Literal["per_document", "per_sequence"]
+"""How the training stack shards one packed THD batch across context-parallel ranks.
+
+``per_document``: every document is independently split into ``2 * cp_size`` chunks and
+rank ``r`` keeps chunk ``r`` followed by chunk ``2 * cp_size - 1 - r``. Every document
+length must therefore be divisible by ``2 * cp_size``.
+
+``per_sequence`` (what per-sequence balancing / ``--dataloader-inter-document-masking``
+produces): the *flattened* pack is split into ``2 * cp_size`` chunks and rank ``r``
+keeps chunk ``r`` followed by chunk ``2 * cp_size - 1 - r``. Document boundaries are
+ignored, so a document may straddle a chunk boundary or live entirely on one rank.
+
+This is a caller-supplied contract, never something to infer. Both layouts are legal
+for the very same ``cu_seqlens``: a caller may pick per-sequence balancing even when
+every document length happens to be divisible by ``2 * cp_size``, so divisibility is
+not evidence of a layout.
+"""
 
 
 @dataclass(frozen=True)
@@ -223,6 +246,37 @@ def get_cp_positions_from_layout(
     return query_pos, key_pos
 
 
+def _build_per_sequence_cp_local_positions(
+    cu_seqlens_i64: torch.Tensor,
+    cp_size: int,
+    cp_rank: int,
+    device: torch.device,
+    output_size: Optional[int],
+    cu_seqlens_cover_output: bool = False,
+) -> torch.Tensor:
+    """Local-row to global-token map for flattened (per-sequence) zigzag THD sharding.
+
+    The flattened pack -- not each document -- is cut into ``2 * cp_size`` equal
+    chunks, so ``cu_seqlens`` only supplies the global token count and is otherwise
+    unused. A document that never reaches this rank contributes no local rows.
+    """
+    if output_size is None:
+        global_tokens = int(cu_seqlens_i64[-1].item())
+    else:
+        global_tokens = int(output_size) * cp_size
+        if cu_seqlens_cover_output:
+            # Both arguments then claim to describe the same global pack. Accepting a
+            # mismatch would silently drop or invent rows, so require agreement.
+            covered = int(cu_seqlens_i64[-1].item())
+            if covered != global_tokens:
+                raise ValueError(
+                    "cu_seqlens_cover_output=True requires cu_seqlens[-1] == "
+                    f"output_size * cp_size, got cu_seqlens[-1]={covered} but "
+                    f"output_size={int(output_size)} * cp_size={cp_size} = {global_tokens}."
+                )
+    return build_zigzag_cp_local_positions(global_tokens, cp_size, cp_rank, device)
+
+
 def build_packed_allgather_cp_local_positions(
     cu_seqlens: torch.Tensor,
     cp_size: int,
@@ -231,18 +285,32 @@ def build_packed_allgather_cp_local_positions(
     output_size: Optional[int] = None,
     *,
     cu_seqlens_cover_output: bool = False,
+    cp_packing_layout: CPPackingLayout = "per_document",
 ) -> torch.Tensor:
     """Build local packed-token positions for one CP rank under zigzag THD sharding.
 
-    This mirrors the packed THD CP layout used by the surrounding training stack:
-    each packed sequence is padded to a multiple of ``2 * cp_size`` and each rank
-    receives the rank-local front chunk followed by the mirrored back chunk.
+    ``cp_packing_layout`` is an explicit contract naming the zigzag the caller
+    actually applied; see :data:`CPPackingLayout`. The default ``per_document``
+    keeps the historical DSA behaviour: each packed sequence is padded to a
+    multiple of ``2 * cp_size`` and each rank receives that document's front chunk
+    followed by the mirrored back chunk. ``per_sequence`` instead zigzags the
+    flattened pack.
     """
+    if cp_packing_layout not in ("per_document", "per_sequence"):
+        raise ValueError(
+            "cp_packing_layout must be 'per_document' or 'per_sequence', got "
+            f"{cp_packing_layout!r}"
+        )
     cu_seqlens_i64 = cu_seqlens.to(device=device, dtype=torch.int64)
     if cp_size <= 1:
         if output_size is None:
             output_size = int(cu_seqlens_i64[-1].item())
         return torch.arange(output_size, dtype=torch.int64, device=device)
+
+    if cp_packing_layout == "per_sequence":
+        return _build_per_sequence_cp_local_positions(
+            cu_seqlens_i64, cp_size, cp_rank, device, output_size, cu_seqlens_cover_output
+        )
 
     seq_starts = cu_seqlens_i64[:-1]
     seq_ends = cu_seqlens_i64[1:]
@@ -307,102 +375,6 @@ def build_packed_allgather_cp_local_positions(
     return segment_starts.index_select(0, segment_ids) + segment_offsets
 
 
-def build_packed_allgather_cp_all_rank_positions(
-    cu_seqlens: torch.Tensor,
-    cp_size: int,
-    device: torch.device,
-    output_size: Optional[int] = None,
-    *,
-    cu_seqlens_cover_output: bool = False,
-) -> torch.Tensor:
-    """Build every CP rank's local packed positions at once: ``[cp_size, output_size]``.
-
-    Row ``r`` is identical to
-    ``build_packed_allgather_cp_local_positions(..., cp_rank=r, ...)``.
-
-    Doing all ranks together is worth a separate function because every expensive
-    step is rank-invariant. ``cp_rank`` enters only through ``front_starts`` and
-    ``back_starts`` -- cheap elementwise expressions. In particular
-    ``segment_lens`` is ``stack(half, half)`` and so does not depend on the rank,
-    which means the ``nonzero``/``nonempty_segments`` boolean masks, and therefore
-    all of the data-dependent output shapes that force a device-to-host size
-    readback, are shared across ranks. The per-rank loop this replaces paid those
-    readbacks ``cp_size`` times over; here they are paid once.
-    """
-    cu_seqlens_i64 = cu_seqlens.to(device=device, dtype=torch.int64)
-    if cp_size <= 1:
-        return build_packed_allgather_cp_local_positions(
-            cu_seqlens,
-            cp_size,
-            0,
-            device,
-            output_size=output_size,
-            cu_seqlens_cover_output=cu_seqlens_cover_output,
-        ).unsqueeze(0)
-
-    seq_starts = cu_seqlens_i64[:-1]
-    seq_ends = cu_seqlens_i64[1:]
-    seq_lens = seq_ends - seq_starts
-    nonzero = seq_lens > 0
-    seq_starts = seq_starts[nonzero]
-    seq_ends = seq_ends[nonzero]
-    seq_lens = seq_lens[nonzero]
-    if seq_lens.numel() == 0:
-        return torch.empty((cp_size, 0), dtype=torch.int64, device=device)
-
-    # Host-side guard for CPU/test callers; mirrors the single-rank builder.
-    if cu_seqlens_i64.device.type == "cpu":
-        bad_divisible = seq_lens[seq_lens % cp_size != 0]
-        if bad_divisible.numel() > 0:
-            raise ValueError(
-                "Packed DSA CP expects per-sequence padded lengths divisible by cp_size, got "
-                f"seq_len={int(bad_divisible[0].item())}, cp_size={cp_size}"
-            )
-        bad_local = seq_lens[(seq_lens // cp_size) % 2 != 0]
-        if bad_local.numel() > 0:
-            seq_len = int(bad_local[0].item())
-            raise ValueError(
-                "Packed DSA CP expects per-rank packed sequence lengths divisible by 2, got "
-                f"local_seq_len={seq_len // cp_size}, seq_len={seq_len}, cp_size={cp_size}"
-            )
-
-    half_seq_lens = (seq_lens // cp_size) // 2
-    ranks = torch.arange(cp_size, dtype=torch.int64, device=device).unsqueeze(1)
-    # [cp_size, n_seq]
-    front_starts = seq_starts.unsqueeze(0) + ranks * half_seq_lens.unsqueeze(0)
-    back_starts = seq_ends.unsqueeze(0) - (ranks + 1) * half_seq_lens.unsqueeze(0)
-    # Interleave to [f0, b0, f1, b1, ...] per row, matching the single-rank builder.
-    segment_starts = torch.stack((front_starts, back_starts), dim=2).reshape(cp_size, -1)
-    segment_lens = torch.stack((half_seq_lens, half_seq_lens), dim=1).reshape(-1)
-    nonempty_segments = segment_lens > 0
-    segment_starts = segment_starts[:, nonempty_segments]
-    segment_lens = segment_lens[nonempty_segments]
-
-    if output_size is None:
-        output_size = int(segment_lens.sum().item())
-    if output_size == 0:
-        return torch.empty((cp_size, 0), dtype=torch.int64, device=device)
-    if not cu_seqlens_cover_output:
-        pad_len = (
-            torch.tensor(output_size, dtype=torch.int64, device=device) - segment_lens.sum()
-        ).clamp_min(0)
-        # Per-rank padding origin, matching cu_seqlens[-1] + cp_rank * output_size.
-        pad_start = cu_seqlens_i64[-1] + ranks.reshape(-1) * output_size
-        segment_starts = torch.cat((segment_starts, pad_start.unsqueeze(1)), dim=1)
-        segment_lens = torch.cat((segment_lens, pad_len.view(1)), dim=0)
-
-    segment_ids = torch.repeat_interleave(
-        torch.arange(segment_lens.numel(), dtype=torch.int64, device=device),
-        segment_lens,
-        output_size=output_size,
-    )
-    segment_offsets = torch.arange(output_size, dtype=torch.int64, device=device)
-    segment_offsets -= torch.repeat_interleave(
-        torch.cumsum(segment_lens, dim=0) - segment_lens, segment_lens, output_size=output_size
-    )
-    return segment_starts.index_select(1, segment_ids) + segment_offsets.unsqueeze(0)
-
-
 def build_packed_allgather_cp_query_positions_and_key_reorder(
     cu_seqlens_q: torch.Tensor,
     cu_seqlens_kv: torch.Tensor,
@@ -415,6 +387,7 @@ def build_packed_allgather_cp_query_positions_and_key_reorder(
     *,
     query_cu_seqlens_cover_output: bool = False,
     key_cu_seqlens_cover_output: bool = False,
+    cp_packing_layout: CPPackingLayout = "per_document",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Build packed-query positions and gathered-KV reorder index for allgather CP.
 
@@ -423,6 +396,9 @@ def build_packed_allgather_cp_query_positions_and_key_reorder(
     rank0-local-packed, rank1-local-packed, ..., rank{cp_size-1}-local-packed.
     This helper returns the permutation that restores those gathered KV tensors
     to global packed order, matching the Slime GLM5 implementation semantics.
+
+    ``cp_packing_layout`` names the zigzag the caller applied and is forwarded
+    unchanged to :func:`build_packed_allgather_cp_local_positions`.
     """
     query_positions = build_packed_allgather_cp_local_positions(
         cu_seqlens_q,
@@ -431,18 +407,23 @@ def build_packed_allgather_cp_query_positions_and_key_reorder(
         device,
         output_size=local_output_size,
         cu_seqlens_cover_output=query_cu_seqlens_cover_output,
+        cp_packing_layout=cp_packing_layout,
     )
     if key_local_output_size is None:
         key_local_output_size = local_output_size
-    # All ranks in one batched build. Row-major flattening reproduces exactly the
-    # rank0-local, rank1-local, ... concatenation the gathered KV tensor is in.
-    gathered_key_positions = build_packed_allgather_cp_all_rank_positions(
-        cu_seqlens_kv,
-        cp_size,
-        device,
-        output_size=key_local_output_size,
-        cu_seqlens_cover_output=key_cu_seqlens_cover_output,
-    ).reshape(-1)
+    gathered_key_positions = [
+        build_packed_allgather_cp_local_positions(
+            cu_seqlens_kv,
+            cp_size,
+            rank,
+            device,
+            output_size=key_local_output_size,
+            cu_seqlens_cover_output=key_cu_seqlens_cover_output,
+            cp_packing_layout=cp_packing_layout,
+        )
+        for rank in range(cp_size)
+    ]
+    gathered_key_positions = torch.cat(gathered_key_positions, dim=0)
     key_reorder_idx = torch.argsort(gathered_key_positions)
     if global_output_size is not None and key_reorder_idx.numel() != global_output_size:
         raise RuntimeError(
@@ -450,6 +431,56 @@ def build_packed_allgather_cp_query_positions_and_key_reorder(
             f"expected {global_output_size}"
         )
     return query_positions, key_reorder_idx
+
+
+def extract_query_positions_from_position_ids(
+    position_ids: Optional[torch.Tensor], sq: int, device: torch.device
+) -> Optional[torch.Tensor]:
+    """Extract per-rank query positions from position_ids if compatible."""
+    if position_ids is None:
+        return None
+    if position_ids.ndim == 2:
+        # ``torch.equal`` on CUDA forces a per-forward host/device sync, so only run the eager
+        # cross-batch consistency check off the CUDA training path (tests/CPU). On CUDA we rely on
+        # the dataloader contract that DSA position_ids are identical across the batch dimension.
+        if position_ids.size(0) > 1 and not position_ids.is_cuda:
+            assert torch.equal(
+                position_ids[0], position_ids[-1]
+            ), "Allgather-CP DSA expects identical position_ids across batch"
+        query_pos = position_ids[0]
+    elif position_ids.ndim == 1:
+        query_pos = position_ids
+    else:
+        raise ValueError(f"position_ids should be 1D or 2D tensor, got {position_ids.ndim}D.")
+
+    if query_pos.numel() != sq:
+        return None
+    return query_pos.to(device=device, dtype=torch.int64)
+
+
+def get_packed_qk_cu_seqlens(
+    packed_seq_params: PackedSeqParams,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Select packed cu_seqlens for query and key/value streams."""
+    cu_seqlens_q = (
+        packed_seq_params.cu_seqlens_q_padded
+        if packed_seq_params.cu_seqlens_q_padded is not None
+        else packed_seq_params.cu_seqlens_q
+    )
+    cu_seqlens = (
+        packed_seq_params.cu_seqlens_kv_padded
+        if packed_seq_params.cu_seqlens_kv_padded is not None
+        else packed_seq_params.cu_seqlens_kv
+    )
+    cu_seqlens_kv = cu_seqlens
+
+    if cu_seqlens_q is None and cu_seqlens_kv is None:
+        raise ValueError("Packed sequence parameters must provide cu_seqlens for DSA masking.")
+    if cu_seqlens_q is None:
+        cu_seqlens_q = cu_seqlens_kv
+    if cu_seqlens_kv is None:
+        cu_seqlens_kv = cu_seqlens_q
+    return cu_seqlens_q, cu_seqlens_kv
 
 
 def _host_packed_cp_spans(
@@ -600,53 +631,3 @@ def build_packed_allgather_cp_query_positions_and_key_reorder_from_host(
                 rank * out + local, rank * out + out
             )
     return query_positions, move_host_tensor_to_device(key_reorder_idx, device)
-
-
-def extract_query_positions_from_position_ids(
-    position_ids: Optional[torch.Tensor], sq: int, device: torch.device
-) -> Optional[torch.Tensor]:
-    """Extract per-rank query positions from position_ids if compatible."""
-    if position_ids is None:
-        return None
-    if position_ids.ndim == 2:
-        # ``torch.equal`` on CUDA forces a per-forward host/device sync, so only run the eager
-        # cross-batch consistency check off the CUDA training path (tests/CPU). On CUDA we rely on
-        # the dataloader contract that DSA position_ids are identical across the batch dimension.
-        if position_ids.size(0) > 1 and not position_ids.is_cuda:
-            assert torch.equal(
-                position_ids[0], position_ids[-1]
-            ), "Allgather-CP DSA expects identical position_ids across batch"
-        query_pos = position_ids[0]
-    elif position_ids.ndim == 1:
-        query_pos = position_ids
-    else:
-        raise ValueError(f"position_ids should be 1D or 2D tensor, got {position_ids.ndim}D.")
-
-    if query_pos.numel() != sq:
-        return None
-    return query_pos.to(device=device, dtype=torch.int64)
-
-
-def get_packed_qk_cu_seqlens(
-    packed_seq_params: PackedSeqParams,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Select packed cu_seqlens for query and key/value streams."""
-    cu_seqlens_q = (
-        packed_seq_params.cu_seqlens_q_padded
-        if packed_seq_params.cu_seqlens_q_padded is not None
-        else packed_seq_params.cu_seqlens_q
-    )
-    cu_seqlens = (
-        packed_seq_params.cu_seqlens_kv_padded
-        if packed_seq_params.cu_seqlens_kv_padded is not None
-        else packed_seq_params.cu_seqlens_kv
-    )
-    cu_seqlens_kv = cu_seqlens
-
-    if cu_seqlens_q is None and cu_seqlens_kv is None:
-        raise ValueError("Packed sequence parameters must provide cu_seqlens for DSA masking.")
-    if cu_seqlens_q is None:
-        cu_seqlens_q = cu_seqlens_kv
-    if cu_seqlens_kv is None:
-        cu_seqlens_kv = cu_seqlens_q
-    return cu_seqlens_q, cu_seqlens_kv

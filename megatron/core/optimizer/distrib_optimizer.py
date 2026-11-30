@@ -3784,3 +3784,24 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             timers('params-all-gather').stop()
 
         return update_successful
+
+    # --- chunked optimizer-state offload hooks (feature not present in this tree) ---
+    _optimizer_state_offloader = None
+
+    def ensure_master_weights_for_param_sync(self) -> None:
+        """Bring offloaded master weights back to the device before a param sync."""
+        offloader = getattr(self, "_optimizer_state_offloader", None)
+        if offloader is not None:
+            offloader.ensure_master_weights_resident()
+
+    def assert_master_weights_resident(self, where: str) -> None:
+        """Assert master weights are device-resident; a no-op without an offloader."""
+        offloader = getattr(self, "_optimizer_state_offloader", None)
+        if offloader is not None:
+            offloader.assert_master_weights_resident(where)
+
+    def enable_chunked_optimizer_state_offload(self, *args, **kwargs):
+        raise NotImplementedError(
+            "chunked optimizer-state offload is not supported in this checkout; "
+            "leave --chunked-optimizer-state-offload off"
+        )

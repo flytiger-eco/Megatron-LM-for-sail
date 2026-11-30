@@ -1,8 +1,9 @@
 # Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 
+from megatron.core.models.engram import EngramConfig, apply_engram_to_hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.transformer import MLATransformerConfig, TransformerConfig
+from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.spec_utils import ModuleSpec, import_module
 from megatron.training import print_rank_0
 from megatron.training.arguments import core_transformer_config_from_args
@@ -11,7 +12,6 @@ from model_provider import count_parameters_in_layer
 
 
 def hybrid_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_collection=None):
-    """Build a HybridModel from a static spec or a config-aware spec factory."""
     print_rank_0('building Hybrid model ...')
     if getattr(args, 'dynamic_context_parallel', False):
         raise NotImplementedError(
@@ -19,9 +19,6 @@ def hybrid_builder(args, pre_process, post_process, vp_stage=None, config=None, 
         )
     if config is None:
         config = core_transformer_config_from_args(args, TransformerConfig)
-    # Normalize a supplied plain config before constructing an MLA model.
-    if args.multi_latent_attention and not isinstance(config, MLATransformerConfig):
-        config = core_transformer_config_from_args(args)
 
     if config.transformer_impl == "inference_optimized":
         hybrid_stack_spec = hybrid_inference_stack_spec
@@ -30,14 +27,18 @@ def hybrid_builder(args, pre_process, post_process, vp_stage=None, config=None, 
         ), "inference_fuse_tp_communication is not supported for HybridModel"
     elif args.spec is not None:
         hybrid_stack_spec = import_module(args.spec)
-        if not isinstance(hybrid_stack_spec, ModuleSpec) and callable(hybrid_stack_spec):
-            hybrid_stack_spec = hybrid_stack_spec(config)
         if not isinstance(hybrid_stack_spec, ModuleSpec):
-            raise TypeError("--spec must provide a ModuleSpec or a config-to-ModuleSpec factory.")
+            raise TypeError("--spec must refer to a static ModuleSpec for HybridModel.")
     else:
         raise ValueError("You must provide a valid hybrid layer spec via --spec")
 
     cfg_container = get_run_config()
+    engram_config = EngramConfig.from_args(args, config)
+    if engram_config is not None:
+        engram_config.validate_vocabulary(cfg_container.tokenizer.padded_vocab_size)
+        hybrid_stack_spec = apply_engram_to_hybrid_stack_spec(
+            hybrid_stack_spec, engram_config, args.hybrid_layer_pattern, config
+        )
     model = HybridModel(
         config=config,
         hybrid_stack_spec=hybrid_stack_spec,

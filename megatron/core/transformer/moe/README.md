@@ -546,7 +546,7 @@ EP All-to-All can consume 30-40% of training time without optimization. These fe
 
 > **Requirements for EP A2A Overlap**: `expert_model_parallel_size > 1`, CUDA_DEVICE_MAX_CONNECTIONS > 1.
 
-> **Full activation recompute with EP A2A Overlap**: `--recompute-granularity full` is supported and is applied per layer segment. For decoder layers, `uniform` groups layers by `--recompute-num-layers`, while `block` recomputes the first `--recompute-num-layers` layers. Two overlap-specific exceptions apply: MTP layers are recomputed one segment per depth under both methods (non-overlap leaves MTP eager under `block`), and FP8/FP4 `block` does not shift the recompute window past inputs that do not require gradients as non-overlap checkpointing may do. Both flags are required. Earlier releases accepted them being unset (the whole model chunk was recomputed as one unit); such configs now fail validation and must set the two flags explicitly. This overlap recompute path requires `--cuda-graph-impl none`; CUDA Graph execution, including `full_iteration`, is not supported.
+> **Full activation recompute with EP A2A Overlap**: `--recompute-granularity full` is supported and is applied per layer segment, so `--recompute-method` and `--recompute-num-layers` carry exactly the same meaning as without `--overlap-moe-expert-parallel-comm`. Both flags are required. This overlap recompute path requires `--cuda-graph-impl none`; CUDA Graph execution, including `full_iteration`, is not supported.
 
 ### Compute Optimization
 
@@ -645,7 +645,7 @@ moe_grouped_gemm: true
 moe_ffn_hidden_size: 3072
 gradient_accumulation_fusion: true
 moe_shared_expert_intermediate_size: 3072
-moe_megakernel_backend: cutemok
+moe_megakernel_backend: mok
 moe_megakernel_backend_config:
   fwd_num_comm_sms: 40
   bwd_num_comm_sms: 28
@@ -654,39 +654,48 @@ moe_megakernel_backend_config:
 The equivalent backend-specific CLI value is a JSON object:
 
 ```bash
---moe-megakernel-backend cutemok --moe-megakernel-backend-config '{"fwd_num_comm_sms": 40, "bwd_num_comm_sms": 28}'
+--moe-megakernel-backend mok --moe-megakernel-backend-config '{"fwd_num_comm_sms": 40, "bwd_num_comm_sms": 28}'
 ```
 
-`cutemok` runs cuDNN frontend's CuTe MoK (see [CuTe MoK](#cute-mok) below). The previous
-`moe_megakernel_backend: mok` is deprecated: it runs as `cutemok` when CuTe MoK is available and
-otherwise through the standalone MOK package, with a `FutureWarning` either way.
+`moe_megakernel_backend_config.shared_expert_mode` selects `auto` (default), `fused`, or
+`native`. `auto` fuses a shared MLP only with TP=1, no latent projection, matching routed/shared
+intermediate sizes, and dense non-interleaved shared weights. `fused` rejects incompatible
+configurations; `native` keeps shared experts in MCore. This option is consumed by MCore before
+passing the remaining options to MOK. Without shared experts, MOK runs routed experts only.
 
-The standalone MOK package is an optional dependency, imported only when it runs. The ARM64
-development image already installs the supported
-[MCore integration snapshot](https://github.com/QiZhangNV/mixture-of-kittens/tree/7a8cfb7fdd96a1cfba506caf4756c6c86073399a)
+Latent MoE routes in the original hidden space and runs its shared expert there. MCore owns
+the latent down/up projections and optional `moe_use_norm_before_up_proj` normalization;
+MOK receives the projected routed tokens. TP>1 consumes each rank's sequence-parallel tokens
+with unsharded ETP=1 expert weights.
+
+On main, SiTU-GLU uses the existing SwiGLU activation with both tanh scales, for example:
+
+```yaml
+activation_func_tanh_clamp_scale: 4.0
+activation_func_tanh_clamp_scale_linear: 25.0
+```
+
+Both scales are passed as MOK's `situ_beta`, independently of shared-expert fusion. A gate-only
+tanh clamp is unsupported by MOK's two-scale SiTU API and is rejected during configuration.
+
+MOK is an optional dependency, imported only when the backend is selected. The ARM64 development
+image already installs the supported
+[MCore integration snapshot](https://github.com/QiZhangNV/mixture-of-kittens/tree/ee7bdaba515fd3d557105d71809ec74cd523d5a1)
 through `docker/common/install_mok.sh`. Use that image or its installation helper to retain the
 supported dependency and Blackwell build targets. The AMD64 image skips MOK because its H100
 target is unsupported.
-
-Routed-only execution and SiTU-GLU require a newer MOK build containing the
-[companion support](https://github.com/QiZhangNV/mixture-of-kittens/pull/9);
-the pinned snapshot above predates those features. Set `shared_expert_mode` inside
-`moe_megakernel_backend_config`: `auto` (default) fuses compatible shared experts,
-`fused` requires compatibility, and `native` keeps shared experts in MCore.
-Latent projections always stay in MCore; TP>1, latent MoE, or incompatible shared
-structure selects routed-only MOK in `auto` mode. Activation selection is independent.
 
 | Area | Current MOK support |
 |------|---------------------|
 | GPU architecture | NVIDIA Blackwell SM100/SM103; upstream integration validated on GB300 |
 | Routed precision | BF16, or MXFP8 with `fp8_param=True` and native TE rowwise/columnwise payloads and scales |
 | Router precision | `moe_router_dtype=None` or `"fp32"`; FP64 routing/weighted averaging is unsupported |
-| Shared experts | Optional; fused shared experts use BF16 and the routed intermediate size, with optional sigmoid output gate via `moe_shared_expert_gate`; native shared experts retain MCore's precision and structure |
-| Activation | SwiGLU or SiTU-GLU, without a linear offset or tanh clamp |
+| Shared experts | Optional; compatible shared MLPs fuse in BF16, otherwise MCore executes them with native precision; optional sigmoid output gate via `moe_shared_expert_gate` |
+| Activation | SwiGLU or SiTU-GLU; no linear offset. SiTU requires both `activation_func_tanh_clamp_scale` and `activation_func_tanh_clamp_scale_linear` |
 | Routed weight layout | Per-expert non-single weights, or single-grouped weights with `moe_use_grouped_tensor=True` and Transformer Engine 2.14+ |
 | Parallelism | Expert TP=1; TP>1 requires sequence parallelism and native shared execution; EP in {1, 4, 8, 16, 32, 64}; each EP group must fit within one NVLink domain supporting PyTorch symmetric memory and multicast |
 | Shapes | Hidden and expert intermediate sizes divisible by 256; at least 512 local tokens per rank, divisible by 256; identical token, hidden, and top-k shapes across EP ranks |
-| Recomputation | Whole-MoE activation recompute; shared-expert-only recompute when shared execution is native |
+| Recomputation | Whole-MoE activation recompute; shared-expert recompute when shared execution is native |
 | CUDA Graph | Full-iteration capture |
 | Checkpointing | Save/resume with unchanged backend, weight layout, and parallel configuration |
 
@@ -710,30 +719,11 @@ static input token counts alone do not establish that lifecycle.
 
 The current backend requires grouped experts and fused gradient accumulation. It does not support
 linear biases, applying router probabilities to expert inputs, MCore EP 1F1B overlap or delayed
-wgrad, native shared-expert overlap, fused shared-expert-only
-recompute, GTP weight rematerialization, shortcut MoE, inference-optimized layers,
+wgrad, native shared-expert overlap, shared-expert-only recompute when fused,
+GTP weight rematerialization, shortcut MoE, inference-optimized layers,
 partial MoE CUDA Graph replay, MCore expert-input
 capacity padding, FC1 GLU-interleaved weights, or checkpoint conversion between physical weight
 layouts.
-
-#### CuTe MoK
-
-`moe_megakernel_backend: cutemok` runs the same MOK adapter on cuDNN frontend's CuTe MoK
-(`cudnn.moe_ep.cutemok`), added in
-[NVIDIA/cudnn-frontend#2767](https://github.com/NVIDIA/cudnn-frontend/pull/2767). CuTe MoK is an
-optimized CuTe DSL version of MOK, so it is expected to outperform the standalone MOK package;
-MCore calls it through cuDNN frontend's public API (`cutemok_prepare` / `cutemok_forward` /
-`cutemok_backward`), shares one prepared plan among the layers of one configuration, and keeps
-everything else of the MOK integration: the constraints and support table above,
-`shared_expert_mode`, main-grad accumulation and checkpointing.
-
-The backend config is validated by `CuteMoKConfig`, which takes MOK's keys and CuTe MoK's own
-(for example `comm_tile_shape` and `gate_up_context`). CuTe MoK needs a cuDNN frontend that
-includes it (its `develop` branch since #2767), the cu13 build of CuTe DSL
-(`nvidia-cutlass-dsl[cu13]`) 4.8 or later, and PyTorch built for CUDA 13. If Transformer Engine's
-optional FlashAttention-4 and QuACK packages are installed, they must be versions built for that
-CuTe DSL (older ones fail to import under it). Unlike the table above, hidden and expert
-intermediate sizes need only be multiples of 128 (at least 256).
 
 
 ### GLU Checkpoint Layout
@@ -800,7 +790,7 @@ For MoE models, certain configurations may prevent CUDA Graph capture of MoE lay
 | Argument | Description | Default |
 |----------|-------------|---------|
 | --moe-router-load-balancing-type | Load balancing: aux_loss, seq_aux_loss, global_aux_loss, sinkhorn, quantile_balancing, none | aux_loss |
-| --moe-router-quantile-balancing-estimation-scope | Quantile population: micro_batch or global_batch | global_batch |
+| --moe-router-quantile-balancing-estimation-scope | Quantile population: micro_batch or global_batch | micro_batch |
 | --moe-router-qb-num-bins | Uniform histogram bins per expert for global-batch quantile balancing | 1000 |
 | --moe-router-topk | Number of experts per token | 2 |
 | --moe-router-score-function | Score function: softmax, sigmoid | softmax |

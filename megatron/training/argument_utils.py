@@ -28,6 +28,7 @@ from megatron.core.distributed import (
 )
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.tokenizers.utils.build_tokenizer import build_tokenizer
+from megatron.core.models.engram import EngramConfig
 from megatron.core.transformer import TransformerConfig, WideResidualConfig
 from megatron.core.transformer.spec_utils import ModuleSpec, import_module
 from megatron.core.tuning import AutotunePolicy
@@ -67,12 +68,9 @@ from megatron.training.utils import warn_rank_0
 
 # TODO: support arg renames
 
-
 class TypeInferenceError(Exception):
     """Custom exception type to be conditionally handled by ArgumentGroupFactory."""
-
     pass
-
 
 class ArgumentGroupFactory:
     """Utility that adds an argument group to an ArgumentParser based on the attributes of a dataclass.
@@ -80,7 +78,7 @@ class ArgumentGroupFactory:
     This utility uses dataclass metadata including type annotations and docstrings to automatically
         infer the type, default, and other argparse keyword arguments.
 
-    You can override or supplement the automatically inferred argparse kwargs for any
+    You can override or supplement the automatically inferred argparse kwargs for any 
         dataclass field by providing an "argparse_meta" key in the field's metadata dict.
         The value should be a dict of kwargs that will be passed to ArgumentParser.add_argument().
         These metadata kwargs take precedence over the automatically inferred values.
@@ -109,13 +107,13 @@ class ArgumentGroupFactory:
         that require some customized or additional handling.
 
     Args:
-        src_cfg_class: The source dataclass type (not instance) whose fields will be
-            converted into command-line arguments. Each field's type annotation determines
-            the argument type, default values become argument defaults, and field-level
+        src_cfg_class: The source dataclass type (not instance) whose fields will be 
+            converted into command-line arguments. Each field's type annotation determines 
+            the argument type, default values become argument defaults, and field-level 
             docstrings are extracted to populate argument help text.
-        exclude: Optional list of attribute names from `src_cfg_class` to exclude from
+        exclude: Optional list of attribute names from `src_cfg_class` to exclude from 
             argument generation. Useful for omitting internal fields, computed properties,
-            or attributes that should be configured through other means. If None, all
+            or attributes that should be configured through other means. If None, all 
             dataclass fields will be converted to command-line arguments. Default: None.
         prefix: Optional prefix for every argument name and destination, for dataclasses
             whose attribute names are only unique within the dataclass. For example, the
@@ -124,7 +122,10 @@ class ArgumentGroupFactory:
     """
 
     def __init__(
-        self, src_cfg_class: type, exclude: Optional[list[str]] = None, prefix: Optional[str] = None
+        self,
+        src_cfg_class: type,
+        exclude: Optional[list[str]] = None,
+        prefix: Optional[str] = None,
     ) -> None:
         self.src_cfg_class = src_cfg_class
         self.field_docstrings = self._get_field_docstrings(src_cfg_class)
@@ -136,7 +137,7 @@ class ArgumentGroupFactory:
 
         Args:
             config_attr_name: dataclass attribute name
-            prefix: prefix string to add to the dataclass attribute name. e.g. 'no' for bool
+            prefix: prefix string to add to the dataclass attribute name. e.g. 'no' for bool 
                 settings that are default True. A hyphen is added after the prefix. Default: None
         """
         arg_name = config_attr_name
@@ -151,7 +152,6 @@ class ArgumentGroupFactory:
         With these settings, the user must provide a valid enum value, e.g.
             'flash', for `AttnBackend.flash`.
         """
-
         def enum_type_handler(cli_arg):
             return config_type[cli_arg]
 
@@ -186,9 +186,7 @@ class ArgumentGroupFactory:
                 kwargs["nargs"] = "+"
                 return kwargs
             else:
-                raise TypeInferenceError(
-                    f"Multi-type lists not supported by argparse: {config_type}"
-                )
+                raise TypeInferenceError(f"Multi-type lists not supported by argparse: {config_type}")
 
         elif origin is tuple and len(type_tuple) == 2 and type_tuple[1] is Ellipsis:
             # Variable-length tuple of one type, such as tuple[str, ...]
@@ -198,13 +196,12 @@ class ArgumentGroupFactory:
 
         elif origin is typing.Literal:
             choices_types = [type(choice) for choice in type_tuple]
-            assert all(
-                [t == choices_types[0] for t in choices_types]
-            ), "Type of each choice in a Literal type should all be the same."
+            assert all([t == choices_types[0] for t in choices_types]), "Type of each choice in a Literal type should all be the same."
             kwargs = {"type": choices_types[0], "choices": type_tuple}
             return kwargs
         else:
             raise TypeInferenceError(f"Unsupported type: {config_type}")
+
 
     def _build_argparse_kwargs_from_field(self, attribute: Field) -> dict[str, Any]:
         """Assemble kwargs for add_argument().
@@ -216,9 +213,7 @@ class ArgumentGroupFactory:
         name = attribute.name if self.prefix is None else f"{self.prefix}_{attribute.name}"
         argparse_kwargs["arg_names"] = [self._format_arg_name(name)]
         argparse_kwargs["dest"] = name
-        argparse_kwargs["help"] = (
-            self.field_docstrings[attribute.name] if attribute.name in self.field_docstrings else ""
-        )
+        argparse_kwargs["help"] = self.field_docstrings[attribute.name] if attribute.name in self.field_docstrings else ""
 
         # dataclasses specifies that both should not be set
         if isinstance(attribute.default, type(dataclasses.MISSING)):
@@ -232,6 +227,7 @@ class ArgumentGroupFactory:
             # save metadata here, but update at the end so the metadata has highest precedence
             attr_argparse_meta = attribute.metadata["argparse_meta"]
 
+
         # if we cannot infer the argparse type, all of this logic may fail. we try to defer
         # to the developer-specified metadata if present
         try:
@@ -239,17 +235,12 @@ class ArgumentGroupFactory:
 
             # use store_true or store_false action for enable/disable flags, which doesn't accept a 'type'
             if argparse_kwargs["type"] == bool:
-                argparse_kwargs["action"] = (
-                    "store_true" if attribute.default == False else "store_false"
-                )
+                argparse_kwargs["action"] = "store_true" if attribute.default == False else "store_false"
                 argparse_kwargs.pop("type")
 
                 # add '--no-*' and '--disable-*' prefix if this is a store_false argument
                 if argparse_kwargs["action"] == "store_false":
-                    argparse_kwargs["arg_names"] = [
-                        self._format_arg_name(name, prefix="no"),
-                        self._format_arg_name(name, prefix="disable"),
-                    ]
+                    argparse_kwargs["arg_names"] = [self._format_arg_name(name, prefix="no"), self._format_arg_name(name, prefix="disable")] 
         except TypeInferenceError as e:
             if attr_argparse_meta is None:
                 raise e
@@ -261,7 +252,7 @@ class ArgumentGroupFactory:
                     f"Original failure: {e}"
                 )
 
-        # metadata provided by field takes precedence
+        # metadata provided by field takes precedence 
         if attr_argparse_meta is not None:
             argparse_kwargs.update(attr_argparse_meta)
 
@@ -311,12 +302,8 @@ class ArgumentGroupFactory:
 
             if a_cond and b_cond:
                 # These should be guaranteed by typechecks above, but assert just in case
-                assert isinstance(
-                    a.target.id, str
-                ), "Dataclass attribute not in the expected format. Name is not a string."
-                assert isinstance(
-                    b.value.value, str
-                ), "Dataclass attribute docstring is not a string."
+                assert isinstance(a.target.id, str), "Dataclass attribute not in the expected format. Name is not a string."
+                assert isinstance(b.value.value, str), "Dataclass attribute docstring is not a string."
 
                 # Formatting
                 docstring = inspect.cleandoc(b.value.value)
@@ -332,26 +319,6 @@ class ArgumentGroupFactory:
                 field_docstrings.update(self._get_field_docstrings(base_classes[0]))
 
         return field_docstrings
-
-
-def _resolve_dsa_kernel_backend_cli_default(args, kw_args):
-    """Resolve an omitted --dsa-kernel-backend flag to its effective backend.
-
-    The CLI flag carries no static default so an omitted flag is distinguishable
-    from an explicit "none". DSv4 hybrid launches historically ran fused kernels
-    by default (the deprecated --no-dsa-kernel-fusion flag defaulted to True), so
-    an omitted flag resolves to "cudnn" for that variant unless the deprecated
-    switch was passed; every other configuration resolves to "none". Runs before
-    TransformerConfig.__post_init__ folds the deprecated switch into
-    dsa_kernel_backend, so explicit legacy values still win.
-    """
-    if 'dsa_kernel_backend' not in kw_args or kw_args['dsa_kernel_backend'] is not None:
-        return
-    variant = kw_args.get('experimental_attention_variant') or kw_args.get('linear_attention_type')
-    if variant == 'dsv4_hybrid' and getattr(args, 'apply_dsa_kernel_fusion', None) is None:
-        kw_args['dsa_kernel_backend'] = 'cudnn'
-    else:
-        kw_args['dsa_kernel_backend'] = 'none'
 
 
 def _mfsdp_v2_disables_pipeline_output_dealloc(args) -> bool:
@@ -436,39 +403,9 @@ def _model_rng_config(args: Namespace) -> RNGConfig:
     return _default_config_from_args(RNGConfig, args)
 
 
-def _resolve_hash_moe_vocab_from_args(args):
-    """Resolve vocabulary-dependent hash config without initializing global services.
-
-    Most model vocabulary is bound after runtime tokenizer setup. Hash routing must
-    validate its table size during core config construction, so probe the tokenizer
-    only when neither explicit sizes nor a restored checkpoint size suffice. Do not
-    cache a tokenizer object on args: args are serialized in checkpoints.
-    """
-    explicit_size = getattr(args, 'hash_moe_vocab_size', None)
-    if explicit_size is None:
-        explicit_size = getattr(args, 'actual_vocab_size', None)
-    if explicit_size is not None:
-        return explicit_size
-    if not (getattr(args, 'moe_n_hash_layers', 0) or getattr(args, 'moe_num_hash_layers', 0)):
-        return args.vocab_size
-    legacy = getattr(args, '_legacy_hash_moe_vocab', getattr(args, 'moe_n_hash_layers', 0) > 0)
-    if legacy:
-        size = getattr(args, 'padded_vocab_size', None)
-    else:
-        # A configured tokenizer can add tokens beyond the declared base vocabulary.
-        # Only tokenizer-free config construction may use the raw size directly.
-        size = args.vocab_size if getattr(args, 'tokenizer_type', None) is None else None
-    if size is None:
-        tokenizer = build_tokenizer(args)
-        size = getattr(args, 'padded_vocab_size', None) if legacy else tokenizer.vocab_size
-        if size is None:
-            size = tokenizer.vocab_size
-    args.hash_moe_vocab_size = size
-    return size
-
-
 def core_transformer_config_from_args(args, config_class=None):
-    from megatron.core.activations import situlu, squared_relu
+    """Build a transformer config from normalized arguments."""
+    from megatron.core.activations import squared_relu
     from megatron.core.fusions.fused_bias_geglu import quick_gelu
     from megatron.core.quantization.utils import (
         kitchen_quantization_recipe_config,
@@ -486,9 +423,7 @@ def core_transformer_config_from_args(args, config_class=None):
         config_class = MLATransformerConfig
 
     if args.heterogeneous_layers_config_path is not None:
-        assert (
-            not args.multi_latent_attention
-        ), "Multi latent attention with heterogeneous layers is not supported."
+        assert not args.multi_latent_attention, "Multi latent attention with heterogeneous layers is not supported."
         config_class = HeterogeneousTransformerConfig
 
     # Translate args to core transformer configuration
@@ -505,30 +440,23 @@ def core_transformer_config_from_args(args, config_class=None):
     kw_args['batch_p2p_comm'] = not args.overlap_p2p_comm
     kw_args['num_moe_experts'] = args.num_experts
     if kw_args.get('hash_moe_vocab_size') is None:
-        kw_args['hash_moe_vocab_size'] = _resolve_hash_moe_vocab_from_args(args)
+        kw_args['hash_moe_vocab_size'] = args.vocab_size
     kw_args['rotary_interleaved'] = args.rotary_interleaved
-    kw_args['num_layers_in_first_pipeline_stage'] = args.decoder_first_pipeline_num_layers
-    kw_args['num_layers_in_last_pipeline_stage'] = args.decoder_last_pipeline_num_layers
+    kw_args['num_layers_in_first_pipeline_stage']= args.decoder_first_pipeline_num_layers
+    kw_args['num_layers_in_last_pipeline_stage']= args.decoder_last_pipeline_num_layers
     kw_args['fp8_param'] = args.fp8_param_gather
     kw_args['fp4_param'] = args.fp4_param_gather
-    use_situ_glu = getattr(args, 'situ_glu', False)
-    if use_situ_glu:
-        kw_args['activation_func'] = situlu
-        kw_args['gated_linear_unit'] = True
-        # Preserve the explicit backend choice (--use-te-activation-func). The native
-        # SiTU-GLU path is also valid on TE builds that do not provide the SiTUGLU op.
-        kw_args['bias_activation_fusion'] = False
-    elif args.swiglu:
+    if args.swiglu:
         kw_args['activation_func'] = F.silu
         kw_args['gated_linear_unit'] = True
         kw_args['bias_activation_fusion'] = args.bias_swiglu_fusion
     else:
         kw_args['bias_activation_fusion'] = args.bias_gelu_fusion
     if args.squared_relu:
-        assert not args.swiglu and not use_situ_glu
+        assert not args.swiglu
         kw_args['activation_func'] = squared_relu
     elif args.quick_geglu:
-        assert not args.swiglu and not use_situ_glu
+        assert not args.swiglu
         kw_args['gated_linear_unit'] = True
         kw_args['activation_func'] = quick_gelu
     if args.init_method_xavier_uniform:
@@ -543,9 +471,9 @@ def core_transformer_config_from_args(args, config_class=None):
         # Pop 'rope_type' to let the config class use the default value.
         kw_args.pop('rope_type', None)
     else:
-        assert (
-            args.multi_latent_attention or args.rope_type == 'rope'
-        ), f'Common attention only support rope_type="rope", but got {args.rope_type}.'
+        assert (args.multi_latent_attention or args.rope_type == 'rope'), (
+            f'Common attention only support rope_type="rope", but got {args.rope_type}.'
+        )
 
     if len(args.cp_comm_type) == 1:
         kw_args['cp_comm_type'] = args.cp_comm_type[0]
@@ -554,10 +482,23 @@ def core_transformer_config_from_args(args, config_class=None):
         from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 
         pattern = args.hybrid_layer_pattern
+        # Whether GatedDeltaNet layers are actually built. transformer_config cannot derive
+        # this itself (it does not hold the layer pattern) and cannot read it off
+        # experimental_attention_variant, which is one global name for the whole stack.
+        # With experimental_attention_variant='gdn2', 'G' builds GatedDeltaNet2 instead.
+        kw_args['has_gated_delta_net_layers'] = Symbols.GDN in pattern and (
+            getattr(args, 'experimental_attention_variant', None) != 'gdn2'
+        )
         has_dsv4_attention = any(
             symbol in pattern for symbol in (Symbols.WINDOW, Symbols.CSA, Symbols.HCA)
         )
+        has_qsa = Symbols.QSA in pattern
         variant = getattr(args, 'experimental_attention_variant', None)
+        if has_dsv4_attention and has_qsa:
+            raise ValueError(
+                "Hybrid pattern mixes DSv4 C/H/W attention with QSA 'Q' layers, which require "
+                f"different experimental_attention_variant values: {pattern!r}."
+            )
         if has_dsv4_attention:
             if variant not in (None, 'dsv4_hybrid'):
                 raise ValueError(
@@ -565,16 +506,22 @@ def core_transformer_config_from_args(args, config_class=None):
                     f"got {variant!r} for pattern {pattern!r}."
                 )
             kw_args['experimental_attention_variant'] = 'dsv4_hybrid'
+        elif has_qsa:
+            # 'Q' runs Qwen Sparse Attention, which needs the 'qsa' contract (GQA-only,
+            # indexer budget/compress-ratio validation) to run in transformer_config.
+            if variant not in (None, 'qsa'):
+                raise ValueError(
+                    "Hybrid 'Q' attention requires experimental_attention_variant='qsa', "
+                    f"got {variant!r} for pattern {pattern!r}."
+                )
+            kw_args['experimental_attention_variant'] = 'qsa'
         elif variant is None and Symbols.DS_ATTENTION in pattern:
             kw_args['experimental_attention_variant'] = 'dsa'
-        elif variant is None and Symbols.KDA in pattern:
-            kw_args['experimental_attention_variant'] = 'kda'
 
         from megatron.training.models.deepseek_v4 import normalize_dsv4_hybrid_csa_compress_ratios
 
         normalize_dsv4_hybrid_csa_compress_ratios(args, kw_args, pattern)
 
-    _resolve_dsa_kernel_backend_cli_default(args, kw_args)
     kw_args['inference_sampling_seed'] = args.seed
 
     # handle quantization config
@@ -592,6 +539,7 @@ def core_transformer_config_from_args(args, config_class=None):
     wide_residual = _wide_residual_config_from_args(args)
     if wide_residual is not None or 'wide_residual' not in kw_args:
         kw_args['wide_residual'] = wide_residual
+
 
     if args.te_precision_config_file:
         assert not 'quant_recipe' in kw_args, "Quantization recipe already configured."
@@ -692,7 +640,7 @@ def resolve_tokenizer_vocab_size(
 def gpt_config_from_args(
     args: Namespace,
     config: TransformerConfig | None = None,
-    model_config_cls: type | None = None,
+    model_config_cls: type = GPTModelConfig,
     *,
     vocab_size_from_tokenizer: bool = True,
 ) -> Any:
@@ -708,10 +656,7 @@ def gpt_config_from_args(
     Set this to False to explicitly convert a raw ``args.vocab_size`` without
     waiting for tokenizer initialization.
     """
-    if model_config_cls is None:
-        model_config_cls = GPTModelConfig
-    else:
-        assert issubclass(model_config_cls, GPTModelConfig)
+    assert issubclass(model_config_cls, GPTModelConfig)
 
     kwargs = {}
     if config is None:
@@ -724,6 +669,9 @@ def gpt_config_from_args(
     else:
         transformer_cfg = config
     kwargs["transformer"] = transformer_cfg
+    # Built here so the CLI/YAML validation runs once; the padded vocabulary is checked later
+    # by the model builder, which is the first place that knows it.
+    kwargs["engram_config"] = EngramConfig.from_args(args, transformer_cfg)
 
     kwargs["tp_comm_overlap_cfg"] = getattr(args, "tp_comm_overlap_cfg", None)
     if args.spec is not None:
@@ -751,14 +699,10 @@ def gpt_config_from_args(
         kwargs["should_pad_vocab"] = False
     else:
         if not (vocab_size_from_tokenizer and args.pad_vocab_size):
-            assert (
-                args.vocab_size is not None
-            ), "Either --padded-vocab-size or --vocab-size must be specified."
+            assert args.vocab_size is not None, "Either --padded-vocab-size or --vocab-size must be specified."
         # With padding enabled, legacy tokenizer setup derives the model's
         # vocabulary from the tokenizer, even if --vocab-size was supplied.
-        kwargs["vocab_size"] = (
-            None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
-        )
+        kwargs["vocab_size"] = None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
         kwargs["should_pad_vocab"] = True
 
     return model_config_cls(**kwargs)
@@ -802,7 +746,7 @@ def _hybrid_inference_stack_spec(spec: list[str], wide_residual: bool) -> Module
 def hybrid_config_from_args(
     args: Namespace,
     config: TransformerConfig | None = None,
-    model_config_cls: type | None = None,
+    model_config_cls: type = HybridModelConfig,
     *,
     vocab_size_from_tokenizer: bool = True,
 ) -> Any:
@@ -817,10 +761,7 @@ def hybrid_config_from_args(
     padded size takes precedence. Set ``vocab_size_from_tokenizer=False`` for
     explicit raw-vocabulary conversion without tokenizer initialization.
     """
-    if model_config_cls is None:
-        model_config_cls = HybridModelConfig
-    else:
-        assert issubclass(model_config_cls, HybridModelConfig)
+    assert issubclass(model_config_cls, HybridModelConfig)
 
     kwargs = {}
     if config is None:
@@ -847,13 +788,13 @@ def hybrid_config_from_args(
                 kwargs["hybrid_stack_spec"] = hybrid_stack_spec
     elif args.spec is not None:
         hybrid_stack_spec = import_module(args.spec)
-        # Preserve dev's config-aware specs at the construction boundary. ModuleSpec
-        # itself is callable, so do not instantiate an already resolved static spec.
-        if not isinstance(hybrid_stack_spec, ModuleSpec) and callable(hybrid_stack_spec):
-            hybrid_stack_spec = hybrid_stack_spec(transformer_cfg)
         if not isinstance(hybrid_stack_spec, ModuleSpec):
-            raise TypeError("--spec must provide a ModuleSpec or a config-to-ModuleSpec factory.")
+            raise TypeError("--spec must refer to a static ModuleSpec for HybridModel.")
         kwargs["hybrid_stack_spec"] = hybrid_stack_spec
+
+    # Built here so the CLI/YAML validation runs once; the padded vocabulary is checked later
+    # by the model builder, which is the first place that knows it.
+    kwargs["engram_config"] = EngramConfig.from_args(args, transformer_cfg)
 
     kwargs["fp16_lm_cross_entropy"] = args.fp16_lm_cross_entropy
     kwargs["logit_dtype"] = getattr(args, "logit_dtype", None)
@@ -876,12 +817,8 @@ def hybrid_config_from_args(
         kwargs["should_pad_vocab"] = False
     else:
         if not (vocab_size_from_tokenizer and args.pad_vocab_size):
-            assert (
-                args.vocab_size is not None
-            ), "Either --padded-vocab-size or --vocab-size must be specified."
-        kwargs["vocab_size"] = (
-            None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
-        )
+            assert args.vocab_size is not None, "Either --padded-vocab-size or --vocab-size must be specified."
+        kwargs["vocab_size"] = None if vocab_size_from_tokenizer and args.pad_vocab_size else args.vocab_size
         kwargs["should_pad_vocab"] = True
 
     return model_config_cls(**kwargs)
@@ -1349,6 +1286,7 @@ def pretrain_cfg_container_from_args(
         profiling=profiling_config_from_args(args),
         tokenizer=tokenizer_config_from_args(args),
         rl=_default_config_from_args(RLConfig, args),
+
         rerun_state_machine=RerunStateMachineConfig(**rerunsm_kwargs),
         straggler=_default_config_from_args(StragglerDetectionConfig, args),
         fault_tolerance=fault_tolerance_config_from_args(args),

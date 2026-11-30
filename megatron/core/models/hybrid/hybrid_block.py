@@ -27,7 +27,6 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import (
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
-from megatron.core.models.hybrid.layers.hybrid_attention_residual import AttnResHybridLayer
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
@@ -38,22 +37,23 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.ssm.mamba_layer import MambaLayer
-from megatron.core.tensor_observation import is_observing_tensor, observe_layer_residuals
-from megatron.core.tensor_parallel.random import MHCCheckpointManager
+from megatron.core.tensor_observation import observe_layer_residuals
+from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.attention_residual import (
-    AttentionResidual,
-    AttnResStageSources,
-    attn_res_final_num_sources,
-)
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
+from megatron.core.transformer.gated_residual import GatedResidualModule
 from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
     learned_output_contract,
 )
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import (
+    MegatronModule,
+    convert_module_to_dtype_except_fp32_marked,
+    mark_keep_in_fp32,
+)
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
+    build_recompute_layer_managers,
     build_residual_stream_recompute_plan,
     finalize_recompute_block,
 )
@@ -78,8 +78,12 @@ from megatron.core.utils import (
     nvtx_range_push,
 )
 
-# ``AttnResHybridLayer`` lives in layers/hybrid_attention_residual.py; importing it here keeps
-# ``from megatron.core.models.hybrid.hybrid_block import AttnResHybridLayer`` working.
+
+def _nvtx_layer_tag(layer_config) -> str:
+    """Hybrid symbol of a layer for its NVTX range; the config class name for custom layers."""
+    if layer_utils.get_custom_layer_type(layer_config) is not None:
+        return type(layer_config).__name__
+    return layer_utils.get_layer_symbol_from_config(layer_config)
 
 
 @dataclass
@@ -96,10 +100,10 @@ class HybridStackSubmodules:
     dsa_layer: ModuleSpec | type | None = None
     csa_layer: ModuleSpec | type | None = None
     csa_qk_layernorm_layer: ModuleSpec | type | None = None
-    hca_layer: ModuleSpec | type | None = None
-    window_layer: ModuleSpec | type | None = None
     mla_layer: ModuleSpec | type | None = None
     mla_fused_down_proj_layer: ModuleSpec | None = None
+    qsa_layer: ModuleSpec | type | None = None
+    qsa_qk_layernorm_layer: ModuleSpec | type | None = None
     mlp_layer: ModuleSpec | type | None = None
     moe_layer: ModuleSpec | type | None = None
     mtp_block_spec: ModuleSpec | None = None
@@ -124,8 +128,6 @@ class HybridStack(MegatronModule):
             ``layer_config_list`` must be provided.
         pp_layer_offset (int, optional): the global layer offset for this pipeline
             segment. Defaults to 0.
-        vp_stage (int, optional): the virtual pipeline stage of this segment. Consumed by
-            the attention-residual depth-source bookkeeping under interleaved VPP.
         post_layer_norm (bool, optional): whether to include a final layer norm.
             Defaults to True.
         post_process (bool, optional): whether to include an output layer.
@@ -148,7 +150,6 @@ class HybridStack(MegatronModule):
         pre_process: bool = True,
         layer_type_list: list[str] | None = None,
         pp_layer_offset: int = 0,
-        vp_stage: Optional[int] = None,
         post_layer_norm: bool = True,
         post_process: bool = True,
         device=None,
@@ -195,21 +196,11 @@ class HybridStack(MegatronModule):
         self.post_layer_norm = post_layer_norm
         self.post_process = post_process
         self.is_mtp_layer = is_mtp_layer
-        self.mtp_layer_number = mtp_layer_number
-        self.pp_layer_offset = pp_layer_offset
-        self.vp_stage = vp_stage
-        uses_stack_cp_layout = getattr(self.config, "_linear_cp_layout_explicit", True)
         # MTP consumes the decoder readout and shifted-token embedding at hidden_size.
         # Its auxiliary stack therefore remains ordinary width when the decoder is wide.
         self.uses_wide_residual_stream = self.config.wide_residual is not None and not is_mtp_layer
         boundary_layout = (
-            (
-                self.config.linear_cp_layout
-                if uses_stack_cp_layout
-                else self.config.cp_partition_mode
-            )
-            if boundary_layout is None
-            else boundary_layout
+            self.config.linear_cp_layout if boundary_layout is None else boundary_layout
         )
         self.mtp_layer_number = mtp_layer_number
         self.boundary_layout = boundary_layout
@@ -226,6 +217,11 @@ class HybridStack(MegatronModule):
         self.pg_collection = pg_collection
 
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
+        # Per layer, the submodules that share packed-sequence metadata across the layers
+        # of one forward pass; resolved on first use.
+        self._shared_packed_seq_metadata_consumers: Optional[Tuple[Tuple[nn.Module, ...], ...]] = (
+            None
+        )
 
         self.layer_config_list = layer_config_list
         self._has_custom_layers = any(
@@ -246,7 +242,7 @@ class HybridStack(MegatronModule):
             for layer_config in self.layer_config_list
         )
         self._cp_layout_manager = None
-        if self.cp_group.size() > 1 and uses_stack_cp_layout:
+        if self.cp_group.size() > 1:
             self._cp_layout_manager = ContextParallelLayoutManager(
                 layer_layouts=self.layer_cp_layouts,
                 boundary_layout=self.boundary_layout,
@@ -254,34 +250,6 @@ class HybridStack(MegatronModule):
                 cp_group=self.cp_group,
                 tp_group=self.tp_group,
                 tp_cp_group=self.tp_cp_group,
-            )
-        if self.config.enable_attention_residuals:
-            # AttnRes owns the residual stream of every entry; the other residual-stream
-            # generalizations and the grouped shortcut execution unit bypass that ownership.
-            assert not self.config.enable_mhc_connections, (
-                "enable_attention_residuals and enable_mhc_connections / enable_hyper_connections "
-                "are mutually exclusive in HybridStack."
-            )
-            assert not self.config.moe_shortcut_connection, (
-                "enable_attention_residuals does not support moe_shortcut_connection: "
-                "ShortcutMoEBlock bypasses the per-entry residual interception."
-            )
-            assert (
-                not self.uses_wide_residual_stream
-            ), "enable_attention_residuals does not support wide_residual streams."
-            assert self._cp_layout_manager is None, (
-                "enable_attention_residuals does not support the per-layer CP layout manager "
-                "(explicit linear_cp_layout / attention_cp_layout): depth sources stay in the "
-                "stack boundary layout and would not follow per-layer layout conversions."
-            )
-            # Dynamic CP builds the same manager per microbatch in _resolve_runtime_cp_layout,
-            # even when the static CP group has size 1, so the check above cannot see it.
-            assert not (
-                getattr(self.config, "dynamic_context_parallel", False) and uses_stack_cp_layout
-            ), (
-                "enable_attention_residuals does not support dynamic_context_parallel with an "
-                "explicit linear_cp_layout: each microbatch builds the per-layer CP layout "
-                "manager at runtime, and depth sources would not follow its layout conversions."
             )
         # Build layers from the pre-selected segment
         self.layers = nn.ModuleList()
@@ -357,18 +325,8 @@ class HybridStack(MegatronModule):
                     csa_layer_spec_name = (
                         "csa_qk_layernorm_layer" if layer_config.qk_layernorm else "csa_layer"
                     )
+                    self._assert_submodule_configured(submodules, csa_layer_spec_name)
                     csa_layer_spec = getattr(submodules, csa_layer_spec_name)
-                    legacy_csa_spec = (
-                        submodules.hca_layer
-                        if layer_config.compress_ratio == 128
-                        else submodules.window_layer if layer_config.compress_ratio == 0 else None
-                    )
-                    if legacy_csa_spec is not None:
-                        csa_layer_spec = legacy_csa_spec
-                    if csa_layer_spec is None and submodules.csa_layer is not None:
-                        csa_layer_spec = submodules.csa_layer
-                    if csa_layer_spec is None:
-                        self._assert_submodule_configured(submodules, csa_layer_spec_name)
                     layer = build_module(
                         csa_layer_spec,
                         config=layer_config,
@@ -389,6 +347,27 @@ class HybridStack(MegatronModule):
                     mla_layer_spec = getattr(submodules, mla_layer_spec_name)
                     layer = build_module(
                         mla_layer_spec,
+                        config=layer_config,
+                        layer_number=layer_number,
+                        pg_collection=pg_collection,
+                        is_mtp_layer=is_mtp_layer,
+                        add_layer_offset=False,
+                        pp_layer_offset=pp_layer_offset,
+                    )
+                elif type(layer_config) is layer_utils.QSALayerConfig:
+                    # Qwen Sparse Attention (GQA + block-sparse indexer mask).
+                    qsa_layer_spec = (
+                        submodules.qsa_qk_layernorm_layer
+                        if layer_config.qk_layernorm
+                        else submodules.qsa_layer
+                    )
+                    assert qsa_layer_spec is not None, (
+                        "Hybrid pattern contains a 'Q' (QSA) layer but the stack spec does not "
+                        "provide a QSA layer spec. Use a stack spec that wires qsa_layer / "
+                        "qsa_qk_layernorm_layer."
+                    )
+                    layer = build_module(
+                        qsa_layer_spec,
                         config=layer_config,
                         layer_number=layer_number,
                         pg_collection=pg_collection,
@@ -469,12 +448,6 @@ class HybridStack(MegatronModule):
                 )
             if self.config.enable_mhc_connections:
                 layer = HyperConnectionHybridLayer(config=layer_config, layer=layer)
-            if self.config.enable_attention_residuals:
-                # Same construction-time wrap precedent as mHC; checkpoint keys stay
-                # nested under ``inner_layer.``.
-                layer = AttnResHybridLayer(
-                    config=layer_config, layer=layer, is_mtp_layer=self.is_mtp_layer
-                )
             self.layers.append(layer)
 
         if self.config.cuda_graph_impl == "local":
@@ -489,7 +462,7 @@ class HybridStack(MegatronModule):
             else None
         )
 
-        if self.post_process and self.post_layer_norm:
+        if self.post_process and self.post_layer_norm and not self._gated_residual_exit():
             # Final layer norm before output.
             self.final_norm = TENorm(
                 config=self.config,
@@ -498,9 +471,19 @@ class HybridStack(MegatronModule):
             )
 
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
-            hc_mult = self.config.mhc_num_residual_streams
-            hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
+            if self._gated_residual_exit():
+                # Qwen4-Exp exit contract: same low-rank per-channel read gate +
+                # mean as the per-layer modules (use_combine=False).
+                self.hc_exit_contract = GatedResidualModule(
+                    self.config, layer_number=0, use_combine=False
+                )
+                if self.config.params_dtype is not None:
+                    convert_module_to_dtype_except_fp32_marked(
+                        self.hc_exit_contract, self.config.params_dtype
+                    )
+            elif self.config.mhc_learned_output_contract:
+                hc_mult = self.config.mhc_num_residual_streams
+                hc_dim = self.config.hidden_size * hc_mult
                 self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
                 self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
                 self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
@@ -509,15 +492,6 @@ class HybridStack(MegatronModule):
                     setattr(self.hc_head_fn, 'sequence_parallel', True)
                     setattr(self.hc_head_base, 'sequence_parallel', True)
                     setattr(self.hc_head_scale, 'sequence_parallel', True)
-
-        if self.config.enable_attention_residuals and self.post_process and not self.is_mtp_layer:
-            assert self.post_layer_norm, (
-                "Attention residuals in an outer hybrid stack require the final norm on the "
-                "post-process stage (the depth-source aggregation precedes it)."
-            )
-            # Final AttnRes output head: aggregates all depth sources plus the
-            # trailing partial block right before the final norm.
-            self.final_attn_res = AttentionResidual(self.config)
 
         self._execution_layer_indices = list(range(len(self.layers)))
         if self.config.moe_shortcut_connection:
@@ -599,11 +573,7 @@ class HybridStack(MegatronModule):
         if packed_seq_params is None or packed_seq_params.local_cp_size is None:
             return runtime_cp_group, self._cp_layout_manager
 
-        if runtime_cp_group.size() == 1 or not getattr(
-            self.config, "_linear_cp_layout_explicit", True
-        ):
-            # Without an explicit stack layout (DSv4), the attention modules own the
-            # runtime-CP boundaries, matching the static manager gate in __init__.
+        if runtime_cp_group.size() == 1:
             return runtime_cp_group, None
 
         runtime_tp_cp_group = resolve_tp_cp_group(
@@ -621,6 +591,12 @@ class HybridStack(MegatronModule):
             tp_group=self.tp_group,
             tp_cp_group=runtime_tp_cp_group,
         )
+
+    @staticmethod
+    def _uses_engram(layer: torch.nn.Module) -> bool:
+        """Return whether a (possibly mHC-wrapped) TransformerLayer owns an Engram memory."""
+        inner_layer = getattr(layer, "inner_layer", layer)
+        return getattr(inner_layer, "engram", None) is not None
 
     def set_input_tensor(self, input_tensor: Tensor):
         """Set input tensor to be used instead of forward()'s input.
@@ -663,13 +639,26 @@ class HybridStack(MegatronModule):
                 return layer.self_attention.mamba_state_shapes_per_request()
         return None
 
+    def _gated_residual_exit(self) -> bool:
+        """Whether the stack ends with the gated-residual exit contract instead of a final norm.
+
+        Qwen4-Exp (HF ``Qwen4ExpTextModel``) has no final RMSNorm: ``hyper_connection_mixer``
+        (whose group norm already normalizes every stream) feeds ``lm_head`` directly, and the
+        released checkpoint carries no ``norm.weight``. Building a ``final_norm`` here would add
+        a layer the reference model does not have.
+        """
+        return bool(
+            self.config.enable_mhc_connections
+            and self.config.mhc_connection_variant == "gated_residual"
+        )
+
     def _compute_mhc_block_end_plan(self) -> Tuple[bool, ...]:
         """Compute deterministic per-layer mHC recompute block boundaries."""
         return build_recompute_block_end_plan(len(self.layers), self.config.mhc_recompute_layer_num)
 
     def _build_mhc_recompute_layer_plan(
         self, use_mhc_recompute: bool
-    ) -> Tuple[List[Optional[MHCCheckpointManager]], List[bool]]:
+    ) -> Tuple[List[Optional[CheckpointWithoutOutputManager]], List[bool]]:
         """Build single-use recompute managers for this forward pass."""
         num_layers = len(self.layers)
         if not use_mhc_recompute or num_layers == 0:
@@ -679,23 +668,39 @@ class HybridStack(MegatronModule):
             self._mhc_block_end_plan = self._compute_mhc_block_end_plan()
         block_ends = self._mhc_block_end_plan
 
-        # mHC layers bind arena slots on, and register phase-checked replay with, the
-        # manager; build_recompute_layer_managers only creates plain
-        # CheckpointWithoutOutputManager instances, which have neither.
-        layer_managers: List[Optional[MHCCheckpointManager]] = [None] * num_layers
-        manager = MHCCheckpointManager()
-        for layer_idx in range(num_layers):
-            layer_managers[layer_idx] = manager
-            if block_ends[layer_idx] and layer_idx != num_layers - 1:
-                manager = MHCCheckpointManager()
-        return layer_managers, list(block_ends)
+        return build_recompute_layer_managers(block_ends), list(block_ends)
 
     @staticmethod
     def _finalize_mhc_recompute_layer(
-        manager: Optional[MHCCheckpointManager], hidden_states: Tensor, is_block_end: bool
+        manager: Optional[CheckpointWithoutOutputManager], hidden_states: Tensor, is_block_end: bool
     ) -> None:
         """Finalize the current mHC recompute block when its last layer finishes."""
         finalize_recompute_block(manager, hidden_states, is_block_end)
+
+    def _attach_shared_packed_seq_metadata(
+        self, layer_idx: int, packed_seq_params: Optional[PackedSeqParams], cache: dict
+    ) -> Optional[PackedSeqParams]:
+        """Let a layer's submodules attach metadata shared across this forward pass.
+
+        A submodule opts in by defining ``attach_shared_packed_seq_metadata(
+        packed_seq_params, cache)``. ``cache`` lives for one forward pass of the stack,
+        so metadata that depends only on the packing is built by the first layer that
+        needs it and reused by the following ones.
+        """
+        if packed_seq_params is None:
+            return None
+        if self._shared_packed_seq_metadata_consumers is None:
+            self._shared_packed_seq_metadata_consumers = tuple(
+                tuple(
+                    module
+                    for module in layer.modules()
+                    if hasattr(module, "attach_shared_packed_seq_metadata")
+                )
+                for layer in self.layers
+            )
+        for module in self._shared_packed_seq_metadata_consumers[layer_idx]:
+            packed_seq_params = module.attach_shared_packed_seq_metadata(packed_seq_params, cache)
+        return packed_seq_params
 
     def forward(
         self,
@@ -707,11 +712,10 @@ class HybridStack(MegatronModule):
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         padding_mask=None,
-        input_ids: Optional[Tensor] = None,
         padding_mask_by_layout: dict[CPLayout, Tensor | None] | None = None,
         packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None] | None = None,
         cp_layout_plan: THDCPLayoutPlan | None = None,
-        attn_res_sources: Optional[Tuple[Tensor, ...]] = None,
+        input_ids: Optional[Tensor] = None,
     ):
         """
         Forward function of the HybridStack class.
@@ -730,21 +734,13 @@ class HybridStack(MegatronModule):
             input_ids (Tensor, optional): Token IDs forwarded to hash-routed
                 TransformerLayer instances and custom layers. Defaults to None.
                 Custom layers must accept None; HybridModel does not forward IDs to MTP stacks.
-            attn_res_sources: Fixed complete trunk depth-source tuple for an
-                AttnRes-enabled nested MTP stack. Outer stacks build this state
-                themselves and must not receive it.
         Returns:
-            Tensor in the common case. With MTP, an outer post-process stack may
-            return a 2-tuple whose second element is either the pre-contraction
-            mHC multi-stream tensor or the complete AttnRes trunk source tuple.
-            The two modes are mutually exclusive. Nested MTP stacks always
-            return only their updated partial tensor.
+            Tensor: the output tensor.
         """
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
         if self._has_custom_layers and (inference_context is not None or InferenceMode.is_active()):
             raise ValueError("Custom hybrid layers do not support inference contexts yet.")
-        packed_seq_params = self._stage_te_cuda_graph_route_metadata(packed_seq_params)
 
         runtime_cp_group, cp_layout_manager = self._resolve_runtime_cp_layout(packed_seq_params)
 
@@ -755,13 +751,6 @@ class HybridStack(MegatronModule):
                 packed_seq_params_by_layout=packed_seq_params_by_layout,
                 thd_plan=cp_layout_plan,
             )
-
-        input_ids_by_layout = None
-        if cp_layout_state is not None and input_ids is not None:
-            input_ids_by_layout = {
-                layout: cp_layout_state.convert_sequence_metadata(input_ids, layout)
-                for layout in set(cp_layout_state.manager.layer_layouts)
-            }
 
         packed_sequence_cp_metadata = None
         if (
@@ -785,28 +774,6 @@ class HybridStack(MegatronModule):
         if isinstance(hidden_states, WrappedTensor):
             hidden_states = hidden_states.unwrap()
 
-        if (
-            cp_layout_state is not None
-            and padding_mask_by_layout is None
-            and padding_mask is not None
-        ):
-            # HybridModel supplies per-layout masks when it has a dynamic-CP batch,
-            # where each layout can carry its own padded length. Otherwise derive
-            # them from the contiguous mask. HybridModel and MTP callers may already
-            # have scattered that mask into the activations' sequence-parallel frame.
-            metadata_kwargs = {}
-            if (
-                cp_layout_state.manager.sequence_parallel
-                and padding_mask.shape[1] == hidden_states.shape[0]
-            ):
-                metadata_kwargs["sequence_parallel_local"] = True
-            padding_mask_by_layout = {
-                layout: cp_layout_state.convert_sequence_metadata(
-                    padding_mask, layout, **metadata_kwargs
-                )
-                for layout in set(cp_layout_state.manager.layer_layouts)
-            }
-
         if self.config.enable_mhc_connections and self.pre_process and not self.is_mtp_layer:
             hidden_states = HyperConnectionModule.input_expand(
                 hidden_states, self.config.mhc_num_residual_streams
@@ -815,51 +782,6 @@ class HybridStack(MegatronModule):
             hidden_states = expand_wide_residual_stream(
                 hidden_states, self.config.wide_residual.num_streams
             )
-
-        # Attention residuals: recover (depth sources, partial sum) for this stage.
-        # On the first stage the embedding output is the initial partial sum (it
-        # becomes depth source b_0 when entry 1 opens the first block); later
-        # stages unpack the seq-dim-concatenated payload from the previous stage.
-        # Under interleaved VPP the payload is a padded delta and the rest of
-        # the prefix comes from the rank-local source cache.
-        attn_res_state: Optional[AttnResStageSources] = None
-        if self.config.enable_attention_residuals:
-            if self.is_mtp_layer:
-                if attn_res_sources is None:
-                    raise RuntimeError(
-                        "An AttnRes-enabled nested MTP HybridStack requires the complete "
-                        "trunk attn_res_sources tuple."
-                    )
-                expected_num_sources = attn_res_final_num_sources(
-                    self.config.num_layers, self.config.attn_res_block_layers
-                )
-                assert len(attn_res_sources) == expected_num_sources, (
-                    f"nested MTP HybridStack expected {expected_num_sources} complete trunk "
-                    f"depth sources, got {len(attn_res_sources)}"
-                )
-            else:
-                assert attn_res_sources is None, (
-                    "Only a nested MTP HybridStack may receive attn_res_sources; outer "
-                    "HybridStack instances own their pipeline depth-source state."
-                )
-                current_microbatch = None
-                if self.config.virtual_pipeline_model_parallel_size is not None:
-                    current_microbatch = (
-                        getattr(self.layers[0], 'current_microbatch', None) if self.layers else None
-                    )
-                attn_res_state, hidden_states = AttnResStageSources.enter(
-                    self.config,
-                    hidden_states,
-                    layers_before=self.pp_layer_offset,
-                    pp_rank=(
-                        torch.distributed.get_rank(self.pp_group)
-                        if self.config.virtual_pipeline_model_parallel_size is not None
-                        else 0
-                    ),
-                    vp_stage=self.vp_stage,
-                    microbatch_id=current_microbatch,
-                    pre_process=self.pre_process,
-                )
 
         if inference_context and inference_context.is_static_batching():
             # NOTE(bnorick): match BaseInferenceContext attributes for
@@ -941,22 +863,19 @@ class HybridStack(MegatronModule):
                     attention_bias=None,
                     packed_seq_params=packed_seq_params,
                     padding_mask=padding_mask,
+                    input_ids=input_ids,
+                    padding_mask_by_layout=padding_mask_by_layout,
                     use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
                     cp_layout_state=cp_layout_state,
                     packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                    input_ids=input_ids,
-                    input_ids_by_layout=input_ids_by_layout,
-                    padding_mask_by_layout=padding_mask_by_layout,
-                    strict_runtime_validation_frequency=(
-                        self.config.strict_runtime_validation_frequency
-                    ),
                 )
             else:
-                strictly_validated_layer_types = set()
+                # Packed-sequence metadata shared by the layers of this forward pass.
+                shared_packed_seq_metadata: dict = {}
+                # A layer whose TE CUDA graph also covers the next layer (an mHC attention
+                # wrapper grouped with the following MoE router prefix) returns that layer's
+                # output; the grouped layer is then skipped here.
                 grouped_tail_to_skip = None
-                observe_residuals = is_observing_tensor(
-                    "residual_accumulator"
-                ) or is_observing_tensor("residual_contribution")
                 for layer_idx, (physical_layer_idx, layer_config, layer) in enumerate(
                     zip(
                         self._execution_layer_indices,
@@ -967,6 +886,10 @@ class HybridStack(MegatronModule):
                 ):
                     if layer is grouped_tail_to_skip:
                         grouped_tail_to_skip = None
+                        if cp_layout_state is not None:
+                            hidden_states = cp_layout_state.finalize_layer(
+                                physical_layer_idx, hidden_states
+                            )
                         continue
                     layer_packed_seq_params = packed_seq_params
                     residual_stream_recompute_context = residual_stream_recompute_plan[
@@ -999,11 +922,9 @@ class HybridStack(MegatronModule):
                             quant_context_factory=get_inner_quant_context,
                             cp_layout_state=cp_layout_state,
                             packed_sequence_cp_metadata=layer_cp_metadata,
-                            input_ids=input_ids,
-                            input_ids_by_layout=input_ids_by_layout,
-                            padding_mask_by_layout=padding_mask_by_layout,
                             attn_recompute_context=residual_stream_recompute_context,
                             moe_recompute_context=moe_recompute_context,
+                            padding_mask_by_layout=padding_mask_by_layout,
                         )
                         residual_stream_recompute_context = moe_recompute_context
                     else:
@@ -1011,6 +932,9 @@ class HybridStack(MegatronModule):
                             hidden_states, layer_packed_seq_params = cp_layout_state.prepare_layer(
                                 physical_layer_idx, hidden_states
                             )
+                        layer_packed_seq_params = self._attach_shared_packed_seq_metadata(
+                            layer_idx, layer_packed_seq_params, shared_packed_seq_metadata
+                        )
                         # Keep both residuals in the layer's layout, inside the CP conversions.
                         residual_accumulator = hidden_states
                         layer_padding_mask = padding_mask
@@ -1030,50 +954,15 @@ class HybridStack(MegatronModule):
                             layer_input_ids = cp_layout_state.get_layer_input_ids(
                                 physical_layer_idx, input_ids
                             )
-                        # Strict runtime validation is gated per layer-config type so that
-                        # ``once_per_microbatch`` validates the first G/K/attention/... layer
-                        # of every microbatch only. ``layer_type_list`` is a derived property,
-                        # so key on the per-layer config type from the execution tuple.
-                        layer_type = type(layer_config)
-                        frequency = self.config.strict_runtime_validation_frequency
-                        strict_runtime_validation = frequency == "always" or (
-                            frequency == "once_per_microbatch"
-                            and layer_type not in strictly_validated_layer_types
+                        # One range per layer at the call site: it stays on the host when the
+                        # layer's submodules are CUDA-graphed, so graph replays project onto it.
+                        layer_range = (
+                            f"hybrid.layer{layer.layer_number:02d}."
+                            f"{_nvtx_layer_tag(layer_config)}"
                         )
-                        strictly_validated_layer_types.add(layer_type)
+                        nvtx_range_push(layer_range)
                         with inner_quant_context:
-                            if isinstance(layer, AttnResHybridLayer):
-                                if residual_stream_recompute_context is not None:
-                                    raise TypeError(
-                                        "'residual_stream' recomputation cannot be applied to "
-                                        "AttnResHybridLayer."
-                                    )
-                                if layer.attn_res_is_block_start:
-                                    # Block boundary: the completed partial sum becomes
-                                    # a depth source; the entry starts a fresh partial.
-                                    assert attn_res_state is not None
-                                    attn_res_state.append_block_start(hidden_states)
-                                if self.is_mtp_layer:
-                                    layer_attn_res_sources = attn_res_sources
-                                else:
-                                    assert attn_res_state is not None
-                                    layer_attn_res_sources = tuple(attn_res_state.graph_sources)
-                                layer_kwargs = dict(
-                                    hidden_states=hidden_states,
-                                    attention_mask=attention_mask,
-                                    inference_context=inference_context,
-                                    rotary_pos_emb=rotary_pos_emb,
-                                    sequence_len_offset=sequence_len_offset,
-                                    packed_seq_params=layer_packed_seq_params,
-                                    padding_mask=padding_mask,
-                                    input_ids=input_ids,
-                                    attn_res_sources=layer_attn_res_sources,
-                                    strict_runtime_validation=strict_runtime_validation,
-                                )
-                                if layer_cp_metadata is not None:
-                                    layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
-                                hidden_states = layer(**layer_kwargs)
-                            elif is_custom_layer and not isinstance(
+                            if is_custom_layer and not isinstance(
                                 layer, HyperConnectionHybridLayer
                             ):
                                 hidden_states = layer_utils.invoke_custom_layer(
@@ -1094,16 +983,11 @@ class HybridStack(MegatronModule):
                                     packed_seq_params=layer_packed_seq_params,
                                     padding_mask=layer_padding_mask,
                                 )
-                                if input_ids is not None and self._uses_hash_routing(layer):
-                                    layer_kwargs["input_ids"] = (
-                                        input_ids_by_layout[
-                                            cp_layout_state.manager.layer_layouts[
-                                                physical_layer_idx
-                                            ]
-                                        ]
-                                        if input_ids_by_layout is not None
-                                        else input_ids
-                                    )
+                                if input_ids is not None and self._uses_engram(layer):
+                                    # Engram hashes raw token IDs; thread them only to the
+                                    # layers that own a memory so the others keep their exact
+                                    # kwarg set (TE CUDA graphs fix it at capture).
+                                    layer_kwargs["input_ids"] = input_ids
                                 if layer_cp_metadata is not None:
                                     layer_kwargs["packed_sequence_cp_metadata"] = layer_cp_metadata
                                 if residual_stream_recompute_context is not None:
@@ -1124,28 +1008,11 @@ class HybridStack(MegatronModule):
                                     layer, HyperConnectionHybridLayer
                                 ):
                                     layer_kwargs["mhc_recompute_manager"] = mhc_manager
-                                if input_ids is not None and is_custom_layer:
-                                    # Custom inner layers read IDs in their own CP layout;
-                                    # hash-routed layers received layout-aware IDs above.
-                                    layer_kwargs["input_ids"] = layer_input_ids
-                                layer_kwargs["strict_runtime_validation"] = (
-                                    strict_runtime_validation
-                                )
-                                if observe_residuals and isinstance(
-                                    layer, HyperConnectionHybridLayer
+                                if input_ids is not None and (
+                                    is_custom_layer or self._uses_hash_routing(layer)
                                 ):
-                                    # Observe each physical boundary accurately. nn.Module's
-                                    # call path keeps hooks while bypassing grouped graph replay.
-                                    # Match the wrapper's __call__ state binding so an eval
-                                    # observation cannot reuse a previous training manager.
-                                    layer._mhc_recompute_manager = layer_kwargs.pop(
-                                        "mhc_recompute_manager", None
-                                    )
-                                    hidden_states, _ = nn.Module.__call__(
-                                        layer, hidden_states, **layer_kwargs
-                                    )
-                                else:
-                                    hidden_states, _ = layer(hidden_states, **layer_kwargs)
+                                    layer_kwargs["input_ids"] = layer_input_ids
+                                hidden_states, _ = layer(hidden_states, **layer_kwargs)
                             elif isinstance(layer, MambaLayer):
                                 layer_kwargs = dict(
                                     attention_mask=attention_mask,
@@ -1158,10 +1025,6 @@ class HybridStack(MegatronModule):
                                     layer_kwargs["residual_stream_recompute_context"] = (
                                         residual_stream_recompute_context
                                     )
-                                if getattr(layer, "supports_strict_runtime_validation", False):
-                                    layer_kwargs["strict_runtime_validation"] = (
-                                        strict_runtime_validation
-                                    )
                                 hidden_states = layer(hidden_states, **layer_kwargs)
                             else:  # Expert or MLP
                                 if residual_stream_recompute_context is not None:
@@ -1169,31 +1032,23 @@ class HybridStack(MegatronModule):
                                         "Residual-stream recomputation in HybridStack supports "
                                         "TransformerLayer and MambaLayer modules only."
                                     )
-                                layer_kwargs = dict(
+                                hidden_states = layer(
                                     hidden_states=hidden_states,
                                     attention_mask=attention_mask,
                                     inference_context=inference_context,
                                     packed_seq_params=layer_packed_seq_params,
                                 )
-                                if getattr(layer, "supports_strict_runtime_validation", False):
-                                    layer_kwargs["strict_runtime_validation"] = (
-                                        strict_runtime_validation
-                                    )
-                                hidden_states = layer(**layer_kwargs)
+                        nvtx_range_pop(layer_range)
+                        grouped_tail_to_skip = getattr(
+                            layer, "_get_active_te_cuda_graph_group_tail", lambda: None
+                        )()
 
                         if isinstance(hidden_states, tuple):
                             hidden_states = hidden_states[0]
                         observe_layer_residuals(layer, residual_accumulator, hidden_states)
-                        if isinstance(layer, HyperConnectionHybridLayer) and not observe_residuals:
-                            grouped_tail_to_skip = layer._get_active_te_cuda_graph_group_tail()
                         if cp_layout_state is not None:
-                            final_physical_idx = (
-                                physical_layer_idx + 1
-                                if grouped_tail_to_skip is not None
-                                else physical_layer_idx
-                            )
                             hidden_states = cp_layout_state.finalize_layer(
-                                final_physical_idx, hidden_states
+                                physical_layer_idx, hidden_states
                             )
 
                     if residual_stream_recompute_context is not None:
@@ -1211,7 +1066,9 @@ class HybridStack(MegatronModule):
         if self.config.enable_mhc_connections and self.post_process and not self.is_mtp_layer:
             if (self.config.mtp_num_layers or 0) > 0:
                 mhc_multistream = hidden_states
-            if self.config.mhc_learned_output_contract:
+            if self._gated_residual_exit():
+                hidden_states = self.hc_exit_contract(hidden_states)
+            elif self.config.mhc_learned_output_contract:
                 hidden_states = learned_output_contract(
                     hidden_states,
                     self.hc_head_fn,
@@ -1229,31 +1086,9 @@ class HybridStack(MegatronModule):
                     .to(hidden_states.dtype)
                 )
 
-        mtp_attn_res_sources = None
-        if self.config.enable_attention_residuals and not self.is_mtp_layer:
-            assert attn_res_state is not None
-            # The network end is a block boundary: the trailing partial sum always
-            # holds the last (possibly incomplete) depth block and is never in the
-            # source list, so it must be aggregated (and shipped) alongside them.
-            if self.post_process:
-                attn_res_values = attn_res_state.exit_aggregate_values(hidden_states)
-                if (self.config.mtp_num_layers or 0) > 0:
-                    # MTP depths all consume the same immutable complete trunk
-                    # history. Preserve it before the trunk's final aggregation.
-                    mtp_attn_res_sources = tuple(attn_res_values)
-                nvtx_range_push(msg="attn_res.final_aggregate")
-                hidden_states = self.final_attn_res(attn_res_values)
-                nvtx_range_pop(msg="attn_res.final_aggregate")
-            else:
-                # Not the final stage: pack the pipeline payload (full prefix, or
-                # delta + padding under interleaved VPP), concatenated along the
-                # sequence dim.
-                nvtx_range_push(msg="attn_res.pack_payload")
-                hidden_states = attn_res_state.exit_pack(hidden_states)
-                nvtx_range_pop(msg="attn_res.pack_payload")
-
-        # Final layer norm.
-        if self.post_process and self.post_layer_norm:
+        # Final layer norm (absent for the gated-residual variant: the exit contract's group
+        # norm is the last normalization, as in HF Qwen4-Exp).
+        if self.post_process and self.post_layer_norm and not self._gated_residual_exit():
             hidden_states = self.final_norm(hidden_states)
 
         # Ensure that the tensor passed between pipeline parallel stages is
@@ -1270,8 +1105,6 @@ class HybridStack(MegatronModule):
 
         if mhc_multistream is not None:
             return hidden_states, mhc_multistream
-        if mtp_attn_res_sources is not None:
-            return hidden_states, mtp_attn_res_sources
         return hidden_states
 
     def sharded_state_dict(
@@ -1346,7 +1179,7 @@ class HybridStack(MegatronModule):
                 make_sharded_tensors_for_checkpoint(
                     local_state_dict,
                     prefix,
-                    sharded_offsets=sharded_offsets or (),
+                    sharded_offsets=sharded_offsets,
                     tp_group=self.tp_group,
                     dp_cp_group=metadata['dp_cp_group'],
                 )

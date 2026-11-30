@@ -1,14 +1,11 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Optional, Tuple, Union
+from typing import Literal, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor
-
-if TYPE_CHECKING:
-    from megatron.core.context_parallel_layout import ThdCpRoute
 
 
 @dataclass
@@ -19,10 +16,6 @@ class PackedSeqParams:
     ``local_cp_size`` and ``tp_cp_group`` are MCore-only fields and must be filtered
     before forwarding arguments to Transformer Engine. Runtime CP includes a real
     singleton group; ``local_cp_size`` requires a matching ``cp_group``.
-
-    ``cp_partition_route`` is a per-microbatch THD CP layout conversion route.
-    Metadata annotation helpers update the current partition mode in-place while
-    preserving the route identity.
     """
 
     qkv_format: str = None
@@ -37,18 +30,17 @@ class PackedSeqParams:
     # including a singleton group when CP is disabled for this microbatch.
     local_cp_size: int | None = None
     cp_group: dist.ProcessGroup | None = None
-    # TE represents CP-off as cp_group=None, while layout/RoPE helpers still need
-    # the actual singleton group when the build-time CP group is larger.
-    cp_singleton_group: Optional[dist.ProcessGroup] = None
     # TP x CP group matching cp_group; None unless sequence_parallel and TP > 1.
     tp_cp_group: dist.ProcessGroup | None = None
     total_tokens: int | None = None
     seq_idx: Tensor = None
-    pad_between_seqs: Optional[bool] = None
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
     tokens_per_sample: int = None
-    cp_partition_route: Optional["ThdCpRoute"] = None
+    pad_between_seqs: bool = None
     cp_scatter_cache: object = None
+    # Bool [b, local tokens], True at slots added by THD padding (pad_sequence_for_thd). Token
+    # aggregates that have no other mask for those slots (the QSA indexer loss, the Engram
+    # fixed-capacity lookup) exclude them.
+    padding_mask: Optional[Tensor] = None
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
@@ -96,22 +88,15 @@ class PackedSeqParams:
 def resolve_cp_group(
     static_cp_group: dist.ProcessGroup | None, packed_seq_params: PackedSeqParams | None = None
 ) -> dist.ProcessGroup | None:
-    """Resolve the runtime CP group without mutating packed metadata."""
+    """Resolve and validate the context-parallel group for this microbatch."""
     if packed_seq_params is not None and packed_seq_params.local_cp_size is not None:
-        runtime_group = packed_seq_params.cp_group
-        # Compatibility for the previous dev CP-off metadata representation.
-        # Main's TE adapter now translates the singleton to None only inside TE.
-        if runtime_group is None and packed_seq_params.local_cp_size == 1:
-            runtime_group = packed_seq_params.cp_singleton_group
         assert (
-            runtime_group is not None
+            packed_seq_params.cp_group is not None
         ), "packed_seq_params.cp_group must be set when local_cp_size is provided"
-        assert runtime_group.size() == packed_seq_params.local_cp_size, (
+        assert packed_seq_params.cp_group.size() == packed_seq_params.local_cp_size, (
             "packed_seq_params.cp_group size must match local_cp_size: "
-            f"{runtime_group.size()} != {packed_seq_params.local_cp_size}"
+            f"{packed_seq_params.cp_group.size()} != {packed_seq_params.local_cp_size}"
         )
-        return runtime_group
-    if packed_seq_params is not None and packed_seq_params.cp_group is not None:
         return packed_seq_params.cp_group
     return static_cp_group
 
@@ -181,8 +166,8 @@ def _pad_cu_seqlens(cu_seqlens: Optional[Tensor], target_entries: int) -> Option
         return None
     actual_entries = cu_seqlens.shape[0]
     assert actual_entries <= target_entries, (
-        f"Actual num_seqs ({actual_entries - 1}) exceeds thd_max_packed_sequences "
-        f"({target_entries - 1}). Increase --thd-max-packed-sequences, decrease "
+        f"Actual num_seqs ({actual_entries - 1}) exceeds cuda_graph_thd_max_packed_sequences "
+        f"({target_entries - 1}). Increase --cuda-graph-thd-max-packed-sequences, decrease "
         f"--max-seqlen-per-dp-cp-rank, or filter shorter samples upstream so "
         f"the packing scheduler stops earlier."
     )
@@ -277,7 +262,7 @@ def _round_up_to_alignment(value: int, alignment: int) -> int:
 def get_thd_padding_kwargs(
     pad_packed_seq_alignment: Union[int, Literal["max"]],
     max_seqlen_per_dp_cp_rank: Optional[int],
-    thd_max_packed_sequences: Optional[int],
+    cuda_graph_thd_max_packed_sequences: Optional[int],
     cuda_graph_static: bool,
 ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
     """Resolve ``pad_sequence_for_thd`` kwargs from the training config.
@@ -287,17 +272,17 @@ def get_thd_padding_kwargs(
     - ``max`` pads token-like tensors to ``max_seqlen_per_dp_cp_rank``;
     - a positive value pads token-like tensors to a multiple of that value.
 
-    When ``thd_max_packed_sequences`` is set, cu_seqlens tensors are padded to
-    ``thd_max_packed_sequences + 1`` entries in both eager and CUDA Graph modes.
+    When ``cuda_graph_thd_max_packed_sequences`` is set, cu_seqlens tensors are padded to
+    ``cuda_graph_thd_max_packed_sequences + 1`` entries in both eager and CUDA Graph modes.
     Leaving it unset preserves dynamic sequence metadata in eager mode.
     """
     if cuda_graph_static:
-        return None, int(max_seqlen_per_dp_cp_rank), thd_max_packed_sequences
+        return None, int(max_seqlen_per_dp_cp_rank), cuda_graph_thd_max_packed_sequences
 
     if pad_packed_seq_alignment == "max":
-        return None, int(max_seqlen_per_dp_cp_rank), thd_max_packed_sequences
+        return None, int(max_seqlen_per_dp_cp_rank), cuda_graph_thd_max_packed_sequences
 
-    return int(pad_packed_seq_alignment), None, thd_max_packed_sequences
+    return int(pad_packed_seq_alignment), None, cuda_graph_thd_max_packed_sequences
 
 
 def resolve_thd_tail_padding_policy(config) -> Literal["append_dummy_seq", "extend_last"]:
@@ -320,7 +305,7 @@ def extend_thd_padding_before_cp_slice(
     alignment: Optional[int],
     target_len: Optional[int],
     cp_size: int,
-    cp_partition_mode: str,
+    cp_layout: str = "zigzag",
 ) -> Tuple[Tensor, Union[int, Tensor], int]:
     """Extend the global THD physical endpoint for non-dummy tail padding.
 
@@ -335,7 +320,7 @@ def extend_thd_padding_before_cp_slice(
             ``target_len`` is not given.
         target_len: CP-local padding target.
         cp_size: Context-parallel world size.
-        cp_partition_mode: ``zigzag`` or ``contiguous``.
+        cp_layout: ``zigzag`` or ``contiguous`` attention CP layout.
 
     Returns:
         The (possibly extended) ``cu_seqlens_padded``, the updated
@@ -355,7 +340,7 @@ def extend_thd_padding_before_cp_slice(
         f"Packed THD length ({global_actual_len}) exceeds global padding target "
         f"({global_target_len})."
     )
-    if cp_size > 1 and cp_partition_mode == "zigzag":
+    if cp_size > 1 and cp_layout == "zigzag":
         assert global_target_len % (2 * cp_size) == 0, (
             f"Zigzag THD padding target ({global_target_len}) must be "
             f"divisible by 2 * context_parallel_size ({2 * cp_size})."
@@ -672,7 +657,8 @@ def pad_sequence_for_thd(
         cp_size, _ = _resolve_thd_cp_geometry(
             packed_seq_params, cp_group=cp_group, cp_size=cp_size, cp_rank=cp_rank
         )
-        if cp_size > 1 and packed_seq_params.cp_partition_mode == "zigzag":
+        # Packed THD with context parallelism uses TE's zigzag partitioning.
+        if cp_size > 1:
             assert dummy_seq_len % (2 * cp_size) == 0, (
                 f"THD dummy padding length ({dummy_seq_len}) must be divisible by "
                 f"2 * context_parallel_size ({2 * cp_size}) for zigzag partitioning. "
@@ -768,9 +754,6 @@ def pad_sequence_for_thd(
         ),
         local_cp_size=packed_seq_params.local_cp_size,
         cp_group=packed_seq_params.cp_group,
-        cp_singleton_group=packed_seq_params.cp_singleton_group,
-        tp_cp_group=packed_seq_params.tp_cp_group,
-        cp_partition_mode=packed_seq_params.cp_partition_mode,
         total_tokens=local_target_len if target_cu_entries is None else None,
         pad_between_seqs=(
             # CUDA Graph capture bakes this Python branch into the captured
@@ -794,5 +777,6 @@ def pad_sequence_for_thd(
         padding_mask = tail_padding_mask
     else:
         padding_mask = _pad_padding_mask(padding_mask, local_target_len) | tail_padding_mask
+    padded_params.padding_mask = padding_mask
 
     return tokens, labels, loss_mask, position_ids, padded_params, padding_mask

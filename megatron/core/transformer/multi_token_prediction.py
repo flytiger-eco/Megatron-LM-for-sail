@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
 from __future__ import annotations
 
 import inspect
@@ -20,8 +20,6 @@ from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
-from megatron.core.fusions.fused_mtp_prefix import mtp_e2e_prefix_objective
-from megatron.core.fusions.fused_mtp_tv import vocab_parallel_tv_distance
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
@@ -42,7 +40,6 @@ from megatron.core.tensor_parallel.inference_layers import (
     inference_all_gather_from_tensor_model_parallel_region,
     is_inference_column_parallel_linear,
 )
-from megatron.core.transformer.attention_residual import AttentionResidual
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.hyper_connection import learned_output_contract
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
@@ -57,8 +54,7 @@ from megatron.core.utils import (
     is_torch_min_version,
     make_tp_sharded_tensor_for_checkpoint,
     make_viewless_tensor,
-    nvtx_range_pop,
-    nvtx_range_push,
+    nvtx_decorator,
 )
 
 if TYPE_CHECKING:
@@ -77,415 +73,6 @@ SUPPORTED_ATTN_MASK = [
     AttnMaskType.no_mask,
     AttnMaskType.padding_causal,
 ]
-
-
-_MTP_SEQUENCE_FIELD_FILL_VALUES = {
-    "input_ids": 0,
-    "position_ids": 0,
-    "labels": 0,
-    "loss_mask": 0,
-    "padding_mask": True,
-    "mtp_input_mask": False,
-}
-
-
-class MTPSequenceRollHalos:
-    """Base type for layout-specific successor rows prepared before MTP.
-
-    Halo storage is owned by the corresponding roll context and never travels through
-    the model's public forward signature. Concrete layouts can choose how to acquire
-    and represent their successor rows without changing GPT, Hybrid, or MTP layers.
-    """
-
-
-@dataclass(frozen=True)
-class ContiguousPackedCPRollHalos(MTPSequenceRollHalos):
-    """Compact successor rows prefetched across contiguous CP ranks.
-
-    Each tensor stores only a small right halo, never a view of the full packed
-    microbatch. Offset zero is the immediate successor of this CP rank's local
-    final row; offset d is used by the d-th repeated left roll. Values that cross
-    a physical packed-sequence boundary are replaced with the field's normal
-    boundary fill value once, before MTP starts.
-
-    The explicit optional fields keep this dataclass friendly to CUDA-graph input
-    traversal and make the supported payload contract visible. A pipeline stage
-    may omit fields it does not own.
-
-    Attributes:
-        input_ids: Successor token IDs (the data batch calls this field 'tokens').
-        position_ids: Successor learned-absolute position IDs.
-        labels: Successor SFT labels.
-        loss_mask: Successor loss-mask values.
-        padding_mask: Successor padding flags, with True marking padding.
-    """
-
-    input_ids: Optional[Tensor] = None
-    position_ids: Optional[Tensor] = None
-    labels: Optional[Tensor] = None
-    loss_mask: Optional[Tensor] = None
-    padding_mask: Optional[Tensor] = None
-    mtp_input_mask: Optional[Tensor] = None
-
-    def __post_init__(self):
-        present_halos = [
-            halo
-            for halo in (
-                self.input_ids,
-                self.position_ids,
-                self.labels,
-                self.loss_mask,
-                self.padding_mask,
-                self.mtp_input_mask,
-            )
-            if halo is not None
-        ]
-        if not present_halos:
-            raise ValueError("A contiguous packed-CP halo payload must contain at least one field.")
-        widths = {halo.size(-1) for halo in present_halos}
-        if len(widths) != 1:
-            raise ValueError("All contiguous packed-CP halo fields must have the same width.")
-
-    @property
-    def width(self) -> int:
-        """Return the number of prefetched successor rows."""
-        for halo in (
-            self.input_ids,
-            self.position_ids,
-            self.labels,
-            self.loss_mask,
-            self.padding_mask,
-            self.mtp_input_mask,
-        ):
-            if halo is not None:
-                return halo.size(-1)
-        raise AssertionError("ContiguousPackedCPRollHalos requires at least one field.")
-
-    def get(self, sequence_field: str) -> Optional[Tensor]:
-        """Return the halo for a canonical MTP sequence field."""
-        if sequence_field not in {
-            "input_ids",
-            "position_ids",
-            "labels",
-            "loss_mask",
-            "padding_mask",
-            "mtp_input_mask",
-        }:
-            raise ValueError(f"Unsupported MTP sequence halo field: {sequence_field}.")
-        return getattr(self, sequence_field)
-
-
-class MTPSequenceRollContext:
-    """Base type for layout-specific state shared by MTP sequence rolls.
-
-    The public MTP call chain passes this marker without knowing the physical
-    sequence layout. A roll dispatcher inspects the concrete subtype and extracts
-    the plan and optional prefetched payload needed by that layout. Future layouts
-    can add a subtype without adding another layout-specific argument to GPT,
-    Hybrid, or MTP layers.
-    """
-
-    def prefetch_halos(
-        self,
-        width: int,
-        *,
-        input_ids: Tensor | None = None,
-        position_ids: Tensor | None = None,
-        labels: Tensor | None = None,
-        loss_mask: Tensor | None = None,
-        padding_mask: Tensor | None = None,
-        mtp_input_mask: Tensor | None = None,
-    ) -> MTPSequenceRollContext:
-        """Return a context with successor rows prepared for repeated MTP rolls.
-
-        Layout-specific contexts implement the communication and boundary rules.
-        Keeping this operation on the context lets model entry points remain layout
-        neutral while a future zigzag implementation can use a different strategy.
-        Optional fields that are not consumed on this pipeline stage can be omitted.
-
-        Args:
-            width: Number of successor rows required by repeated MTP rolls.
-            input_ids: Local token IDs used by MTP embedding or RL label derivation.
-            position_ids: Local learned-absolute position IDs, when rolled by MTP.
-            labels: Local SFT labels consumed by MTP loss.
-            loss_mask: Local MTP loss mask.
-            padding_mask: Local padding flags rolled by MTP embedding.
-            mtp_input_mask: Local validity of the token embeddings used for conditioning.
-
-        Returns:
-            A context containing the prepared layout-specific halo payload.
-        """
-        raise NotImplementedError(f"{type(self).__name__} does not support halo prefetch.")
-
-
-@dataclass(frozen=True)
-class ContiguousPackedSeqRollPlan:
-    """Per-microbatch metadata for one-token contiguous-CP packed-sequence rolls.
-
-    A one-token left roll is local except at the end of a CP shard, where the
-    replacement value may be the first element owned by the next CP rank. Packed
-    sequences add another constraint: positions at a physical packed-sequence
-    boundary must receive a field-specific fill value instead of a value from the
-    following sequence.
-
-    The CP neighbors and boundary mask depend only on the physical packed layout,
-    not on tensor dtype or payload. One context can therefore reuse this plan for
-    input IDs, learned-absolute position IDs, padding masks, labels, and loss masks
-    throughout a microbatch. When prefetched halos are present, the neighbor ranks
-    remain recorded for validation and fallback but no rolling P2P is issued.
-
-    Reuse is valid only for tensors on the recorded device, with the recorded local
-    sequence length, using the recorded CP group. Do not cache a plan across
-    microbatches unless those layout invariants are guaranteed to remain unchanged.
-
-    Attributes:
-        invalid_next: One-dimensional boolean mask over the local sequence axis.
-            True means that the corresponding global position has no immediate
-            physical successor in the same packed sequence. Repeated local rolls
-            propagate fills at internal boundaries; prefetched tail halos are
-            separately sanitized for every prediction depth.
-        sequence_length: Length of the local contiguous CP shard.
-        device: Device on which the boundary mask and compatible payload tensors
-            reside.
-        cp_group: Effective CP process group for this microbatch. This may be the
-            dynamic group injected into PackedSeqParams rather than the model's
-            statically configured CP group.
-        recv_rank: Global rank of the next contiguous CP shard, used by the P2P
-            fallback when no prefetched halo is supplied. None on the last CP rank.
-        send_rank: Global rank of the previous contiguous CP shard, used by the P2P
-            fallback. None on the first CP rank.
-        has_sequences: Whether de-duplicated cumulative sequence lengths describe at
-            least one physical packed sequence.
-        right_halo_valid_count: Number of successor rows after the local final row
-            that remain in the same physical packed sequence. This device scalar
-            sanitizes an arbitrary small halo width without rebuilding packed
-            metadata.
-    """
-
-    invalid_next: Tensor
-    sequence_length: int
-    device: torch.device
-    cp_group: torch.distributed.ProcessGroup
-    recv_rank: Optional[int]
-    send_rank: Optional[int]
-    has_sequences: bool
-    right_halo_valid_count: Tensor
-
-
-@dataclass(frozen=True)
-class ContiguousPackedCPRollContext(MTPSequenceRollContext):
-    """State reused by all contiguous packed-CP rolls in one microbatch.
-
-    Attributes:
-        plan: Boundary and CP-neighbor metadata shared by every field and depth.
-        halos: Optional compact successor rows prefetched immediately before MTP.
-            None retains grouped P2P as a correctness fallback for direct callers.
-    """
-
-    plan: ContiguousPackedSeqRollPlan
-    halos: Optional[ContiguousPackedCPRollHalos] = None
-
-    def prefetch_halos(
-        self,
-        width: int,
-        *,
-        input_ids: Tensor | None = None,
-        position_ids: Tensor | None = None,
-        labels: Tensor | None = None,
-        loss_mask: Tensor | None = None,
-        padding_mask: Tensor | None = None,
-        mtp_input_mask: Tensor | None = None,
-    ) -> MTPSequenceRollContext:
-        """Prefetch contiguous-CP successor rows in one grouped P2P operation.
-
-        The returned context is immutable and shares this context's roll plan. The
-        payload contains only width rows per present field, so it does not retain or
-        copy a full packed microbatch. Missing optional fields keep their later
-        grouped roll calls on the communication fallback.
-
-        Args:
-            width: Number of successor rows required by repeated MTP rolls.
-            input_ids: Local token IDs used by MTP embedding or RL label derivation.
-            position_ids: Local learned-absolute position IDs, when rolled by MTP.
-            labels: Local SFT labels consumed by MTP loss.
-            loss_mask: Local MTP loss mask.
-            padding_mask: Local padding flags rolled by MTP embedding.
-            mtp_input_mask: Local validity of the token embeddings used for conditioning.
-
-        Returns:
-            A new context with compact halos, or this context when prefetch is not
-            applicable to the local shard or no fields are present.
-        """
-        if self.halos is not None:
-            raise ValueError("Contiguous packed-CP halos have already been prefetched.")
-        if width <= 0:
-            raise ValueError("Contiguous packed-CP halo width must be positive.")
-        if width > self.plan.sequence_length:
-            # One neighbor exchange cannot supply rows spanning multiple CP shards.
-            # Keep the established per-roll grouped P2P path for these tiny shards.
-            return self
-
-        tensors_by_field = {
-            "input_ids": input_ids,
-            "position_ids": position_ids,
-            "labels": labels,
-            "loss_mask": loss_mask,
-            "padding_mask": padding_mask,
-            "mtp_input_mask": mtp_input_mask.bool() if mtp_input_mask is not None else None,
-        }
-        sequence_fields = []
-        present_tensors: List[Tensor] = []
-        for field, tensor in tensors_by_field.items():
-            if tensor is not None:
-                sequence_fields.append(field)
-                present_tensors.append(tensor)
-        if not sequence_fields:
-            return self
-
-        return ContiguousPackedCPRollContext(
-            plan=self.plan,
-            halos=_prefetch_contiguous_packed_cp_roll_halos(
-                tensors=present_tensors,
-                sequence_fields=sequence_fields,
-                fill_values=[_MTP_SEQUENCE_FIELD_FILL_VALUES[field] for field in sequence_fields],
-                width=width,
-                plan=self.plan,
-            ),
-        )
-
-
-def _get_packed_roll_cu_seqlens(packed_seq_params: PackedSeqParams) -> Tensor:
-    """Return the physical packed-sequence boundaries used by MTP rolling."""
-    cu_seqlens = (
-        packed_seq_params.cu_seqlens_q_padded
-        if getattr(packed_seq_params, 'cu_seqlens_q_padded', None) is not None
-        else packed_seq_params.cu_seqlens_q
-    )
-    assert cu_seqlens is not None, "Packed sequence parameters must provide cu_seqlens_q."
-    return cu_seqlens
-
-
-def _get_packed_seq_end_indices(
-    cu_seqlens: Tensor, device: torch.device, sequence_length: int
-) -> Tensor:
-    """Return the ends of explicit packed sequences and any implicit tail.
-
-    PackedSeqParams permits the physical tensor to be longer than the final
-    cumulative sequence length. In that case, the remaining buffer is an
-    implicit tail sequence whose final element must also be filled after the
-    full-buffer roll. Duplicate end indices are safe because index_fill_ is
-    idempotent.
-    """
-    sequence_end_indices = cu_seqlens[1:].to(device=device, dtype=torch.long) - 1
-    if sequence_length == 0:
-        return sequence_end_indices.new_empty((0,))
-    implicit_tail_end = sequence_end_indices.new_full((1,), sequence_length - 1)
-    return torch.cat((sequence_end_indices, implicit_tail_end))
-
-
-def _build_contiguous_packed_seq_roll_plan(
-    tensor: Tensor, dims: int, cu_seqlens: Tensor, cp_group: torch.distributed.ProcessGroup
-) -> ContiguousPackedSeqRollPlan:
-    """Build reusable boundary and neighbor metadata for a contiguous-CP shard."""
-    assert (
-        dims == -1 or dims == tensor.dim() - 1
-    ), "Packed sequence roll only supports the last dimension."
-
-    local_seq_len = tensor.size(dims)
-    cp_size = cp_group.size()
-    local_rank = torch.distributed.get_rank(group=cp_group)
-    global_ranks = torch.distributed.get_process_group_ranks(group=cp_group)
-
-    cu = cu_seqlens.to(device=tensor.device, dtype=torch.long)
-    if cu.numel() > 1:
-        # Static packed metadata can repeat its final boundary to pad the number
-        # of cu_seqlens entries. Remove duplicates before assigning positions to
-        # packed intervals so every retained interval has a nonzero length.
-        nonduplicate_boundaries = torch.ones(cu.numel(), device=cu.device, dtype=torch.bool)
-        nonduplicate_boundaries[1:] = cu[1:] != cu[:-1]
-        cu = cu[nonduplicate_boundaries]
-
-    has_sequences = cu.numel() > 1
-    if local_seq_len == 0 or not has_sequences:
-        invalid_next = torch.ones(local_seq_len, device=tensor.device, dtype=torch.bool)
-        right_halo_valid_count = torch.zeros((), device=tensor.device, dtype=cu.dtype)
-    else:
-        global_start = local_rank * local_seq_len
-        global_positions = global_start + torch.arange(
-            local_seq_len, device=tensor.device, dtype=cu.dtype
-        )
-        seq_idx = torch.bucketize(global_positions, cu[1:], right=True).clamp(max=cu.numel() - 2)
-        seq_ends = cu[1:][seq_idx]
-        # This deliberately stays true at the local shard's final position when
-        # the same packed sequence continues on the next CP rank. A prefetched
-        # halo or grouped P2P supplies that successor; only physical ends are masked.
-        valid_next = (global_positions < cu[-1]) & (global_positions + 1 < seq_ends)
-        invalid_next = ~valid_next
-
-        # Successor rows are valid only until the physical sequence containing
-        # this shard's final row ends. Keeping the count as a device scalar avoids
-        # a host synchronization and lets halo preparation build any small width.
-        local_tail = global_positions[-1]
-        right_halo_valid_count = torch.where(
-            local_tail < cu[-1],
-            (seq_ends[-1] - local_tail - 1).clamp_min(0),
-            torch.zeros((), device=tensor.device, dtype=cu.dtype),
-        )
-
-    # A left roll receives from the next contiguous shard and sends the first
-    # local element to the previous shard. Store global ranks because PyTorch's
-    # P2P API interprets peer ranks globally even when a process group is passed.
-    return ContiguousPackedSeqRollPlan(
-        invalid_next=invalid_next,
-        sequence_length=local_seq_len,
-        device=tensor.device,
-        cp_group=cp_group,
-        recv_rank=global_ranks[local_rank + 1] if local_rank < cp_size - 1 else None,
-        send_rank=global_ranks[local_rank - 1] if local_rank > 0 else None,
-        has_sequences=has_sequences,
-        right_halo_valid_count=right_halo_valid_count,
-    )
-
-
-def prepare_mtp_sequence_roll_context(
-    tensor: Tensor | None,
-    cp_group: torch.distributed.ProcessGroup | None,
-    packed_seq_params: PackedSeqParams | None,
-    dims: int = -1,
-) -> MTPSequenceRollContext | None:
-    """Prepare layout-specific state shared by MTP rolls in one microbatch.
-
-    The public boundary is layout neutral. Contiguous packed CP is currently the
-    only backend with prepared state; CP1, zigzag CP, unpacked layouts, and missing
-    tensors return None and retain their established roll paths. The returned
-    context can prefetch layout-specific halos immediately before MTP without
-    modifying PackedSeqParams or the model's public forward inputs.
-
-    Args:
-        tensor: Reference payload that establishes local sequence length and device.
-        cp_group: Effective context-parallel process group for the microbatch.
-        packed_seq_params: Physical packed-sequence layout metadata.
-        dims: Sequence dimension; packed rolling supports only the final dimension.
-
-    Returns:
-        A layout-specific roll context, or None when no prepared state is needed.
-    """
-    needs_no_context = (
-        tensor is None or packed_seq_params is None or cp_group is None or cp_group.size() <= 1
-    )
-    if needs_no_context:
-        return None
-
-    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
-    if cp_partition_mode != 'contiguous':
-        return None
-
-    return ContiguousPackedCPRollContext(
-        plan=_build_contiguous_packed_seq_roll_plan(
-            tensor, dims, _get_packed_roll_cu_seqlens(packed_seq_params), cp_group
-        )
-    )
-
 
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 
@@ -686,198 +273,66 @@ def _exchange_cp_roll_boundaries(first_boundary, second_boundary, cp_group):
 
 
 def roll_tensor(
-    tensor=None,
+    tensor,
     shifts=-1,
     dims=-1,
     cp_group=None,
     packed_seq_params=None,
     return_sum=True,
-    cp_layout: CPLayout | None = None,
+    cp_layout: CPLayout = "zigzag",
     fill_value=0,
-    *,
-    tensors=None,
-    fill_values=None,
-    roll_context=None,
-    sequence_fields=None,
-    roll_depth=0,
 ):
-    """Roll one Tensor (returning tensor/sum) or a grouped list of sequence fields.
-
-    Tensor callers retain the main API, including None and optional reductions.
-    Grouped callers retain shared metadata, per-field fills and prefetched halos.
-    Packed first-axis tensors are moved into the grouped dispatcher's sequence frame.
+    """Roll a tensor along the sequence dimension, exchanging CP boundary tokens when needed.
 
     Packed rolls respect document boundaries. With zigzag CP > 1, each physical document
     length must be divisible by twice the CP size so every rank receives two equal chunks.
-    Slots after the final physical document roll as a separate trailing segment, with its
-    last slot set to the fill value. The contiguous layout honors fill_value.
+    In the zigzag path, slots after the final physical document roll as a separate trailing
+    segment, with its last slot zeroed. The contiguous layout honors fill_value.
 
     Args:
-        tensor (Tensor | List[Tensor]): The tensor or grouped fields to roll. If None,
-            returns (None, None).
+        tensor (Tensor): The input tensor to roll. If None, returns (None, None).
         shifts (int): The shift of the tensor (typically -1 for MTP).
         dims (int): The dimension to roll (typically -1 for sequence dimension).
         cp_group (ProcessGroup): The context parallelism process group. None or size 1
             uses a local roll.
         packed_seq_params (PackedSeqParams): Logical and optional physical document
             boundaries for packed sequences.
-        return_sum (bool): Whether a single-Tensor call also returns the rolled tensor sum.
-            Defaults to True.
-        cp_layout (CPLayout | None): "contiguous" selects contiguous CP shards and requires
-            shifts=-1; other values retain the zigzag rolling paths.
+        return_sum (bool): Whether to calculate and return the rolled tensor sum.
+                           Defaults to True.
+        cp_layout (CPLayout): "contiguous" selects contiguous CP shards and requires
+                              shifts=-1; "zigzag" retains the legacy rolling paths.
         fill_value: Value used outside the same real document in the contiguous path.
-            Other layouts require the default zero fill.
-        tensors (List[Tensor]): Keyword alias for grouped fields; exclusive with tensor.
-        fill_values (List): Optional per-field fill values for grouped fields.
-        roll_context (MTPSequenceRollContext): Optional layout state for this microbatch.
-        sequence_fields (List[str]): Canonical field names that identify prefetched halos.
-        roll_depth (int): Zero-based repeated-roll depth for prefetched halos.
-
+                    Other layouts require the default zero fill.
     Returns:
-        tuple | list: (rolled_tensor, sum_of_rolled_tensor) for a single Tensor, where the
-        sum is None when disabled; otherwise the rolled fields in input order.
+        tuple: (rolled_tensor, sum_of_rolled_tensor). The sum is None when disabled.
     """
-    if tensors is not None:
-        if tensor is not None:
-            raise ValueError("Pass either tensor or tensors, not both.")
-        tensor = tensors
     if tensor is None:
         return None, None
-    single = isinstance(tensor, Tensor)
-    fields = [tensor] if single else list(tensor)
-    if not fields:
-        return []
+
     if cp_layout == "contiguous":
         if shifts != -1:
             raise ValueError("Contiguous CP roll supports shifts=-1.")
-        fills = fill_values if fill_values is not None else [fill_value] * len(fields)
-        if len(fills) != len(fields):
-            raise ValueError("Each token field needs one fill value.")
-        if not single and dims == -1 and not any(field.requires_grad for field in fields):
-            return list(roll_contiguous_fields(fields, cp_group, packed_seq_params, fills))
-        rolled = [
-            roll_contiguous(field, dims, cp_group, packed_seq_params, fill)
-            for field, fill in zip(fields, fills)
-        ]
-        if single:
-            return rolled[0], rolled[0].sum() if return_sum else None
-        return rolled
+        result = roll_contiguous(tensor, dims, cp_group, packed_seq_params, fill_value)
+        return result, result.sum() if return_sum else None
+
     if fill_value != 0:
         raise ValueError("roll_tensor honors fill_value only with cp_layout='contiguous'.")
-    sequence_dim = dims if dims >= 0 else fields[0].dim() + dims
-    moved = packed_seq_params is not None and sequence_dim != fields[0].dim() - 1
-    if moved:
-        assert sequence_dim == 0, "Packed sequence roll supports the first or last dimension."
-        fields = [field.movedim(dims, -1) for field in fields]
-    rolled = _roll_tensor_fields(
-        fields,
-        shifts=shifts,
-        dims=-1 if moved else dims,
-        cp_group=cp_group,
-        packed_seq_params=packed_seq_params,
-        fill_values=fill_values,
-        roll_context=roll_context,
-        sequence_fields=sequence_fields,
-        roll_depth=roll_depth,
-    )
-    if moved:
-        rolled = [field.movedim(-1, dims) for field in rolled]
-    if single:
-        return rolled[0], rolled[0].sum() if return_sum else None
-    return rolled
 
+    # Handle packed sequences cases
+    if packed_seq_params is not None:
+        return _roll_tensor_packed_seq(
+            tensor, shifts, dims, packed_seq_params, cp_group, return_sum=return_sum
+        )
 
-def _roll_tensor_fields(
-    tensors: List[Tensor],
-    shifts: int = -1,
-    dims: int = -1,
-    cp_group: torch.distributed.ProcessGroup | None = None,
-    packed_seq_params: PackedSeqParams | None = None,
-    fill_values: List[Union[bool, int, float]] | None = None,
-    roll_context: MTPSequenceRollContext | None = None,
-    sequence_fields: List[str] | None = None,
-    roll_depth: int = 0,
-) -> List[Tensor]:
-    """Roll one or more MTP tensor fields along the sequence dimension.
-
-    All tensors in one call share the same physical sequence layout. Grouping them
-    allows contiguous packed CP to share metadata and use one P2P batch. When a
-    contiguous context owns prefetched halos, the same dispatcher replaces each
-    local tail from the requested field/depth and issues no rolling P2P.
-
-    Args:
-        tensors: Tensor fields to roll together.
-        shifts: Shift along the sequence dimension.
-        dims: Sequence dimension.
-        cp_group: Effective context-parallel process group.
-        packed_seq_params: Packed-sequence layout metadata, when applicable.
-        fill_values: Per-field values written at physical sequence boundaries.
-        roll_context: Layout-specific state prepared for this microbatch. None
-            retains the regular dispatcher and communication fallback.
-        sequence_fields: Canonical source fields corresponding to tensors. These
-            identify prefetched halo payloads and are required only when the
-            context contains halos.
-        roll_depth: Zero-based repeated-roll depth. Depth zero consumes the
-            immediate successor; depth d consumes halo offset d.
-
-    Returns:
-        Rolled tensors in the same order as tensors.
-
-    Raises:
-        ValueError: If field counts, depth, or roll-context arguments are inconsistent.
-    """
-    if not tensors:
-        return []
-    if roll_depth < 0:
-        raise ValueError("roll_depth must be non-negative.")
-    if fill_values is None:
-        fill_values = [0] * len(tensors)
-    if len(tensors) != len(fill_values):
-        raise ValueError("Each tensor must have a corresponding roll fill value.")
-    if sequence_fields is not None and len(tensors) != len(sequence_fields):
-        raise ValueError("Each tensor must have a corresponding canonical sequence field.")
-
-    if packed_seq_params is None:
-        if roll_context is not None:
-            raise ValueError("A prepared sequence-roll context requires packed parameters.")
-        return _roll_tensors_unpacked(tensors, shifts, dims, cp_group, fill_values)
-
-    return _roll_tensors_packed_seq(
-        tensors,
-        shifts,
-        dims,
-        packed_seq_params,
-        cp_group,
-        fill_values,
-        roll_context,
-        sequence_fields,
-        roll_depth,
-    )
-
-
-def _roll_tensors_unpacked(
-    tensors: List[Tensor],
-    shifts: int,
-    dims: int,
-    cp_group: Optional[torch.distributed.ProcessGroup],
-    fill_values: List[Union[bool, int, float]],
-) -> List[Tensor]:
-    """Roll unpacked tensors for CP1 or the standard zigzag CP layout."""
+    # Standard rolling behavior when CP is not enabled (cp_group is None or size=1)
     if cp_group is None or cp_group.size() == 1:
-        rolled_tensors = [torch.roll(tensor, shifts=shifts, dims=dims) for tensor in tensors]
-        for rolled_tensor, fill_value in zip(rolled_tensors, fill_values):
-            rolled_tensor.select(dims, shifts).fill_(fill_value)
-        return rolled_tensors
+        rolled_tensor = torch.roll(tensor, shifts=shifts, dims=dims)
+        rolled_tensor.select(dims, shifts).fill_(0)
+        rolled_sum = rolled_tensor.sum() if return_sum else None
+        return rolled_tensor, rolled_sum
 
-    return [
-        _roll_tensor_unpacked_zigzag_cp(tensor, shifts, dims, cp_group, fill_value=fill_value)
-        for tensor, fill_value in zip(tensors, fill_values)
-    ]
-
-
-def _roll_tensor_unpacked_zigzag_cp(tensor, shifts, dims, cp_group, fill_value=0):
-    """Roll one unpacked tensor in the standard two-chunk zigzag CP layout."""
-    # This matches the batch splitting logic in get_batch_on_this_cp_rank().
+    # CP-enabled rolling: Split tensor into chunks and handle boundary communication
+    # This matches the batch splitting logic in get_batch_on_this_cp_rank() function
     tensor_list = tensor.chunk(2, dim=dims)
     rolled_tensor_list = []
     for i in range(len(tensor_list)):
@@ -888,9 +343,6 @@ def _roll_tensor_unpacked_zigzag_cp(tensor, shifts, dims, cp_group, fill_value=0
         rolled_tensor_list[1].select(dims, shifts),
         cp_group,
     )
-    if fill_value != 0 and torch.distributed.get_rank(group=cp_group) == 0:
-        # Rank 0 holds the global sequence end; the shared exchange zero-fills it.
-        second_received.fill_(fill_value)
 
     # Splicing: Replace boundary elements with received elements from adjacent ranks
     # This ensures proper sequence continuity across CP boundaries
@@ -900,143 +352,56 @@ def _roll_tensor_unpacked_zigzag_cp(tensor, shifts, dims, cp_group, fill_value=0
     # Concatenate the processed chunks back into a single tensor
     rolled_tensor = torch.cat(rolled_tensor_list, dim=dims)
 
-    return rolled_tensor
+    rolled_sum = rolled_tensor.sum() if return_sum else None
+    return rolled_tensor, rolled_sum
 
 
-def _roll_tensors_packed_seq(
-    tensors: List[Tensor],
-    shifts: int,
-    dims: int,
-    packed_seq_params: PackedSeqParams,
-    cp_group: Optional[torch.distributed.ProcessGroup],
-    fill_values: List[Union[bool, int, float]],
-    roll_context: Optional[MTPSequenceRollContext],
-    sequence_fields: Optional[List[str]],
-    roll_depth: int,
-) -> List[Tensor]:
-    """Dispatch packed tensors to CP1, zigzag CP, or contiguous CP rolling."""
-    for tensor in tensors:
-        assert (
-            dims == -1 or dims == tensor.dim() - 1
-        ), "Packed sequence roll only supports the last dimension."
+def _roll_tensor_packed_seq(
+    tensor, shifts, dims, packed_seq_params, cp_group=None, return_sum=True
+):
+    """Roll packed documents one token left, exchanging CP boundary tokens when needed.
+
+    With CP > 1, each physical document length must be divisible by ``2 * cp_size``.
+    Slots after the final physical boundary roll as a separate segment and end in zero.
+    """
+
+    ndim = tensor.dim()
+    sequence_dim = dims if dims >= 0 else ndim + dims
+    assert sequence_dim in (
+        0,
+        ndim - 1,
+    ), f"Packed sequence roll only supports the first or last dimension, got dims={dims}."
+    mask_shape = [1] * ndim
+    mask_shape[sequence_dim] = -1
     assert shifts == -1, "Packed sequence roll only supports a single-token left shift."
-
-    # Prefer padded cumulative seqlens because CP's local THD layout uses the
-    # padded physical boundaries. Unpadded boundaries index the wrong local
-    # chunks when sequence lengths are not already divisible by 2 * cp_size.
-    cu_seqlens = _get_packed_roll_cu_seqlens(packed_seq_params)
+    cu_seqlens = packed_seq_params.cu_seqlens_q
+    assert cu_seqlens is not None, "Packed sequence parameters must provide cu_seqlens_q."
+    physical_cu_seqlens = packed_seq_params.cu_seqlens_q_padded
+    if physical_cu_seqlens is None:
+        physical_cu_seqlens = cu_seqlens
+    physical_cu_seqlens = physical_cu_seqlens.to(device=tensor.device)
 
     cp_size = cp_group.size() if cp_group is not None else 1
-    if cp_size == 1:
-        if roll_context is not None:
-            raise ValueError("A prepared sequence-roll context cannot be used for packed CP1.")
-        reference_tensor = tensors[0]
-        sequence_end_indices = _get_packed_seq_end_indices(
-            cu_seqlens, reference_tensor.device, reference_tensor.size(dims)
-        )
-        for tensor in tensors:
-            if tensor.device != reference_tensor.device:
-                raise ValueError("All packed CP1 tensors must be on the same device.")
-            if tensor.size(dims) != reference_tensor.size(dims):
-                raise ValueError("All packed CP1 tensors must have the same sequence length.")
-        valid_cu_seqlens = packed_seq_params.cu_seqlens_q
-        valid_end_mask = None
-        if (
-            valid_cu_seqlens is not None
-            and valid_cu_seqlens is not cu_seqlens
-            and cu_seqlens.numel() > 1
-        ):
-            # Boundaries may live on the host while the token tensors live on the GPU.
-            device = reference_tensor.device
-            physical_cu_seqlens = cu_seqlens.to(device=device)
-            valid_cu_seqlens = valid_cu_seqlens.to(device=device)
-            positions = torch.arange(
-                reference_tensor.size(dims), device=device, dtype=physical_cu_seqlens.dtype
-            )
-            doc_idx = torch.searchsorted(physical_cu_seqlens, positions, right=True) - 1
-            doc_idx = doc_idx.clamp(min=0, max=physical_cu_seqlens.numel() - 2)
-            valid_lengths = valid_cu_seqlens[1:] - valid_cu_seqlens[:-1]
-            # Static THD metadata can append empty/dummy physical sequences
-            # without adding logical documents. Their valid lengths are zero.
-            extra_sequences = physical_cu_seqlens.numel() - valid_cu_seqlens.numel()
-            if extra_sequences < 0:
-                raise ValueError("Packed physical boundaries must cover every logical sequence.")
-            if extra_sequences:
-                valid_lengths = torch.nn.functional.pad(valid_lengths, (0, extra_sequences))
-            valid_ends = physical_cu_seqlens[:-1] + valid_lengths
-            # Slots after the final physical document roll as a separate trailing
-            # segment; only its last slot, an implicit sequence end, is filled.
-            trailing = positions >= physical_cu_seqlens[-1]
-            valid_end_mask = (positions + 1 >= valid_ends[doc_idx]) & ~trailing
-        rolled = [
-            _roll_tensor_packed_seq_cp1(
-                tensor, shifts, dims, sequence_end_indices, fill_value=fill_value
-            )
-            for tensor, fill_value in zip(tensors, fill_values)
-        ]
-        if valid_end_mask is not None:
-            for result, fill_value in zip(rolled, fill_values):
-                result.masked_fill_(valid_end_mask, fill_value)
-        return rolled
-
-    cp_partition_mode = getattr(packed_seq_params, 'cp_partition_mode', 'zigzag')
-    if cp_partition_mode == 'zigzag':
-        if roll_context is not None:
-            raise ValueError(
-                "A prepared sequence-roll context is not supported for packed zigzag CP."
-            )
-        return [
-            _roll_tensor_packed_seq_zigzag_cp(
-                tensor, shifts, dims, cu_seqlens, cp_group, fill_value=fill_value
-            )
-            for tensor, fill_value in zip(tensors, fill_values)
-        ]
-    if cp_partition_mode == 'contiguous':
-        contiguous_roll_halos = None
-        if roll_context is None:
-            contiguous_roll_plan = _build_contiguous_packed_seq_roll_plan(
-                tensors[0], dims, cu_seqlens, cp_group
-            )
-        elif isinstance(roll_context, ContiguousPackedCPRollContext):
-            contiguous_roll_plan = roll_context.plan
-            contiguous_roll_halos = roll_context.halos
-        else:
-            raise ValueError(
-                "The prepared sequence-roll context does not support contiguous packed CP."
-            )
-        return _roll_tensors_packed_seq_contiguous_cp(
-            tensors,
-            dims,
-            fill_values,
-            contiguous_roll_plan,
-            contiguous_roll_halos,
-            sequence_fields,
-            roll_depth,
-        )
-    raise ValueError(f"Unsupported packed sequence CP partition mode: {cp_partition_mode}")
-
-
-def _roll_tensor_packed_seq_cp1(tensor, shifts, dims, sequence_end_indices, fill_value=0):
-    """Roll one CP1 packed tensor and fill every physical sequence end."""
-    # A full-buffer left roll is equivalent to rolling each packed sequence
-    # independently once the values that crossed sequence boundaries are filled.
     rolled_tensor = torch.roll(tensor, shifts=shifts, dims=dims)
-    rolled_tensor.index_fill_(dims, sequence_end_indices, fill_value)
-    return rolled_tensor
-
-
-def _roll_tensor_packed_seq_zigzag_cp(tensor, shifts, dims, cu_seqlens, cp_group, fill_value=0):
-    """Roll a zigzag-CP THD shard without crossing packed sequence boundaries.
-
-    Each physical document length must be divisible by ``2 * cp_size`` so every rank owns
-    two equal chunks. All documents share one batched boundary exchange. Slots after the
-    final physical boundary roll as a separate segment whose last slot takes fill_value.
-    """
-    cp_size = cp_group.size()
-    sequence_dim = dims if dims >= 0 else tensor.dim() + dims
-    physical_cu_seqlens = cu_seqlens.to(device=tensor.device)
-    rolled_tensor = torch.roll(tensor, shifts=shifts, dims=sequence_dim)
-    rolled_tensor.select(sequence_dim, shifts).fill_(fill_value)
+    rolled_tensor.select(dims, shifts).zero_()
+    if cp_size == 1:
+        cu_seqlens = cu_seqlens.to(device=tensor.device)
+        if cu_seqlens.numel() == 1:
+            return rolled_tensor, rolled_tensor.sum() if return_sum else None
+        # Mask each document's last valid position and physical padding; slots
+        # after the final document roll as a separate trailing segment.
+        positions = torch.arange(
+            tensor.size(sequence_dim), device=tensor.device, dtype=physical_cu_seqlens.dtype
+        )
+        document_ids = torch.searchsorted(physical_cu_seqlens[1:], positions, right=True)
+        # Clamp the lookup for positions beyond the final document.
+        trailing = positions >= physical_cu_seqlens[-1]
+        document_ids.clamp_max_(len(cu_seqlens) - 2)
+        valid_ends = physical_cu_seqlens[:-1] + torch.diff(cu_seqlens)
+        invalid = (positions >= valid_ends.index_select(0, document_ids) - 1) & ~trailing
+        rolled_tensor.masked_fill_(invalid.view(mask_shape), 0)
+        rolled_sum = rolled_tensor.sum() if return_sum else None
+        return rolled_tensor, rolled_sum
 
     # CP attention requires two equal chunks per rank for every physical document.
     aligned = (torch.diff(physical_cu_seqlens) % (2 * cp_size) == 0).all()
@@ -1049,7 +414,7 @@ def _roll_tensor_packed_seq_zigzag_cp(tensor, shifts, dims, cu_seqlens, cp_group
     if not bool(aligned):
         raise ValueError("Packed document lengths must be divisible by twice the CP size")
     if nonempty.numel() == 0:
-        return rolled_tensor
+        return rolled_tensor, rolled_tensor.sum() if return_sum else None
     local_starts = local_boundaries[:-1].index_select(0, nonempty)
     local_ends = local_boundaries[1:].index_select(0, nonempty)
     chunk_lengths = local_lengths.index_select(0, nonempty) // 2
@@ -1061,259 +426,11 @@ def _roll_tensor_packed_seq_zigzag_cp(tensor, shifts, dims, cu_seqlens, cp_group
     first_received, second_received = _exchange_cp_roll_boundaries(
         first_boundary, second_boundary, cp_group
     )
-    if fill_value != 0 and torch.distributed.get_rank(group=cp_group) == 0:
-        # Rank 0 holds every document's global end; the shared exchange zero-fills it.
-        second_received.fill_(fill_value)
 
     rolled_tensor.index_copy_(sequence_dim, first_ends, first_received)
     rolled_tensor.index_copy_(sequence_dim, second_ends, second_received)
-    return rolled_tensor
-
-
-def _prefetch_contiguous_packed_cp_roll_halos(
-    tensors: List[Tensor],
-    sequence_fields: List[str],
-    fill_values: List[Union[bool, int, float]],
-    width: int,
-    plan: ContiguousPackedSeqRollPlan,
-) -> ContiguousPackedCPRollHalos:
-    """Fetch compact right halos for contiguous packed CP in one grouped P2P.
-
-    Each rank sends the first width rows of every requested field to its
-    predecessor and receives the corresponding rows from its successor. Received
-    rows are sanitized once using the physical packed boundary that contains this
-    rank's local final row. Repeated MTP rolls can then consume halo offsets without
-    further communication.
-
-    Args:
-        tensors: Local MTP fields sharing the plan's sequence axis.
-        sequence_fields: Canonical names corresponding to tensors.
-        fill_values: Per-field physical-boundary fill values.
-        width: Number of successor rows required by all MTP prediction depths.
-        plan: Reusable contiguous packed-CP layout and neighbor metadata.
-
-    Returns:
-        Compact, independently allocated successor rows keyed by MTP field.
-
-    Raises:
-        ValueError: If the field metadata is inconsistent with the roll plan.
-    """
-    if width <= 0:
-        raise ValueError("Contiguous packed-CP halo width must be positive.")
-    if len(tensors) != len(sequence_fields) or len(tensors) != len(fill_values):
-        raise ValueError("Each halo tensor must have a canonical field and fill value.")
-    if len(set(sequence_fields)) != len(sequence_fields):
-        raise ValueError("Each contiguous packed-CP halo field may be prefetched only once.")
-    if width > plan.sequence_length:
-        raise ValueError(
-            f"Contiguous packed-CP halo width {width} exceeds local sequence length "
-            f"{plan.sequence_length}."
-        )
-
-    halos: List[Tensor] = []
-    for tensor, sequence_field, fill_value in zip(tensors, sequence_fields, fill_values):
-        if sequence_field not in _MTP_SEQUENCE_FIELD_FILL_VALUES:
-            raise ValueError(f"Unsupported MTP sequence halo field: {sequence_field}.")
-        expected_fill_value = _MTP_SEQUENCE_FIELD_FILL_VALUES[sequence_field]
-        if fill_value != expected_fill_value:
-            raise ValueError(
-                f"Halo field {sequence_field} requires boundary fill value "
-                f"{expected_fill_value!r}, got {fill_value!r}."
-            )
-        if tensor.device != plan.device:
-            raise ValueError("All halo tensors sharing a roll plan must be on the same device.")
-        if tensor.size(-1) != plan.sequence_length:
-            raise ValueError(
-                "All halo tensors sharing a roll plan must have the same sequence length."
-            )
-
-        halo_shape = list(tensor.shape)
-        halo_shape[-1] = width
-        halos.append(tensor.new_full(halo_shape, fill_value))
-
-    # Retain contiguous send slices until every grouped work handle completes.
-    send_buffers: List[Tensor] = []
-    p2p_ops = []
-    if plan.has_sequences and plan.recv_rank is not None:
-        for halo in halos:
-            p2p_ops.append(
-                torch.distributed.P2POp(
-                    torch.distributed.irecv, halo, plan.recv_rank, group=plan.cp_group
-                )
-            )
-    if plan.has_sequences and plan.send_rank is not None:
-        for tensor in tensors:
-            send_buffer = tensor.narrow(-1, 0, width).contiguous()
-            send_buffers.append(send_buffer)
-            p2p_ops.append(
-                torch.distributed.P2POp(
-                    torch.distributed.isend, send_buffer, plan.send_rank, group=plan.cp_group
-                )
-            )
-
-    works = torch.distributed.batch_isend_irecv(p2p_ops) if p2p_ops else []
-    for work in works:
-        work.wait()
-
-    # Offset d is valid only when the local tail and its (d + 1)-th successor
-    # belong to the same physical packed sequence. Broadcasting this small mask
-    # sanitizes every field without retaining the full packed metadata.
-    invalid_halo = (
-        torch.arange(width, device=plan.device, dtype=plan.right_halo_valid_count.dtype)
-        >= plan.right_halo_valid_count
-    )
-    for halo, fill_value in zip(halos, fill_values):
-        halo.masked_fill_(invalid_halo, fill_value)
-
-    halo_by_field = dict(zip(sequence_fields, halos))
-    return ContiguousPackedCPRollHalos(
-        input_ids=halo_by_field.get("input_ids"),
-        position_ids=halo_by_field.get("position_ids"),
-        labels=halo_by_field.get("labels"),
-        loss_mask=halo_by_field.get("loss_mask"),
-        padding_mask=halo_by_field.get("padding_mask"),
-        mtp_input_mask=halo_by_field.get("mtp_input_mask"),
-    )
-
-
-def _roll_tensors_packed_seq_contiguous_cp(
-    tensors: List[Tensor],
-    dims: int,
-    fill_values: List[Union[bool, int, float]],
-    contiguous_roll_plan: ContiguousPackedSeqRollPlan,
-    contiguous_roll_halos: Optional[ContiguousPackedCPRollHalos] = None,
-    sequence_fields: Optional[List[str]] = None,
-    roll_depth: int = 0,
-) -> List[Tensor]:
-    """Roll contiguous packed-CP tensors from halos or one grouped P2P exchange.
-
-    A prefetched halo is used only when every field in this grouped call is present.
-    Otherwise the entire call takes the grouped P2P fallback, keeping all CP ranks
-    on the same communication branch while supporting optional model inputs.
-    """
-    assert len(tensors) == len(fill_values)
-    if not tensors:
-        return []
-
-    for tensor in tensors:
-        assert (
-            dims == -1 or dims == tensor.dim() - 1
-        ), "Packed sequence roll only supports the last dimension."
-        if tensor.size(dims) != contiguous_roll_plan.sequence_length:
-            raise ValueError(
-                "All tensors sharing a packed-sequence roll plan must have the same "
-                "sequence length."
-            )
-        if tensor.device != contiguous_roll_plan.device:
-            raise ValueError(
-                "All tensors sharing a packed-sequence roll plan must be on the same device."
-            )
-
-    if contiguous_roll_plan.sequence_length == 0:
-        return [torch.roll(tensor, shifts=-1, dims=dims) for tensor in tensors]
-
-    if not contiguous_roll_plan.has_sequences:
-        rolled_tensors = [torch.roll(tensor, shifts=-1, dims=dims) for tensor in tensors]
-        for rolled_tensor, fill_value in zip(rolled_tensors, fill_values):
-            rolled_tensor.fill_(fill_value)
-        return rolled_tensors
-
-    halo_tail_values = None
-    if contiguous_roll_halos is not None and sequence_fields is not None:
-        if len(sequence_fields) != len(tensors):
-            raise ValueError("Each rolled tensor must have a canonical sequence field.")
-
-        requested_halos = [contiguous_roll_halos.get(field) for field in sequence_fields]
-        if all(halo is not None for halo in requested_halos):
-            if roll_depth >= contiguous_roll_halos.width:
-                raise ValueError(
-                    f"roll_depth={roll_depth} exceeds the prefetched halo width "
-                    f"{contiguous_roll_halos.width}."
-                )
-
-            halo_tail_values = []
-            for tensor, sequence_field, fill_value, halo in zip(
-                tensors, sequence_fields, fill_values, requested_halos
-            ):
-                assert halo is not None
-                expected_fill_value = _MTP_SEQUENCE_FIELD_FILL_VALUES[sequence_field]
-                if fill_value != expected_fill_value:
-                    raise ValueError(
-                        f"Halo field {sequence_field} requires boundary fill value "
-                        f"{expected_fill_value!r}, got {fill_value!r}."
-                    )
-                if halo.device != tensor.device:
-                    raise ValueError(
-                        f"Halo field {sequence_field} and its tensor must be on the same device."
-                    )
-                if halo.dtype != tensor.dtype:
-                    raise ValueError(
-                        f"Halo field {sequence_field} and its tensor must have the same dtype."
-                    )
-                if halo.dim() != tensor.dim() or halo.shape[:-1] != tensor.shape[:-1]:
-                    raise ValueError(
-                        f"Halo field {sequence_field} must match its tensor's leading dimensions."
-                    )
-                halo_tail_values.append(halo.select(dims, roll_depth))
-
-    if halo_tail_values is not None:
-        rolled_tensors = [torch.roll(tensor, shifts=-1, dims=dims) for tensor in tensors]
-        for rolled_tensor, halo_tail, fill_value in zip(
-            rolled_tensors, halo_tail_values, fill_values
-        ):
-            rolled_tensor.select(dims, -1).copy_(halo_tail)
-            # Internal physical sequence ends are handled by the shared immediate
-            # boundary mask. Tail values for deeper rolls were sanitized before
-            # slicing because their validity depends on the requested depth.
-            rolled_tensor[..., contiguous_roll_plan.invalid_next] = fill_value
-        return rolled_tensors
-
-    recv_buffers: List[Optional[Tensor]] = [None] * len(tensors)
-    # Keep contiguous send buffers alive until every grouped work handle completes.
-    send_buffers: List[Tensor] = []
-    p2p_ops = []
-
-    if contiguous_roll_plan.recv_rank is not None:
-        # After a left roll, each local tail consumes the first element from the
-        # next contiguous CP shard.
-        for index, tensor in enumerate(tensors):
-            recv_buffer = torch.empty_like(tensor.select(dims, 0))
-            recv_buffers[index] = recv_buffer
-            p2p_ops.append(
-                torch.distributed.P2POp(
-                    torch.distributed.irecv,
-                    recv_buffer,
-                    contiguous_roll_plan.recv_rank,
-                    group=contiguous_roll_plan.cp_group,
-                )
-            )
-    if contiguous_roll_plan.send_rank is not None:
-        # This rank's first element becomes the previous shard's local tail.
-        for tensor in tensors:
-            send_buffer = tensor.select(dims, 0).contiguous()
-            send_buffers.append(send_buffer)
-            p2p_ops.append(
-                torch.distributed.P2POp(
-                    torch.distributed.isend,
-                    send_buffer,
-                    contiguous_roll_plan.send_rank,
-                    group=contiguous_roll_plan.cp_group,
-                )
-            )
-
-    works = torch.distributed.batch_isend_irecv(p2p_ops) if p2p_ops else []
-    rolled_tensors = [torch.roll(tensor, shifts=-1, dims=dims) for tensor in tensors]
-    for work in works:
-        work.wait()
-
-    for rolled_tensor, recv_buffer, fill_value in zip(rolled_tensors, recv_buffers, fill_values):
-        if recv_buffer is not None:
-            rolled_tensor.select(dims, -1).copy_(recv_buffer)
-        # Apply the shared boundary mask after installing the adjacent value so a
-        # physical packed-sequence end always wins over a cross-rank successor.
-        rolled_tensor[..., contiguous_roll_plan.invalid_next] = fill_value
-
-    return rolled_tensors
+    rolled_sum = rolled_tensor.sum() if return_sum else None
+    return rolled_tensor, rolled_sum
 
 
 def roll_tensor_precomputed_embeddings(
@@ -1377,26 +494,6 @@ def _packed_seq_params_for_local_hsm_roll(
     if cu_seqlens is None:
         return None
     padded = packed_seq_params.cu_seqlens_q_padded
-    if getattr(packed_seq_params, "cp_partition_mode", "zigzag") == "contiguous":
-        physical = cu_seqlens if padded is None else padded
-        cp_local_length = local_seq_length * get_pg_size(tp_group)
-        window_start = (
-            get_pg_rank(cp_group) * cp_local_length + get_pg_rank(tp_group) * local_seq_length
-        )
-        valid_ends = physical[:-1] + (cu_seqlens[1:] - cu_seqlens[:-1])
-        boundaries = torch.cat([physical, valid_ends]).sort().values.unique_consecutive()
-        shard_local = boundaries.clamp(window_start, window_start + local_seq_length) - window_start
-        return replace(
-            packed_seq_params,
-            cu_seqlens_q=shard_local,
-            cu_seqlens_kv=shard_local,
-            cu_seqlens_q_padded=None,
-            cu_seqlens_kv_padded=None,
-            total_tokens=None,
-            seq_idx=None,
-            cp_group=None,
-            local_cp_size=None,
-        )
     if padded is not None and padded is not cu_seqlens:
         cp_size = get_pg_size(cp_group)
         cp_rank = get_pg_rank(cp_group)
@@ -1468,187 +565,87 @@ class MTPLossLoggingHelper:
     tracker = {}
 
     @staticmethod
-    def configure_acceptance_collection(enabled: bool):
-        """Configure whether every microbatch collects acceptance statistics.
-
-        Training enables collection only when TensorBoard or W&B consumes the
-        metric. Standalone callers that do not configure a policy retain the
-        legacy collect-every-call behavior.
-        """
-        tracker = MTPLossLoggingHelper.tracker
-        tracker["acceptance_collection_enabled"] = enabled
-        if not enabled:
-            MTPLossLoggingHelper._clean_acceptance_in_tracker()
-
-    @staticmethod
-    def should_collect_acceptance() -> bool:
-        """Return whether this microbatch should collect acceptance statistics."""
-        return MTPLossLoggingHelper.tracker.get("acceptance_collection_enabled", True)
-
-    @staticmethod
-    def _save_acceptance_counts(
-        correct: torch.Tensor,
-        total: torch.Tensor,
-        layer_number: int,
-        num_layers: int,
-        reduce_group: Optional[torch.distributed.ProcessGroup],
-        avg_group: Optional[torch.distributed.ProcessGroup],
-    ):
-        """Accumulate packed correct/total counters for one later collective."""
-        tracker = MTPLossLoggingHelper.tracker
-        expected_shape = (2, num_layers)
-        if (
-            "acceptance_counts" not in tracker
-            or tracker["acceptance_counts"].shape != expected_shape
-        ):
-            tracker["acceptance_counts"] = torch.zeros(
-                expected_shape, device=torch.cuda.current_device()
-            )
-            # Keep the historical tracker names as views for compatibility; both
-            # counters are nevertheless reduced together as one packed tensor.
-            tracker["correct_values"] = tracker["acceptance_counts"][0]
-            tracker["total_values"] = tracker["acceptance_counts"][1]
-
-        tracker["acceptance_counts"][0, layer_number] += correct.detach()
-        tracker["acceptance_counts"][1, layer_number] += total.detach()
-        tracker["acceptance_reduce_group"] = reduce_group
-        tracker["acceptance_avg_group"] = avg_group
-
-    @staticmethod
     def save_metrics_to_tracker(
         loss: torch.Tensor,
         correct: torch.Tensor,
         total: torch.Tensor,
         layer_number: int,
         num_layers: int,
-        reduce_group: Optional[torch.distributed.ProcessGroup] = None,
-        avg_group: Optional[torch.distributed.ProcessGroup] = None,
+        reduce_group: torch.distributed.ProcessGroup = None,
+        avg_group: torch.distributed.ProcessGroup = None,
         num_tokens: Optional[torch.Tensor] = None,
         ce_loss: Optional[torch.Tensor] = None,
     ):
-        """Save normalized MTP loss and acceptance counts for logging.
+        """Save the mtp metrics (loss, correct, total) for logging.
 
-        This compatibility path is used by tests and callers that already
-        computed a normalized per-layer loss. Dynamic-CP code uses
-        ``save_loss_to_tracker`` to normalize each local contribution safely.
-
-        ``num_tokens`` selects per-token logging and forwards raw sums to
-        ``save_loss_to_tracker``. ``ce_loss`` optionally records the unweighted CE
-        component when CE is combined with KD.
+        Args:
+            loss (torch.Tensor): Weighted CE + KL mean, or sum when num_tokens is supplied.
+            correct (torch.Tensor): Number of correct predictions.
+            total (torch.Tensor): Total number of predictions.
+            layer_number (int): Layer index of the loss.
+            num_layers (int): The number of total layers.
+            reduce_group (torch.distributed.ProcessGroup): The group for reducing the loss.
+            avg_group (torch.distributed.ProcessGroup): The group for averaging the loss.
+            ce_loss (Optional[torch.Tensor]): Unweighted CE mean, or sum with num_tokens.
+            num_tokens (torch.Tensor): Local valid-token count for per-token loss logging.
+                Sums and counts are accumulated across microbatches and reduced with SUM
+                over both groups before division. Omit to preserve legacy mean logging.
         """
+        # Skip mtp loss logging if layer_number is None.
         if layer_number is None:
-            return
-        if num_tokens is not None:
-            # Per-token callers use the raw-sum tracker shared with process_mtp_loss.
-            MTPLossLoggingHelper.save_loss_to_tracker(
-                loss,
-                num_tokens,
-                layer_number,
-                num_layers,
-                correct=correct,
-                total=total,
-                reduce_group=reduce_group,
-                avg_group=avg_group,
-                calculate_per_token_loss=True,
-                ce_loss_sum=ce_loss,
-            )
             return
 
         tracker = MTPLossLoggingHelper.tracker
+        per_token = num_tokens is not None
+        if tracker.get("per_token", per_token) != per_token:
+            # Retain the mode across graph replays, but allow a new model/config
+            # to start a fresh logging window in this process. Only this uncommon
+            # reconfiguration path synchronizes accumulator contents to the host.
+            if any(
+                torch.count_nonzero(tracker[key]).item()
+                for key in (
+                    "loss_values",
+                    "correct_values",
+                    "total_values",
+                    "loss_sums",
+                    "loss_token_counts",
+                )
+                if key in tracker
+            ):
+                raise ValueError(
+                    "Cannot mix calculate_per_token_loss modes within an MTP logging window"
+                )
+        tracker["per_token"] = per_token
         if "loss_values" not in tracker:
-            tracker["loss_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
+            tracker["loss_values"] = loss.new_zeros(num_layers, dtype=torch.float32)
+        if "correct_values" not in tracker:
+            tracker["correct_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
+        if "total_values" not in tracker:
+            tracker["total_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
+
+        if per_token:
+            assert num_tokens is not None
+            if "loss_sums" not in tracker:
+                tracker["loss_sums"] = torch.zeros_like(tracker["loss_values"])
+                tracker["loss_token_counts"] = torch.zeros_like(tracker["loss_values"])
+            tracker["loss_sums"][layer_number] += loss.detach()
+            tracker["loss_token_counts"][layer_number] += num_tokens.detach()
+            if ce_loss is not None:
+                if "ce_loss_sums" not in tracker:
+                    tracker["ce_loss_sums"] = torch.zeros_like(tracker["loss_values"])
+                tracker["ce_loss_sums"][layer_number] += ce_loss.detach()
+                ce_loss = ce_loss / num_tokens.clamp(min=1)
+            # Keep local normalized diagnostics available until the global reduction.
+            loss = loss / num_tokens.clamp(min=1)
         tracker["loss_values"][layer_number] += loss.detach()
         if ce_loss is not None:
             if "ce_loss_values" not in tracker:
-                tracker["ce_loss_values"] = torch.zeros(
-                    num_layers, device=torch.cuda.current_device()
-                )
+                tracker["ce_loss_values"] = ce_loss.new_zeros(num_layers, dtype=torch.float32)
             tracker["ce_loss_values"][layer_number] += ce_loss.detach()
-        MTPLossLoggingHelper._save_acceptance_counts(
-            correct, total, layer_number, num_layers, reduce_group, avg_group
-        )
+        tracker["correct_values"][layer_number] += correct.detach()
+        tracker["total_values"][layer_number] += total.detach()
         tracker["reduce_group"] = reduce_group
         tracker["avg_group"] = avg_group
-
-    @staticmethod
-    def save_loss_to_tracker(
-        loss_sum: torch.Tensor,
-        num_tokens: torch.Tensor,
-        layer_number: int,
-        num_layers: int,
-        correct: Optional[torch.Tensor] = None,
-        total: Optional[torch.Tensor] = None,
-        reduce_group: Optional[torch.distributed.ProcessGroup] = None,
-        avg_group: Optional[torch.distributed.ProcessGroup] = None,
-        calculate_per_token_loss: bool = False,
-        ce_loss_sum: Optional[torch.Tensor] = None,
-        cp_size: int = 1,
-    ):
-        """Accumulate MTP loss for logging.
-
-        With per-token loss normalization, store raw loss sums and token
-        counts so logging reports ``sum(loss) / sum(tokens)``. Otherwise,
-        preserve the legacy microbatch-normalized logging contract.
-
-        Args:
-            loss_sum (torch.Tensor): Sum of per-element losses on this rank.
-            num_tokens (torch.Tensor): Number of valid tokens on this rank.
-            layer_number (int): Layer index of the loss.
-            num_layers (int): The number of total layers.
-            correct (Optional[torch.Tensor]): Number of correct MTP predictions.
-            total (Optional[torch.Tensor]): Total number of MTP predictions.
-            reduce_group (torch.distributed.ProcessGroup): Group for summing losses.
-            avg_group (torch.distributed.ProcessGroup): Group for averaging losses.
-            calculate_per_token_loss (bool): Whether the main training path uses
-                per-token loss normalization.
-            ce_loss_sum (Optional[torch.Tensor]): Unweighted CE sum on this rank, logged
-                as a separate component when CE is enabled.
-            cp_size (int): Context-parallel size. In legacy mode ``num_tokens`` is then
-                the CP-wide count and each rank logs ``cp_size * loss_sum / num_tokens``
-                because logging averages over CP.
-        """
-        if layer_number is None:
-            return
-
-        tracker = MTPLossLoggingHelper.tracker
-        if "loss_sums" not in tracker:
-            tracker["loss_sums"] = torch.zeros(num_layers, device=torch.cuda.current_device())
-            tracker["calculate_per_token_loss"] = calculate_per_token_loss
-            if calculate_per_token_loss:
-                tracker["num_tokens"] = torch.zeros(num_layers, device=torch.cuda.current_device())
-        else:
-            assert (
-                tracker.get("calculate_per_token_loss") == calculate_per_token_loss
-            ), "MTP loss tracker cannot mix per-token and microbatch-normalized logging modes."
-
-        if ce_loss_sum is not None and "ce_loss_sums" not in tracker:
-            tracker["ce_loss_sums"] = torch.zeros_like(tracker["loss_sums"])
-        if calculate_per_token_loss:
-            tracker["loss_sums"][layer_number] += loss_sum.detach()
-            tracker["num_tokens"][layer_number] += num_tokens.detach()
-            if ce_loss_sum is not None:
-                tracker["ce_loss_sums"][layer_number] += ce_loss_sum.detach()
-        else:
-            valid = (num_tokens > 0).to(loss_sum.dtype)
-            safe_num_tokens = num_tokens.clamp(min=1)
-            loss_sum = (loss_sum * valid * cp_size) / safe_num_tokens
-            tracker["loss_sums"][layer_number] += loss_sum.detach()
-            if ce_loss_sum is not None:
-                ce_loss_sum = (ce_loss_sum * valid * cp_size) / safe_num_tokens
-                tracker["ce_loss_sums"][layer_number] += ce_loss_sum.detach()
-        if correct is not None and total is not None:
-            MTPLossLoggingHelper._save_acceptance_counts(
-                correct, total, layer_number, num_layers, reduce_group, avg_group
-            )
-        tracker["reduce_group"] = reduce_group
-        tracker["avg_group"] = avg_group
-
-    @staticmethod
-    def _clean_acceptance_in_tracker():
-        """Clear per-step acceptance counters while retaining replay metadata."""
-        tracker = MTPLossLoggingHelper.tracker
-        if "acceptance_counts" in tracker:
-            tracker["acceptance_counts"].zero_()
 
     @staticmethod
     def save_kd_loss_to_tracker(loss_sum, count, layer_number, num_layers, avg_group):
@@ -1672,111 +669,73 @@ class MTPLossLoggingHelper:
 
     @staticmethod
     def clean_metrics_in_tracker():
-        """Clear all MTP metrics through the legacy entry point."""
-        MTPLossLoggingHelper.clean_loss_in_tracker()
+        """Clear the mtp metrics."""
+        tracker = MTPLossLoggingHelper.tracker
+        for key in ("ce_loss_values", "kd_loss_values", "kd_loss_counts"):
+            if key in tracker:
+                tracker[key].zero_()
+        if "loss_values" in tracker:
+            tracker["loss_values"].zero_()
+        if "correct_values" in tracker:
+            tracker["correct_values"].zero_()
+        if "total_values" in tracker:
+            tracker["total_values"].zero_()
+        for key in ("loss_sums", "loss_token_counts", "ce_loss_sums"):
+            if key in tracker:
+                tracker[key].zero_()
+        # Keep per_token, reduce_group and avg_group across logging intervals: CUDA graph
+        # replay updates the tensors but does not repeat save_metrics_to_tracker's Python
+        # assignments. A new eager forward will overwrite them.
 
     @staticmethod
     def reduce_metrics_in_tracker():
-        """Collect and reduce the MTP metrics across ranks."""
+        """Collect and reduce the mtp metrics across ranks."""
         tracker = MTPLossLoggingHelper.tracker
+        if "loss_values" not in tracker:
+            return
 
-        for key in ("loss_values", "ce_loss_values"):
+        loss_values = tracker["loss_values"]
+        if tracker.get("per_token", False):
+            for key in ("loss_sums", "loss_token_counts", "ce_loss_sums"):
+                if key not in tracker:
+                    continue
+                for group_key in ("reduce_group", "avg_group"):
+                    if tracker.get(group_key) is not None:
+                        torch.distributed.all_reduce(
+                            tracker[key],
+                            group=tracker[group_key],
+                            op=torch.distributed.ReduceOp.SUM,
+                        )
+            denominator = tracker["loss_token_counts"].clamp(min=1)
+            loss_values.copy_(tracker["loss_sums"] / denominator)
+            if "ce_loss_sums" in tracker:
+                tracker["ce_loss_values"].copy_(tracker["ce_loss_sums"] / denominator)
+        else:
+            for key in ("loss_values", "ce_loss_values"):
+                if key not in tracker:
+                    continue
+                values = tracker[key]
+                if tracker.get("reduce_group") is not None:
+                    torch.distributed.all_reduce(values, group=tracker["reduce_group"])
+                if tracker.get("avg_group") is not None:
+                    torch.distributed.all_reduce(
+                        values, group=tracker["avg_group"], op=torch.distributed.ReduceOp.AVG
+                    )
+
+        for key in ["correct_values", "total_values"]:
             if key not in tracker:
                 continue
             values = tracker[key]
-            if tracker.get("reduce_group") is not None:
-                torch.distributed.all_reduce(values, group=tracker["reduce_group"])
-            if tracker.get("avg_group") is not None:
-                torch.distributed.all_reduce(
-                    values, group=tracker["avg_group"], op=torch.distributed.ReduceOp.AVG
-                )
-
-        if (
-            not tracker.get("acceptance_collection_enabled", True)
-            or "acceptance_counts" not in tracker
-        ):
-            return
-
-        acceptance_counts = tracker["acceptance_counts"]
-        if tracker.get("acceptance_reduce_group") is not None:
-            torch.distributed.all_reduce(
-                acceptance_counts, group=tracker["acceptance_reduce_group"]
-            )
-        if tracker.get("acceptance_avg_group") is not None:
-            torch.distributed.all_reduce(
-                acceptance_counts,
-                group=tracker["acceptance_avg_group"],
-                op=torch.distributed.ReduceOp.SUM,
-            )
-
-    @staticmethod
-    def clean_loss_in_tracker():
-        """Clear per-step MTP loss and acceptance counters."""
-        tracker = MTPLossLoggingHelper.tracker
-        if "loss_sums" in tracker:
-            tracker["loss_sums"].zero_()
-        if "num_tokens" in tracker:
-            tracker["num_tokens"].zero_()
-        if "values" in tracker:
-            tracker["values"].zero_()
-        if "loss_values" in tracker:
-            tracker["loss_values"].zero_()
-        for key in (
-            "ce_loss_sums",
-            "ce_values",
-            "ce_loss_values",
-            "kd_loss_values",
-            "kd_loss_counts",
-        ):
-            if key in tracker:
-                tracker[key].zero_()
-        # Keep the reduce_group and avg_group across logging intervals: CUDA graph replay
-        # updates the tensors but does not repeat save_metrics_to_tracker's Python
-        # assignments. A new eager forward will overwrite the groups.
-        MTPLossLoggingHelper._clean_acceptance_in_tracker()
-
-    @staticmethod
-    def reduce_loss_in_tracker():
-        """Collect and reduce the mtp losses across ranks.
-
-        Per-token mode reduces raw numerators and denominators before dividing.
-        Legacy mode reduces already-normalized microbatch losses.
-        """
-        tracker = MTPLossLoggingHelper.tracker
-        if "loss_sums" not in tracker:
-            return
-        if tracker.get("calculate_per_token_loss", False):
-            fields = [tracker["loss_sums"], tracker["num_tokens"]]
-            if "ce_loss_sums" in tracker:
-                fields.append(tracker["ce_loss_sums"])
-            packed = torch.cat(fields)
-            for group_key in ('reduce_group', 'avg_group'):
-                group = tracker.get(group_key)
-                if group is not None:
-                    torch.distributed.all_reduce(packed, group=group)
-            reduced = packed.chunk(len(fields))
-            safe_num_tokens = reduced[1].clamp(min=1)
-            tracker["values"] = reduced[0] / safe_num_tokens
-            if len(reduced) > 2:
-                tracker["ce_values"] = reduced[2] / safe_num_tokens
-            return
-
-        for source_key, value_key in (("loss_sums", "values"), ("ce_loss_sums", "ce_values")):
-            if source_key not in tracker:
-                continue
-            values = tracker[source_key]
             if tracker.get('reduce_group') is not None:
-                torch.distributed.all_reduce(values, group=tracker['reduce_group'])
+                torch.distributed.all_reduce(values, group=tracker.get('reduce_group'))
             if tracker.get('avg_group') is not None:
                 torch.distributed.all_reduce(
-                    values, group=tracker['avg_group'], op=torch.distributed.ReduceOp.AVG
+                    values, group=tracker['avg_group'], op=torch.distributed.ReduceOp.SUM
                 )
-            tracker[value_key] = values
 
     @staticmethod
     def track_mtp_metrics(loss_scale, iteration, writer, wandb_writer=None, total_loss_dict=None):
-        """Track per-step MTP loss and acceptance metrics."""
-        MTPLossLoggingHelper.reduce_loss_in_tracker()
+        """Track the Multi-Token Prediction (MTP) metrics for logging."""
         MTPLossLoggingHelper.reduce_metrics_in_tracker()
         tracker = MTPLossLoggingHelper.tracker
         if "kd_loss_values" in tracker:
@@ -1792,43 +751,57 @@ class MTPLossLoggingHelper:
                     writer.add_scalar(name, loss, iteration)
                 if wandb_writer is not None:
                     wandb_writer.log({name: loss}, iteration)
-        if "loss_sums" in tracker and "values" in tracker:
-            mtp_losses = tracker["values"] * loss_scale
-        elif "loss_values" in tracker:
-            mtp_losses = tracker["loss_values"] * loss_scale
-        else:
-            MTPLossLoggingHelper.clean_loss_in_tracker()
+        if "loss_values" not in tracker:
+            MTPLossLoggingHelper.clean_metrics_in_tracker()
             return
 
-        if "loss_sums" in tracker and "values" in tracker:
-            ce_values = tracker.get("ce_values")
-        else:
-            ce_values = tracker.get("ce_loss_values")
-        mtp_ce_losses = ce_values * loss_scale if ce_values is not None else None
-        has_acceptance = (
-            tracker.get("acceptance_collection_enabled", True) and "acceptance_counts" in tracker
+        # Per-token losses are already normalized across all scheduled microbatches.
+        mtp_losses = tracker["loss_values"] * (
+            1.0 if tracker.get("per_token", False) else loss_scale
         )
-        if has_acceptance:
-            mtp_corrects, mtp_totals = tracker["acceptance_counts"]
+        mtp_corrects = tracker.get("correct_values", torch.zeros_like(mtp_losses))
+        mtp_totals = tracker.get("total_values", torch.ones_like(mtp_losses))
 
-            # Process-local logging state; cumulative rates intentionally
-            # reset after restart/resume.
-            if (
-                "cumulative_acceptance_counts" not in tracker
-                or tracker["cumulative_acceptance_counts"].shape
-                != tracker["acceptance_counts"].shape
-            ):
-                tracker["cumulative_acceptance_counts"] = torch.zeros_like(
-                    tracker["acceptance_counts"]
-                )
+        # Process-local logging state; cumulative rates intentionally reset after restart/resume.
+        if (
+            "cumulative_correct_values" not in tracker
+            or tracker["cumulative_correct_values"].shape != mtp_corrects.shape
+        ):
+            tracker["cumulative_correct_values"] = torch.zeros_like(mtp_corrects)
+        if (
+            "cumulative_total_values" not in tracker
+            or tracker["cumulative_total_values"].shape != mtp_totals.shape
+        ):
+            tracker["cumulative_total_values"] = torch.zeros_like(mtp_totals)
 
-            tracker["cumulative_acceptance_counts"] += tracker["acceptance_counts"]
-            mtp_cumulative_corrects, mtp_cumulative_totals = tracker["cumulative_acceptance_counts"]
+        tracker["cumulative_correct_values"] += mtp_corrects
+        tracker["cumulative_total_values"] += mtp_totals
+        mtp_cumulative_corrects = tracker["cumulative_correct_values"]
+        mtp_cumulative_totals = tracker["cumulative_total_values"]
 
-        mtp_num_layers = mtp_losses.shape[0]
+        mtp_num_layers = mtp_corrects.shape[0]
         for i in range(mtp_num_layers):
             loss_name = f"mtp_{i+1} loss"
+            step_acc_name = f"mtp_{i+1}_acceptance_rate"
+            cum_acc_name = f"mtp_{i+1}_cumulative_acceptance_rate"
+
             loss = mtp_losses[i]
+            if "ce_loss_values" in tracker:
+                ce_name = f"mtp_{i+1} ce_loss"
+                ce_loss = tracker["ce_loss_values"][i] * (
+                    1.0 if tracker.get("per_token", False) else loss_scale
+                )
+                if total_loss_dict is not None:
+                    total_loss_dict[ce_name] = total_loss_dict.get(ce_name, 0) + ce_loss
+                if writer is not None:
+                    writer.add_scalar(ce_name, ce_loss, iteration)
+                if wandb_writer is not None:
+                    wandb_writer.log({ce_name: ce_loss}, iteration)
+            # Empty masks can leave no valid MTP positions, so clamp denominators to avoid NaNs.
+            step_rate = (mtp_corrects[i] / torch.clamp(mtp_totals[i], min=1)) * 100.0
+            cum_rate = (
+                mtp_cumulative_corrects[i] / torch.clamp(mtp_cumulative_totals[i], min=1)
+            ) * 100.0
 
             if total_loss_dict is not None:
                 total_loss_dict[loss_name] = (
@@ -1837,46 +810,14 @@ class MTPLossLoggingHelper:
 
             if writer is not None:
                 writer.add_scalar(loss_name, loss, iteration)
+                writer.add_scalar(step_acc_name, step_rate, iteration)
+                writer.add_scalar(cum_acc_name, cum_rate, iteration)
             if wandb_writer is not None:
                 wandb_writer.log({f"{loss_name}": loss}, iteration)
+                wandb_writer.log({f"{step_acc_name}": step_rate}, iteration)
+                wandb_writer.log({f"{cum_acc_name}": cum_rate}, iteration)
 
-            if mtp_ce_losses is not None:
-                ce_name = f"mtp_{i+1} ce_loss"
-                ce_loss = mtp_ce_losses[i]
-                if total_loss_dict is not None:
-                    total_loss_dict[ce_name] = (
-                        total_loss_dict.get(ce_name, torch.zeros_like(ce_loss)) + ce_loss
-                    )
-                if writer is not None:
-                    writer.add_scalar(ce_name, ce_loss, iteration)
-                if wandb_writer is not None:
-                    wandb_writer.log({ce_name: ce_loss}, iteration)
-            if has_acceptance:
-                step_acc_name = f"mtp_{i+1}_acceptance_rate"
-                cum_acc_name = f"mtp_{i+1}_cumulative_acceptance_rate"
-                # Empty masks can leave no valid MTP positions, so clamp denominators.
-                step_rate = (mtp_corrects[i] / torch.clamp(mtp_totals[i], min=1)) * 100.0
-                cum_rate = (
-                    mtp_cumulative_corrects[i] / torch.clamp(mtp_cumulative_totals[i], min=1)
-                ) * 100.0
-
-                if writer is not None:
-                    writer.add_scalar(step_acc_name, step_rate, iteration)
-                    writer.add_scalar(cum_acc_name, cum_rate, iteration)
-                if wandb_writer is not None:
-                    wandb_writer.log({f"{step_acc_name}": step_rate}, iteration)
-                    wandb_writer.log({f"{cum_acc_name}": cum_rate}, iteration)
-
-        MTPLossLoggingHelper.clean_loss_in_tracker()
-
-
-def _mtp_logits_are_vocab_sharded(
-    output_layer: Callable, runtime_gather_output: Optional[bool]
-) -> bool:
-    """Return whether MTP logits are still vocab-sharded across tensor-parallel ranks."""
-    if runtime_gather_output is not None:
-        return not runtime_gather_output
-    return not getattr(output_layer, "gather_output", False)
+        MTPLossLoggingHelper.clean_metrics_in_tracker()
 
 
 def _vocab_parallel_argmax(
@@ -1966,10 +907,7 @@ class MultiTokenPredictionLayerSubmodules:
 
 
 def get_mtp_layer_spec(
-    mtp_model_layer_spec: ModuleSpec,
-    use_transformer_engine: bool,
-    enable_hyper_connections: bool = False,
-    rms_norm: bool = False,
+    mtp_model_layer_spec: ModuleSpec, use_transformer_engine: bool, rms_norm: bool = False
 ) -> ModuleSpec:
     """Get the MTP layer spec.
 
@@ -1980,15 +918,11 @@ def get_mtp_layer_spec(
         mtp_model_layer_spec,
         backend=get_backend("transformer_engine" if use_transformer_engine else "local"),
         rms_norm=rms_norm,
-        enable_hyper_connections=enable_hyper_connections,
     )
 
 
 def get_mtp_layer_spec_for_backend(
-    mtp_model_layer_spec: ModuleSpec,
-    backend: BackendSpecProvider,
-    enable_hyper_connections: bool = False,
-    rms_norm: bool = False,
+    mtp_model_layer_spec: ModuleSpec, backend: BackendSpecProvider, rms_norm: bool = False
 ) -> ModuleSpec:
     """Get the MTP layer spec.
 
@@ -2001,22 +935,15 @@ def get_mtp_layer_spec_for_backend(
     """
     column_parallel_linear_impl: type = backend.column_parallel_linear()
     layer_norm_impl = backend.layer_norm(rms_norm=rms_norm)
-
-    submodules_kwargs = dict(
-        enorm=layer_norm_impl,
-        hnorm=layer_norm_impl,
-        mtp_model_layer=mtp_model_layer_spec,
-        layer_norm=layer_norm_impl,
-    )
-    if enable_hyper_connections:
-        submodules_kwargs["e_proj"] = column_parallel_linear_impl
-        submodules_kwargs["h_proj"] = column_parallel_linear_impl
-    else:
-        submodules_kwargs["eh_proj"] = column_parallel_linear_impl
-
     mtp_layer_spec = ModuleSpec(
         module=MultiTokenPredictionLayer,
-        submodules=MultiTokenPredictionLayerSubmodules(**submodules_kwargs),
+        submodules=MultiTokenPredictionLayerSubmodules(
+            enorm=layer_norm_impl,
+            hnorm=layer_norm_impl,
+            eh_proj=column_parallel_linear_impl,
+            mtp_model_layer=mtp_model_layer_spec,
+            layer_norm=layer_norm_impl,
+        ),
     )
     return mtp_layer_spec
 
@@ -2041,12 +968,6 @@ def mtp_on_this_rank(
         - If no custom layout is provided, assumes all MTP layers (if any) are placed on the last
           pipeline stage. The function returns True only on the last pipeline stage.
     """
-    if layout is not None and hasattr(layout, "pipeline_model_parallel_layout"):
-        # Backward-compat: some callers pass a TransformerConfig as the first
-        # positional argument instead of (layout, mtp_num_layers). Unpack it.
-        _config = layout
-        layout = _config.pipeline_model_parallel_layout
-        mtp_num_layers = _config.mtp_num_layers
     if layout is None and mtp_num_layers is None:
         # No MTP layers anywhere, so the pipeline rank is not needed.
         return False
@@ -2216,152 +1137,6 @@ class MTPLossAutoScaler(torch.autograd.Function):
         MTPLossAutoScaler.main_loss_backward_scale = scale
 
 
-def _process_mtp_e2e_tv_loss(
-    hidden_states_list: tuple[Tensor, ...],
-    loss_mask: Tensor,
-    output_layer: Callable,
-    output_weight: Tensor,
-    runtime_gather_output: Optional[bool],
-    is_training: bool,
-    config: TransformerConfig,
-    cp_group: Optional[torch.distributed.ProcessGroup],
-    tp_group: Optional[torch.distributed.ProcessGroup],
-    dp_cp_group: Optional[torch.distributed.ProcessGroup],
-    packed_seq_params: Optional[PackedSeqParams],
-    scale_logits_fn: Optional[Callable[[Tensor], Tensor]],
-    sequence_roll_context: Optional[MTPSequenceRollContext],
-    derived_labels_from_input_ids: bool,
-    original_num_tokens: Optional[Tensor],
-    main_hidden_states: Optional[Tensor] = None,
-    mtp_input_mask: Optional[Tensor] = None,
-) -> Tensor:
-    """Apply the end-to-end TV objective to MTP draft hidden states.
-
-    The frozen backbone is projected once. For depth ``i``, its target logits are
-    shifted by ``i + 1`` positions to align with the MTP draft distribution for
-    the same future token. Only start positions with a complete chain across all
-    configured MTP depths contribute to the objective.
-    """
-    hidden_states = hidden_states_list[0]
-    logits_are_vocab_sharded = _mtp_logits_are_vocab_sharded(output_layer, runtime_gather_output)
-
-    # Project the frozen backbone once, then align each target distribution by
-    # rolling logits. Re-projecting one shifted hidden tensor per MTP depth would
-    # add a full vocabulary GEMM for every draft step.
-    with torch.no_grad():
-        target_logits, _ = output_layer(
-            hidden_states.detach(),
-            weight=output_weight,
-            runtime_gather_output=runtime_gather_output,
-        )
-        if scale_logits_fn is not None:
-            target_logits = scale_logits_fn(target_logits)
-    # roll_tensor handles packed boundaries and CP communication along its last
-    # dimension. Keep vocabulary before sequence while preparing target alignment.
-    target_logits = target_logits.permute(1, 2, 0)
-    current_loss_mask = loss_mask
-    if mtp_input_mask is not None:
-        assert mtp_input_mask.shape == loss_mask.shape, "MTP input mask must match loss mask."
-        mtp_input_mask = mtp_input_mask.bool()
-    chain_valid = torch.ones_like(loss_mask, dtype=torch.bool)
-    tv_distances = []
-
-    for mtp_layer_number in range(config.mtp_num_layers):
-        target_logits = roll_tensor(
-            [target_logits],
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            cp_layout=config.attention_cp_layout,
-            fill_values=[0],
-        )[0]
-        mask_fields = [current_loss_mask]
-        mask_names = ["loss_mask"]
-        if mtp_input_mask is not None:
-            mask_fields.append(mtp_input_mask)
-            mask_names.append("mtp_input_mask")
-        rolled_masks = roll_tensor(
-            mask_fields,
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            cp_layout=config.attention_cp_layout,
-            # RL labels have already advanced once; conditioning validity has not.
-            roll_context=(
-                None
-                if derived_labels_from_input_ids and mtp_input_mask is not None
-                else sequence_roll_context
-            ),
-            sequence_fields=mask_names,
-            roll_depth=mtp_layer_number + int(derived_labels_from_input_ids),
-        )
-        current_loss_mask = rolled_masks[0]
-        chain_valid &= current_loss_mask.bool()
-        if mtp_input_mask is not None:
-            mtp_input_mask = rolled_masks[1]
-            chain_valid &= mtp_input_mask
-
-        draft_logits, _ = output_layer(
-            hidden_states_list[mtp_layer_number + 1],
-            weight=output_weight,
-            runtime_gather_output=runtime_gather_output,
-        )
-        if scale_logits_fn is not None:
-            draft_logits = scale_logits_fn(draft_logits)
-        tv_distances.append(
-            vocab_parallel_tv_distance(
-                draft_logits,
-                target_logits.permute(2, 0, 1),
-                tp_group=tp_group,
-                logits_are_vocab_sharded=logits_are_vocab_sharded,
-            )
-        )
-
-    tv_distances_tensor = torch.stack(tv_distances, dim=0)
-    per_step_acceptance = 1.0 - tv_distances_tensor
-    e2e_tv_loss, prefix_losses = mtp_e2e_prefix_objective(per_step_acceptance)
-
-    chain_mask = chain_valid.transpose(0, 1).to(e2e_tv_loss.dtype)
-    num_tokens = chain_mask.sum()
-    masked_e2e_tv_loss = e2e_tv_loss * chain_mask
-
-    if is_training:
-        collect_acceptance = MTPLossLoggingHelper.should_collect_acceptance()
-        for mtp_layer_number in range(config.mtp_num_layers):
-            correct = None
-            total = None
-            if collect_acceptance:
-                correct = torch.sum(per_step_acceptance[mtp_layer_number] * chain_mask)
-                total = num_tokens
-            MTPLossLoggingHelper.save_loss_to_tracker(
-                torch.sum(prefix_losses[mtp_layer_number] * chain_mask),
-                num_tokens,
-                mtp_layer_number,
-                config.mtp_num_layers,
-                correct=correct,
-                total=total,
-                avg_group=dp_cp_group,
-                calculate_per_token_loss=config.calculate_per_token_loss,
-            )
-
-    assert config.mtp_loss_scaling_factor is not None
-    if config.calculate_per_token_loss:
-        assert original_num_tokens is not None
-        normalized_loss = (
-            config.mtp_loss_scaling_factor
-            * masked_e2e_tv_loss
-            * (original_num_tokens / num_tokens.clamp(min=1))
-        )
-    else:
-        normalized_loss = (
-            config.mtp_loss_scaling_factor * masked_e2e_tv_loss / num_tokens.clamp(min=1)
-        )
-    main_output = hidden_states if main_hidden_states is None else main_hidden_states
-    return MTPLossAutoScaler.apply(main_output, normalized_loss)
-
-
 class _MTPHeadGradInjector(torch.autograd.Function):
     """Route a gradient that was already computed for an MTP head input into the main graph.
 
@@ -2406,7 +1181,7 @@ def _roll_mtp_teacher(tensor, cp_group, packed_seq_params, cp_layout):
 
 def process_mtp_loss(
     hidden_states: Tensor,
-    labels: Optional[Tensor],
+    labels: Tensor,
     loss_mask: Optional[Tensor],
     output_layer: Callable,
     output_weight: Optional[Tensor],
@@ -2418,12 +1193,9 @@ def process_mtp_loss(
     packed_seq_params: Optional[PackedSeqParams] = None,
     scale_logits_fn: Optional[Callable[[Tensor], Tensor]] = None,
     input_ids: Optional[Tensor] = None,
-    sequence_roll_context: Optional[MTPSequenceRollContext] = None,
     mtp_input_mask: Optional[Tensor] = None,
     metric_avg_group: Optional[torch.distributed.ProcessGroup] = None,
     main_hidden_states: Optional[Tensor] = None,
-    dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
-    runtime_gather_output: Optional[bool] = None,
 ) -> Tensor:
     """Process Multi-Token Prediction (MTP) loss computation.
 
@@ -2448,45 +1220,36 @@ def process_mtp_loss(
             ``labels`` is None (e.g. RL training), by rolling left to match the SFT
             label convention (``label[i] = input_id[i + 1]``). Ignored when ``labels``
             is provided.
-        sequence_roll_context (Optional[MTPSequenceRollContext]): Layout-specific
-            metadata shared by MTP rolls in this microbatch.
-        dp_cp_group (Optional[ProcessGroup]): Data and context parallelism process group.
-            Training callers that omit it use the default MPU group for either objective.
-        runtime_gather_output (Optional[bool]): Compatibility argument. MTP losses always
-            use vocab-sharded logits, independently of the outer model output format.
+        mtp_input_mask (Optional[Tensor]): Boolean mask over tokens that are valid as
+            additional MTP conditioning inputs. The mask accumulates across prediction
+            steps so a path stays masked after it reaches an invalid token.
+        metric_avg_group (Optional[ProcessGroup]): Group used to average MTP logging metrics.
+        main_hidden_states (Optional[Tensor]): Hidden states returned to the main model.
+            Defaults to the first chunk of ``hidden_states``.
 
     Returns:
-        Tensor: Updated hidden states after MTP loss processing (first chunk only).
+        Tensor: Main-model hidden states with the MTP loss attached.
     """
-    runtime_gather_output = False
     cp_group = resolve_cp_group(cp_group, packed_seq_params)
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0] if main_hidden_states is None else main_hidden_states
 
     # When labels are not provided (e.g. RL training), derive them from input_ids by
     # rolling left so that label[i] = input_id[i + 1], matching the SFT label format.
-    derived_labels_from_input_ids = labels is None
-    if derived_labels_from_input_ids:
+    derived_labels_from_input_ids = False
+    if labels is None:
         if input_ids is None:
             return hidden_states
-        if loss_mask is None:
-            loss_mask = torch.ones_like(input_ids)
-        labels, loss_mask = roll_tensor(
-            [input_ids, loss_mask],
+        labels, _ = roll_tensor(
+            input_ids,
             shifts=-1,
             dims=-1,
             cp_group=cp_group,
             packed_seq_params=packed_seq_params,
+            return_sum=False,
             cp_layout=config.attention_cp_layout,
-            roll_context=sequence_roll_context,
-            sequence_fields=["input_ids", "loss_mask"],
-            roll_depth=0,
         )
-    elif loss_mask is None:
-        loss_mask = torch.ones_like(labels)
-
-    assert labels is not None
-    assert loss_mask is not None
+        derived_labels_from_input_ids = True
 
     if config.mtp_detach_heads:
         if output_weight is not None:
@@ -2494,53 +1257,31 @@ def process_mtp_loss(
         else:
             output_weight = output_layer.weight.detach()
 
-    mtp_labels = labels
+    mtp_labels = labels.clone()
+    if loss_mask is None:
+        loss_mask = torch.ones_like(mtp_labels)
+    if derived_labels_from_input_ids:
+        # input_ids has no real token beyond the sequence window, so the last rolled-in
+        # label is fabricated (zeroed). Roll loss_mask in lockstep with the
+        # input_ids -> labels shift so that boundary position is masked.
+        loss_mask, _ = roll_tensor(
+            loss_mask,
+            shifts=-1,
+            dims=-1,
+            cp_group=cp_group,
+            packed_seq_params=packed_seq_params,
+            return_sum=False,
+            cp_layout=config.attention_cp_layout,
+        )
 
     # Store the original number of tokens before rolling for proper normalization
     # when calculate_per_token_loss is enabled. This ensures MTP gradients are
     # correctly scaled relative to the main loss gradients in finalize_model_grads.
     original_num_tokens = loss_mask.sum()
     cp_size = cp_group.size() if cp_group is not None else 1
-
-    if dp_cp_group is None:
-        dp_cp_group = metric_avg_group
-    if is_training and dp_cp_group is None:
-        # Migration fallback for training callers that omit the logging group.
-        dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
-    if metric_avg_group is None:
-        metric_avg_group = dp_cp_group
-
     # Preserve CE-only behavior for config-like callers predating KD options.
     ce_enabled = getattr(config, "mtp_ce_loss_weight", 1.0) > 0
     kd_enabled = is_training and getattr(config, "mtp_kl_loss_weight", 0.0) > 0
-
-    if config.mtp_loss_type == "e2e_tv":
-        assert getattr(config, "mtp_ce_loss_weight", 1.0) == 1.0 and not (
-            getattr(config, "mtp_kl_loss_weight", 0.0) > 0
-        ), "mtp_loss_type='e2e_tv' does not support MTP CE/KD loss weights."
-        assert output_weight is not None
-        return _process_mtp_e2e_tv_loss(
-            # The first MTP chunk is already in the draft's CP layout. The separate
-            # decoder output may use a different layout and is only the return payload.
-            hidden_states_list=hidden_states_list,
-            loss_mask=loss_mask,
-            output_layer=output_layer,
-            output_weight=output_weight,
-            runtime_gather_output=runtime_gather_output,
-            is_training=is_training,
-            config=config,
-            cp_group=cp_group,
-            tp_group=tp_group,
-            dp_cp_group=metric_avg_group,
-            packed_seq_params=packed_seq_params,
-            scale_logits_fn=scale_logits_fn,
-            sequence_roll_context=sequence_roll_context,
-            derived_labels_from_input_ids=derived_labels_from_input_ids,
-            original_num_tokens=(original_num_tokens if config.calculate_per_token_loss else None),
-            main_hidden_states=main_hidden_states,
-            mtp_input_mask=mtp_input_mask,
-        )
-
     if not ce_enabled and not kd_enabled:
         if is_training:
             # HybridModel can return separate main states. Keep all MTP gradient
@@ -2570,27 +1311,83 @@ def process_mtp_loss(
                 teacher_logits, config.mtp_kd_logit_temperature, tp_group
             )
 
-    # KD needs materialized student logits, so it uses the unfused projection.
-    fuse_linear_cross_entropy = (
-        config.cross_entropy_loss_fusion
-        and config.cross_entropy_fusion_impl == "linear"
-        and not kd_enabled
-    )
     cumulative_mtp_input_mask = None
+    rolled_num_tokens = original_num_tokens
     # LanguageModule's loss can return the argmax of the logits from its cross entropy, which
-    # spares the acceptance metric a pass over them. Only request it when acceptance counts
-    # are collected for this microbatch.
-    loss_returns_argmax = (
-        is_training
-        and MTPLossLoggingHelper.should_collect_acceptance()
-        and _accepts_return_argmax(compute_language_model_loss)
-    )
+    # spares the acceptance metric a pass over them.
+    loss_returns_argmax = is_training and _accepts_return_argmax(compute_language_model_loss)
     if mtp_input_mask is not None:
-        assert mtp_input_mask.shape == loss_mask.shape, "MTP input mask must match loss mask."
+        assert mtp_input_mask.shape == loss_mask.shape, (
+            f"mtp_input_mask shape {mtp_input_mask.shape} must match "
+            f"loss_mask shape {loss_mask.shape}"
+        )
         mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
-    contiguous_roll = config.attention_cp_layout == "contiguous" or (
-        packed_seq_params is not None and packed_seq_params.cp_partition_mode == "contiguous"
-    )
+
+    def _mtp_head_loss(
+        mtp_layer_number: int, head_hidden: Tensor, head_labels: Tensor, layer_loss_mask: Tensor
+    ):
+        """Project one MTP depth to the vocabulary and compute its masked per-token loss.
+
+        Returns the masked loss, acceptance counts, and detached CE/KL sums.
+        ``correct``/``total`` are None when not training. All [s, b, v] allocations for
+        one head lives here so ``mtp_loss_early_backward`` can run and release it as a unit.
+        """
+        mtp_logits, _ = output_layer(head_hidden, weight=output_weight, runtime_gather_output=False)
+        if scale_logits_fn is not None:
+            mtp_logits = scale_logits_fn(mtp_logits)
+        if is_observing_tensor("mtp_logits"):
+            observe_tensor(
+                output_layer,
+                f"mtp_logits.{mtp_layer_number}",
+                "mtp_logits",
+                mtp_logits,
+                tp_shard_dim=-1,
+                sequence_dim=0,
+                batch_dim=1,
+            )
+        mtp_preds = None
+        ce_loss = kd_loss = None
+        if ce_enabled:
+            # Native CE may overwrite its input; KD backward needs the original logits.
+            ce_logits = mtp_logits.clone() if kd_enabled else mtp_logits
+            if loss_returns_argmax:
+                ce_loss, mtp_preds = compute_language_model_loss(
+                    head_labels, ce_logits, return_argmax=True
+                )
+            else:
+                ce_loss = compute_language_model_loss(head_labels, ce_logits)
+            ce_loss = layer_loss_mask * ce_loss
+        if kd_enabled:
+            kd_loss = (
+                vocab_parallel_kl_div(
+                    mtp_logits,
+                    teacher_logits,
+                    config.mtp_kd_logit_temperature,
+                    tp_group,
+                    teacher_normalizer,
+                    loss_scale=config.mtp_kd_loss_scale,
+                ).transpose(0, 1)
+                * layer_loss_mask
+            )
+        head_loss = (
+            getattr(config, "mtp_ce_loss_weight", 1.0) * ce_loss if ce_loss is not None else 0
+        )
+        if kd_loss is not None:
+            head_loss = head_loss + config.mtp_kl_loss_weight * kd_loss
+        correct = total = None
+        if is_training:
+            correct, total = _compute_mtp_acceptance_counts(
+                mtp_logits, head_labels, layer_loss_mask, tp_group=tp_group, preds=mtp_preds
+            )
+        # Only detached scalars escape with the loss, including during early backward.
+        return (
+            head_loss,
+            correct,
+            total,
+            ce_loss.detach().sum() if ce_loss is not None else None,
+            kd_loss.detach().sum() if kd_loss is not None else None,
+        )
+
     # Early backward: fwd(head) -> bwd(head) per depth so at most one head's logits/softmax is
     # resident at a time. Needs a live graph and cannot run inside CUDA-graph capture/warmup.
     early_backward = False
@@ -2600,53 +1397,63 @@ def process_mtp_loss(
         early_backward = not (is_graph_capturing() or is_graph_warmup())
 
     for mtp_layer_number in range(config.mtp_num_layers):
-        roll_fields = [mtp_labels, loss_mask]
-        sequence_fields = ["input_ids" if derived_labels_from_input_ids else "labels", "loss_mask"]
-        if mtp_input_mask is not None:
-            if contiguous_roll:
-                # Contiguous CP exchanges all fields in one grouped P2P batch.
-                roll_fields.append(mtp_input_mask)
-                sequence_fields.append("mtp_input_mask")
-            else:
-                # Zigzag CP rolls each field separately. Co-roll both masks so
-                # conditioning validity adds no communication round trip.
-                roll_fields[1] = torch.cat(
+        if config.attention_cp_layout == "contiguous":
+            mtp_labels, loss_mask, mtp_input_mask = roll_contiguous_fields(
+                (mtp_labels, loss_mask, mtp_input_mask), cp_group, packed_seq_params
+            )
+            layer_loss_mask = loss_mask
+            if mtp_input_mask is not None:
+                cumulative_mtp_input_mask = (
+                    mtp_input_mask
+                    if cumulative_mtp_input_mask is None
+                    else cumulative_mtp_input_mask & mtp_input_mask
+                )
+                layer_loss_mask = loss_mask * cumulative_mtp_input_mask
+            num_tokens = layer_loss_mask.sum()
+        else:
+            mtp_labels, _ = roll_tensor(
+                mtp_labels,
+                shifts=-1,
+                dims=-1,
+                cp_group=cp_group,
+                packed_seq_params=packed_seq_params,
+                return_sum=False,
+            )
+            if mtp_input_mask is not None:
+                # Each MTP step consumes one additional token. Accumulate validity so
+                # one invalid conditioning token also masks every later step on that path.
+                mask_metadata = torch.cat(
                     (loss_mask, mtp_input_mask.to(dtype=loss_mask.dtype)), dim=0
                 )
-        # RL labels have already rolled once; conditioning validity has not.
-        # A grouped fallback preserves those distinct depths without reusing a
-        # label-depth prefetched halo for the conditioning mask.
-        roll_context = (
-            None
-            if derived_labels_from_input_ids and mtp_input_mask is not None
-            else sequence_roll_context
-        )
-        rolled_fields = roll_tensor(
-            roll_fields,
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            cp_layout=config.attention_cp_layout,
-            roll_context=roll_context,
-            sequence_fields=sequence_fields,
-            roll_depth=mtp_layer_number + int(derived_labels_from_input_ids),
-        )
-        mtp_labels, loss_mask = rolled_fields[:2]
-        layer_loss_mask = loss_mask
-        if mtp_input_mask is not None:
-            if contiguous_roll:
-                mtp_input_mask = rolled_fields[2]
-            else:
-                loss_mask, mtp_input_mask = loss_mask.chunk(2, dim=0)
+                mask_metadata, _ = roll_tensor(
+                    mask_metadata,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    return_sum=False,
+                )
+                loss_mask, mtp_input_mask = mask_metadata.chunk(2, dim=0)
                 mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
-            cumulative_mtp_input_mask = (
-                mtp_input_mask
-                if cumulative_mtp_input_mask is None
-                else cumulative_mtp_input_mask & mtp_input_mask
-            )
-            layer_loss_mask = loss_mask * cumulative_mtp_input_mask
-        num_tokens = layer_loss_mask.sum()
+                if cumulative_mtp_input_mask is None:
+                    cumulative_mtp_input_mask = mtp_input_mask
+                else:
+                    cumulative_mtp_input_mask = cumulative_mtp_input_mask & mtp_input_mask
+                layer_loss_mask = loss_mask * cumulative_mtp_input_mask
+                num_tokens = layer_loss_mask.sum()
+            else:
+                loss_mask, rolled_num_tokens = roll_tensor(
+                    loss_mask,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                )
+                layer_loss_mask = loss_mask
+                # roll_tensor already computed this reduction. Preserve the legacy
+                # no-mask fast path for all non-multimodal MTP callers.
+                num_tokens = rolled_num_tokens
+
         if kd_enabled:
             teacher_logits = _roll_mtp_teacher(
                 teacher_logits, cp_group, packed_seq_params, config.attention_cp_layout
@@ -2654,81 +1461,14 @@ def process_mtp_loss(
             teacher_normalizer = _roll_mtp_teacher(
                 teacher_normalizer, cp_group, packed_seq_params, config.attention_cp_layout
             )
+
         head_hidden = hidden_states_list[mtp_layer_number + 1]
         # In early-backward mode the head runs on a detached leaf so its backward stops at the
         # head input; the resulting gradient is re-injected into the main graph below.
         head_input = head_hidden.detach().requires_grad_(True) if early_backward else head_hidden
-        ce_loss = kd_loss = None
-        if fuse_linear_cross_entropy:
-            mtp_hidden_states = head_input
-            if scale_logits_fn is not None:
-                # The fused kernel never materialises the logits; the output layer has no bias,
-                # so muP's logit scaling is applied to its input instead.
-                mtp_hidden_states = scale_logits_fn(mtp_hidden_states)
-            ce_loss = output_layer(
-                mtp_hidden_states,
-                weight=output_weight,
-                runtime_gather_output=runtime_gather_output,
-                output_cross_entropy_loss=True,
-                labels=mtp_labels,
-            )
-            # Fused linear cross entropy does not materialize logits, so MTP
-            # acceptance counts cannot be computed for this layer.
-            mtp_logits = None
-            mtp_preds = None
-        else:
-            mtp_logits, _ = output_layer(
-                head_input, weight=output_weight, runtime_gather_output=runtime_gather_output
-            )
-            if scale_logits_fn is not None:
-                mtp_logits = scale_logits_fn(mtp_logits)
-            if is_observing_tensor("mtp_logits"):
-                gather_output = (
-                    getattr(output_layer, "gather_output")
-                    if runtime_gather_output is None
-                    else runtime_gather_output
-                )
-                observe_tensor(
-                    output_layer,
-                    f"mtp_logits.{mtp_layer_number}",
-                    "mtp_logits",
-                    mtp_logits,
-                    tp_shard_dim=None if gather_output else -1,
-                    sequence_dim=0,
-                    batch_dim=1,
-                )
-            mtp_preds = None
-            if ce_enabled:
-                # Native CE may overwrite its input; KD backward needs the original logits.
-                ce_logits = mtp_logits.clone() if kd_enabled else mtp_logits
-                if loss_returns_argmax:
-                    ce_loss, mtp_preds = compute_language_model_loss(
-                        mtp_labels, ce_logits, return_argmax=True
-                    )
-                else:
-                    ce_loss = compute_language_model_loss(mtp_labels, ce_logits)
-                # Drop the alias now. Under early backward it would otherwise keep this head's
-                # [s, b, v] logits (or their KD clone) alive while the next head projects.
-                del ce_logits
-            if kd_enabled:
-                kd_loss = (
-                    vocab_parallel_kl_div(
-                        mtp_logits,
-                        teacher_logits,
-                        config.mtp_kd_logit_temperature,
-                        tp_group,
-                        teacher_normalizer,
-                        loss_scale=config.mtp_kd_loss_scale,
-                    ).transpose(0, 1)
-                    * layer_loss_mask
-                )
-        if ce_loss is not None:
-            ce_loss = layer_loss_mask * ce_loss
-        ce_weight = getattr(config, "mtp_ce_loss_weight", 1.0)
-        mtp_loss = ce_loss if ce_loss is None or ce_weight == 1.0 else ce_weight * ce_loss
-        if kd_loss is not None:
-            kd_term = config.mtp_kl_loss_weight * kd_loss
-            mtp_loss = kd_term if mtp_loss is None else mtp_loss + kd_term
+        mtp_loss, correct, total, ce_sum, kd_sum = _mtp_head_loss(
+            mtp_layer_number, head_input, mtp_labels, layer_loss_mask
+        )
 
         # CP ranks own disjoint parts of the same examples. Use their combined
         # counts so moving a target across a CP boundary cannot change its weight,
@@ -2745,37 +1485,39 @@ def process_mtp_loss(
         safe_normalization_tokens = normalization_tokens.clamp(min=1)
 
         if is_training:
-            correct = None
-            total = None
-            if mtp_logits is not None and MTPLossLoggingHelper.should_collect_acceptance():
-                correct, total = _compute_mtp_acceptance_counts(
-                    mtp_logits, mtp_labels, layer_loss_mask, tp_group=tp_group, preds=mtp_preds
-                )
+            # Logging only: detach so nothing here keeps this head's graph alive.
+            combined_sum = getattr(config, "mtp_ce_loss_weight", 1.0) * ce_sum if ce_enabled else 0
+            if kd_enabled:
+                combined_sum = combined_sum + config.mtp_kl_loss_weight * kd_sum
+            mtp_loss_for_log = combined_sum
+            ce_loss_for_log = ce_sum if ce_enabled else None
+            if not config.calculate_per_token_loss:
+                mtp_loss_for_log = (
+                    mtp_loss_for_log * (normalization_tokens > 0).to(mtp_loss.dtype) * cp_size
+                ) / safe_normalization_tokens
+                if ce_loss_for_log is not None:
+                    ce_loss_for_log = (
+                        ce_loss_for_log * (normalization_tokens > 0).to(mtp_loss.dtype) * cp_size
+                    ) / safe_normalization_tokens
 
             if metric_avg_group is None:
+                # Compatibility fallback for callers that have not migrated to explicit groups.
                 metric_avg_group = parallel_state.get_data_parallel_group(
                     with_context_parallel=True
                 )
-            per_token = config.calculate_per_token_loss
-            MTPLossLoggingHelper.save_loss_to_tracker(
-                torch.sum(mtp_loss.detach()),
-                num_tokens if per_token else normalization_tokens,
+            MTPLossLoggingHelper.save_metrics_to_tracker(
+                mtp_loss_for_log,
+                correct,
+                total,
                 mtp_layer_number,
                 config.mtp_num_layers,
-                correct=correct,
-                total=total,
                 avg_group=metric_avg_group,
-                calculate_per_token_loss=per_token,
-                ce_loss_sum=torch.sum(ce_loss.detach()) if ce_loss is not None else None,
-                cp_size=1 if per_token else cp_size,
+                ce_loss=ce_loss_for_log,
+                num_tokens=num_tokens if config.calculate_per_token_loss else None,
             )
             if kd_enabled:
                 MTPLossLoggingHelper.save_kd_loss_to_tracker(
-                    torch.sum(kd_loss.detach()),
-                    num_tokens,
-                    mtp_layer_number,
-                    config.mtp_num_layers,
-                    metric_avg_group,
+                    kd_sum, num_tokens, mtp_layer_number, config.mtp_num_layers, metric_avg_group
                 )
         mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
         if config.calculate_per_token_loss and getattr(
@@ -2787,11 +1529,8 @@ def process_mtp_loss(
             mtp_loss_normalized = mtp_loss_scale * mtp_loss
         elif config.calculate_per_token_loss:
             # finalize_model_grads divides by the global main-loss token count.
-            # Use one main/MTP token ratio for this logical microbatch, independent
-            # of its CP partition. Rolling and masking can leave different ratios
-            # (or no valid tokens) on individual ranks. Keep the local counts above
-            # unchanged for logging, which reduces them separately over DP+CP.
-            # Clamp only after the collective; empty ranks must participate too.
+            # Use the CP-wide main/MTP ratio for this logical microbatch. Keep
+            # local counts unchanged for logging, which sums them over DP+CP.
             # This preserves CP partition invariance, not a global MTP-token mean
             # across different DP microbatches with different main/MTP ratios.
             mtp_loss_normalized = (
@@ -2814,8 +1553,7 @@ def process_mtp_loss(
             )
             head_grad = head_input.grad
             head_input.grad = None
-            del mtp_loss, mtp_loss_normalized, mtp_logits, mtp_preds, head_input
-            del ce_loss, kd_loss
+            del mtp_loss, mtp_loss_normalized, head_input
             hidden_states = _MTPHeadGradInjector.apply(hidden_states, head_hidden, head_grad)
         else:
             hidden_states = MTPLossAutoScaler.apply(hidden_states, mtp_loss_normalized)
@@ -2843,11 +1581,6 @@ class MultiTokenPredictionLayer(MegatronModule):
     https://arxiv.org/pdf/2412.19437.pdf
     """
 
-    # Class-level default so layers assembled without ``__init__`` (unit tests build them
-    # with ``__new__`` and a minimal config namespace) take the plain MTP forward path;
-    # ``__init__`` overrides it from ``config.enable_attention_residuals``.
-    attn_res_enabled: bool = False
-
     def __init__(
         self,
         config: TransformerConfig,
@@ -2865,8 +1598,6 @@ class MultiTokenPredictionLayer(MegatronModule):
     ):
         """
         Args:
-            hash_moe_layer_threshold (int, optional): Global Hybrid layer-number threshold used
-                to select hash-routed MoE layers in the nested HybridStack.
             name (str | None): module instance name passed top-down from its paranet module
         """
         if config.keep_mtp_in_bf16:
@@ -2904,6 +1635,13 @@ class MultiTokenPredictionLayer(MegatronModule):
             raise ValueError(
                 "Hybrid MTP requires hybrid_submodules with either mtp_layer_pattern "
                 "or mtp_layer_config_list"
+            )
+        if self.config.enable_mhc_connections and (
+            not self.is_hybrid_mtp or hybrid_submodules is None
+        ):
+            raise ValueError(
+                "Multi-token prediction with hyper connections requires the HybridModel "
+                "MTP contract: hybrid layer configuration and hybrid_submodules must be provided."
             )
         self.sequence_parallel = config.sequence_parallel
         self.submodules = submodules
@@ -2943,8 +1681,6 @@ class MultiTokenPredictionLayer(MegatronModule):
                     f"The supported attention mask types are {SUPPORTED_ATTN_MASK}."
                 )
 
-        self.mhc_enabled = self.config.enable_hyper_connections
-
         self.enorm = self.submodules.enorm(
             config=self.config,
             hidden_size=self.config.hidden_size,
@@ -2956,6 +1692,21 @@ class MultiTokenPredictionLayer(MegatronModule):
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
         )
+        if self.mhc_enabled and self.config.mhc_connection_variant == "gated_residual":
+            # Qwen4-Exp MTP: pre_fc_norm_hidden normalizes the [n*h] multi-stream hidden
+            # state as a grouped RMSNorm with a per-channel [n*h] gamma (the same layout as
+            # every hc_norm of the model; the released checkpoint stores
+            # mtp.pre_fc_norm_hidden.weight as [hc_count * hidden_size]). A plain [h] norm
+            # shared by the streams cannot hold those weights.
+            from megatron.core.transformer.gated_residual import GroupedRMSNorm
+
+            self.hnorm = GroupedRMSNorm(
+                self.config.mhc_num_residual_streams * self.config.hidden_size,
+                group_size=self.config.hidden_size,
+                eps=self.config.layernorm_epsilon,
+                zero_centered_gamma=self.config.layernorm_zero_centered_gamma,
+            )
+            mark_keep_in_fp32(self.hnorm.weight)
 
         if self.mhc_enabled:
             projection_kwargs = {
@@ -3007,6 +1758,8 @@ class MultiTokenPredictionLayer(MegatronModule):
                 pg_collection=pg_collection,
                 name=(name + ".eh_proj") if name is not None else None,
             )
+            self.e_proj = None
+            self.h_proj = None
             # eh_proj's input all-gather reuses the shared "tp" symmetric buffer right
             # after the preceding layer's all-gather (the fused rs-add-norm-ag terminates
             # with one, as does the previous MTP step's output all-gather), so it must
@@ -3014,8 +1767,6 @@ class MultiTokenPredictionLayer(MegatronModule):
             # this all-gather; other eh_proj impls have no such buffer to guard.
             if is_inference_column_parallel_linear(self.eh_proj):
                 self.eh_proj.set_barrier_before_all_gather(True)
-            self.e_proj = None
-            self.h_proj = None
 
         # Build inner layers: two possible paths
         # 1. Hybrid path: use HybridStack for hybrid architecture support
@@ -3053,9 +1804,9 @@ class MultiTokenPredictionLayer(MegatronModule):
                 post_process=True,  # MTP layer is self-contained
                 pg_collection=pg_collection,
                 is_mtp_layer=True,
+                boundary_layout=self.config.attention_cp_layout,
                 mtp_layer_number=self.layer_number,
                 hash_moe_layer_threshold=hash_moe_layer_threshold,
-                boundary_layout=self.config.attention_cp_layout,
                 name=(name + ".mtp_model_layer") if name is not None else None,
             )
         elif self.config.mtp_num_layers is not None:
@@ -3096,9 +1847,21 @@ class MultiTokenPredictionLayer(MegatronModule):
             eps=self.config.layernorm_epsilon,
         )
         if self.mhc_enabled:
-            hc_mult = self.config.mhc_num_residual_streams
-            hc_dim = self.config.hidden_size * hc_mult
-            if self.config.mhc_learned_output_contract:
+            if self.config.mhc_connection_variant == "gated_residual":
+                # Qwen4-Exp exit contract for the MTP head: the same low-rank
+                # per-channel read gate + mean as the decoder exit
+                # (use_combine=False). Like the decoder, the released Qwen3.8 MTP
+                # head has no final RMSNorm after its hyper_connection_mixer
+                # (mtp.hyper_connection_mixer.* exists, mtp.norm.* does not).
+                from megatron.core.transformer.gated_residual import GatedResidualModule
+
+                self.hc_exit_contract = GatedResidualModule(
+                    self.config, layer_number=0, use_combine=False
+                )
+                self.final_layernorm = None
+            elif self.config.mhc_learned_output_contract:
+                hc_mult = self.config.mhc_num_residual_streams
+                hc_dim = self.config.hidden_size * hc_mult
                 self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
                 self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
                 self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
@@ -3107,13 +1870,6 @@ class MultiTokenPredictionLayer(MegatronModule):
                     setattr(self.hc_head_fn, "sequence_parallel", True)
                     setattr(self.hc_head_base, "sequence_parallel", True)
                     setattr(self.hc_head_scale, "sequence_parallel", True)
-
-        self.attn_res_enabled = self.config.enable_attention_residuals
-        if self.attn_res_enabled:
-            # Per-depth AttnRes output head: aggregates the trunk depth history
-            # plus this MTP depth's partial sum before its final layernorm.
-            self.final_attn_res = AttentionResidual(self.config)
-
         self.offload_context = nullcontext()
 
     def get_inner_quantization_context(self) -> AbstractContextManager:
@@ -3132,79 +1888,95 @@ class MultiTokenPredictionLayer(MegatronModule):
         hidden_states: torch.Tensor,
         packed_seq_params: Optional[PackedSeqParams] = None,
         padding_mask: Optional[torch.Tensor] = None,
-        sequence_roll_context: Optional[MTPSequenceRollContext] = None,
-        roll_depth: int = 0,
-        mtp_input_mask: Optional[Tensor] = None,
+        mtp_input_mask: Optional[torch.Tensor] = None,
     ):
-        """Roll MTP inputs once and compute the next-depth token embeddings.
+        """
+        Preprocesses input data for the Multi-Token Prediction (MTP) layers.
+
+        This function computes the decoder input and sends updated input_ids and position_ids to
+        the next layer.
 
         Args:
-            input_ids: Current-depth token IDs.
-            position_ids: Position IDs corresponding to input_ids.
-            embedding: Parent model's embedding module.
-            hidden_states: Current-depth hidden states in [s, b, h] layout.
-            packed_seq_params: Packed sequence layout metadata.
-            padding_mask: Optional padding mask rolled with input IDs.
-            sequence_roll_context: Layout-specific state shared by MTP rolls
-                in this microbatch.
-            roll_depth: Zero-based prediction depth selecting the prefetched
-                successor row for this repeated roll.
+            input_ids (torch.Tensor): The input token IDs.
+            position_ids (torch.Tensor): The position IDs corresponding to the input tokens.
+            embedding (Callable): The embedding module
+                from gpt model to compute the decoder input.
+            hidden_states (torch.Tensor): hidden states tensor of shape [s, b, h] where s is the
+                sequence length, b is the batch size, and h is the hidden size.
+            packed_seq_params (PackedSeqParams): Parameters for packed sequence processing.
+            padding_mask (torch.Tensor, optional): Padding flags of shape [b, s/tp] with
+                sequence parallelism, otherwise [b, s]. True marks padding.
+            mtp_input_mask (torch.Tensor, optional): Mask of conditioning tokens backed by
+                regular token embeddings. Shape: [b, s].
         """
         cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
 
-        # The parent model keeps a full-length mask, while subsequent MTP depths
-        # receive the SP-local mask returned below. Gather only the latter.
-        if (
-            padding_mask is not None
-            and self.config.sequence_parallel
-            and padding_mask.shape != input_ids.shape
-        ):
+        if mtp_input_mask is not None:
+            assert mtp_input_mask.shape == input_ids.shape, (
+                f"mtp_input_mask shape {mtp_input_mask.shape} must match "
+                f"input_ids shape {input_ids.shape}"
+            )
+        if padding_mask is not None and self.config.sequence_parallel:
+            # The mask is SP-sharded, while IDs and CP metadata cover the full
+            # CP-local sequence. Restore that sequence before either layout's roll.
             padding_mask = gather_from_sequence_parallel_region(
                 padding_mask.transpose(0, 1).contiguous(),
                 tensor_parallel_output_grad=False,
                 group=self.tp_group,
             ).transpose(0, 1)
-        tensors_to_roll = [input_ids]
-        fill_values = [0]
-        sequence_fields = ["input_ids"]
-        roll_position_ids = getattr(embedding, 'add_position_embedding', True)
-        if roll_position_ids:
-            tensors_to_roll.append(position_ids)
-            fill_values.append(0)
-            sequence_fields.append("position_ids")
-        if padding_mask is not None:
-            tensors_to_roll.append(padding_mask)
-            fill_values.append(True)
-            sequence_fields.append("padding_mask")
-        if mtp_input_mask is not None:
-            assert mtp_input_mask.shape == input_ids.shape, "MTP input mask must match token IDs."
-            tensors_to_roll.append(mtp_input_mask.bool())
-            fill_values.append(False)
-            sequence_fields.append("mtp_input_mask")
-
-        rolled_tensors = roll_tensor(
-            tensors_to_roll,
-            shifts=-1,
-            dims=-1,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            cp_layout=self.config.attention_cp_layout,
-            fill_values=fill_values,
-            roll_context=sequence_roll_context,
-            sequence_fields=sequence_fields,
-            roll_depth=roll_depth,
-        )
-        input_ids = rolled_tensors[0]
-        next_rolled_tensor = 1
-        if roll_position_ids:
-            position_ids = rolled_tensors[next_rolled_tensor]
-            next_rolled_tensor += 1
-        if padding_mask is not None:
-            padding_mask = rolled_tensors[next_rolled_tensor]
-            next_rolled_tensor += 1
-
-        if mtp_input_mask is not None:
-            mtp_input_mask = rolled_tensors[next_rolled_tensor].bool()
+        if self.config.attention_cp_layout == "contiguous":
+            input_ids, position_ids, padding_mask, mtp_input_mask = roll_contiguous_fields(
+                (input_ids, position_ids, padding_mask, mtp_input_mask),
+                cp_group,
+                packed_seq_params,
+                fill_values=(0, 0, True, False),
+            )
+            if mtp_input_mask is not None:
+                mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
+        else:
+            if mtp_input_mask is None:
+                input_ids, _ = roll_tensor(
+                    input_ids,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    return_sum=False,
+                )
+            else:
+                # Roll IDs and validity together so CP performs one boundary exchange.
+                token_metadata = torch.cat(
+                    (input_ids, mtp_input_mask.to(dtype=input_ids.dtype)), dim=0
+                )
+                token_metadata, _ = roll_tensor(
+                    token_metadata,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    return_sum=False,
+                )
+                input_ids, mtp_input_mask = token_metadata.chunk(2, dim=0)
+                mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
+            position_ids, _ = roll_tensor(
+                position_ids,
+                shifts=-1,
+                dims=-1,
+                cp_group=cp_group,
+                packed_seq_params=packed_seq_params,
+                return_sum=False,
+            )
+            if padding_mask is not None:
+                # Roll validity so zero-filled sequence ends remain padding.
+                valid_mask, _ = roll_tensor(
+                    ~padding_mask,
+                    shifts=-1,
+                    dims=-1,
+                    cp_group=cp_group,
+                    packed_seq_params=packed_seq_params,
+                    return_sum=False,
+                )
+                padding_mask = ~valid_mask
         if padding_mask is not None and self.config.sequence_parallel:
             padding_mask = (
                 scatter_to_sequence_parallel_region(
@@ -3213,10 +1985,23 @@ class MultiTokenPredictionLayer(MegatronModule):
                 .transpose(0, 1)
                 .contiguous()
             )
+        # embedding
         decoder_input = embedding(input_ids=input_ids, position_ids=position_ids)
+
         if mtp_input_mask is not None:
+            # Keep invalid placeholder values in the forward pass, but prevent
+            # later causal positions from updating their shared embedding rows.
             valid_decoder_input = mtp_input_mask.transpose(0, 1).unsqueeze(-1)
             decoder_input = torch.where(valid_decoder_input, decoder_input, decoder_input.detach())
+
+        # Mirror the scatter in the model's own forward (see hybrid_model.py:
+        # "the embedding skips SP scatter for models whose outer wrapper
+        # scatters instead"). Multimodal LMs build LanguageModelEmbedding with
+        # scatter_to_sequence_parallel=False so they can insert media into a
+        # full-length embedding before scattering. The MTP block calls the
+        # embedding directly and so must apply the same scatter, otherwise
+        # decoder_input stays full-length while the backbone hidden_states
+        # arrive sequence-parallel sharded and _concat_embeddings fails.
         if self.config.sequence_parallel and not getattr(
             embedding, "scatter_to_sequence_parallel", True
         ):
@@ -3228,12 +2013,13 @@ class MultiTokenPredictionLayer(MegatronModule):
         hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
         # make_viewless_tensor no-ops when hidden_states is not a view (_base is None),
         # which happens after detach() with mtp_detach_heads. Activation
-        # checkpointing requires at least one differentiable tensor input, so keep
-        # MTP parameter gradients enabled explicitly.
+        # checkpointing (CheckpointFunction.apply) requires at least one input tensor
+        # with requires_grad=True to produce a differentiable output, so we ensure it
+        # here to maintain gradient flow to MTP layer parameters.
         if not hidden_states.requires_grad:
             hidden_states.requires_grad_(True)
 
-        return input_ids, position_ids, padding_mask, mtp_input_mask, decoder_input, hidden_states
+        return (input_ids, position_ids, padding_mask, mtp_input_mask, decoder_input, hidden_states)
 
     def _get_precomputed_embeddings(self, decoder_input: torch.Tensor, hidden_states: torch.Tensor):
         """Prepare externally composed embeddings for an MTP depth."""
@@ -3261,35 +2047,33 @@ class MultiTokenPredictionLayer(MegatronModule):
         """
         decoder_input = apply_module(self.enorm)(decoder_input)
         decoder_input = make_viewless_tensor(inp=decoder_input, requires_grad=True, keep_graph=True)
-
         if self.mhc_enabled:
-            n = self.config.num_residual_streams
+            n = self.config.mhc_num_residual_streams
             h = self.config.hidden_size
             # hidden_states is [s, b, n*h] (multi-stream).
-            # hnorm operates per-stream on the h dimension.
-            s, b, _ = hidden_states.shape
-            hs_streams = hidden_states.view(s, b, n, h)
-            hs_streams = apply_module(self.hnorm)(hs_streams)
-            hs_streams = make_viewless_tensor(inp=hs_streams, requires_grad=True, keep_graph=True)
-            # e_proj/h_proj are column-parallel projections on the same TP group with
-            # gather_output=False, so both outputs hold the same hidden partition.
-            # Add within the partition first, then gather once across TP ranks.
-            e_out, _ = self.e_proj(decoder_input)
-            # h_proj: applied per-stream on the h dimension
-            h_out, _ = self.h_proj(hs_streams)
-            s, b, n, _ = h_out.shape
-            hidden_states = e_out.unsqueeze(2) + h_out
-            if InferenceMode.is_active():
-                hidden_states = inference_all_gather_from_tensor_model_parallel_region(
-                    hidden_states, self.tp_group, self.config, barrier_before=True
+            # hnorm operates per-stream on the h dimension: mHC applies one [h] norm to every
+            # stream; gated_residual applies the grouped [n*h] norm on the flat tensor (per-stream
+            # statistics, per-channel gamma) and then splits the streams.
+            seq_len, batch_size, _ = hidden_states.shape
+            if self.config.mhc_connection_variant == "gated_residual":
+                hidden_streams = apply_module(self.hnorm)(hidden_states).view(
+                    seq_len, batch_size, n, h
                 )
             else:
-                hidden_states = gather_from_tensor_model_parallel_region(
-                    hidden_states, group=self.tp_group
-                )
-            # Combine and flatten back to [s, b, n*h].
-            s, b, n, h = hidden_states.shape
-            hidden_states = hidden_states.reshape(s, b, n * h)
+                hidden_streams = hidden_states.view(seq_len, batch_size, n, h)
+                hidden_streams = apply_module(self.hnorm)(hidden_streams)
+            hidden_streams = make_viewless_tensor(
+                inp=hidden_streams, requires_grad=True, keep_graph=True
+            )
+            embedded, _ = self.e_proj(decoder_input)
+            embedded = gather_from_tensor_model_parallel_region(embedded, group=self.tp_group)
+            projected_hidden, _ = self.h_proj(hidden_streams)
+            projected_hidden = gather_from_tensor_model_parallel_region(
+                projected_hidden, group=self.tp_group
+            )
+            seq_len, batch_size, n, h = projected_hidden.shape
+            embedded = embedded.unsqueeze(2).expand(seq_len, batch_size, n, h)
+            hidden_states = (embedded + projected_hidden).reshape(seq_len, batch_size, n * h)
             if self.sequence_parallel:
                 hidden_states = scatter_to_sequence_parallel_region(
                     hidden_states, group=self.tp_group
@@ -3319,7 +2103,6 @@ class MultiTokenPredictionLayer(MegatronModule):
         self,
         hidden_states: Tensor,
         decoder_input: Tensor,
-        input_ids: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         padding_mask: Optional[torch.Tensor] = None,
         context: Optional[torch.Tensor] = None,
@@ -3333,7 +2116,6 @@ class MultiTokenPredictionLayer(MegatronModule):
         sequence_len_offset: Optional[torch.Tensor] = None,
         packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
         cp_layout_plan: Optional[THDCPLayoutPlan] = None,
-        attn_res_sources: Optional[tuple] = None,
     ) -> torch.Tensor:
         """
         Concatenates embeddings with hidden states and then applies transformer layer forward.
@@ -3365,12 +2147,6 @@ class MultiTokenPredictionLayer(MegatronModule):
             # FP8GlobalStateManager.is_first_fp8_module() is True so that the fp8 weight caching
             # can be triggered correctly.
             with transformer_layer_quantization_context:
-                # Only AttnRes-enabled inner layers (a nested AttnRes HybridStack or
-                # the GPT AttnResTransformerLayer) accept the trunk depth-source
-                # tuple; plain MTP inner layers must not see the keyword.
-                attn_res_kwargs = (
-                    {"attn_res_sources": attn_res_sources} if self.attn_res_enabled else {}
-                )
                 if self.is_hybrid_mtp:
                     hidden_states = self.mtp_model_layer(
                         hidden_states=hidden_states,
@@ -3379,10 +2155,8 @@ class MultiTokenPredictionLayer(MegatronModule):
                         rotary_pos_emb=rotary_pos_emb,
                         inference_context=inference_params,
                         packed_seq_params=packed_seq_params,
-                        input_ids=input_ids,
                         packed_seq_params_by_layout=packed_seq_params_by_layout,
                         cp_layout_plan=cp_layout_plan,
-                        **attn_res_kwargs,
                     )
                 else:
                     # GPT path: single TransformerLayer
@@ -3399,32 +2173,22 @@ class MultiTokenPredictionLayer(MegatronModule):
                         packed_seq_params=packed_seq_params,
                         sequence_len_offset=sequence_len_offset,
                         padding_mask=padding_mask,
-                        input_ids=input_ids,
-                        **attn_res_kwargs,
                     )
 
         if not self.mhc_enabled:
-            hidden_states = self._postprocess(hidden_states, attn_res_sources=attn_res_sources)
+            hidden_states = self._postprocess(hidden_states)
 
         return hidden_states
 
-    def _postprocess(self, hidden_states: torch.Tensor, attn_res_sources: Optional[tuple] = None):
+    def _postprocess(self, hidden_states: torch.Tensor):
         """
         Postprocesses the output of the transformer layers.
         """
 
-        if self.attn_res_enabled:
-            assert (
-                attn_res_sources is not None
-            ), "AttnRes MTP postprocess requires the trunk depth-source tuple."
-            # Per-depth output head: this depth's partial sum joins the trunk
-            # depth history for the final aggregation.
-            nvtx_range_push(msg="attn_res.mtp_final_aggregate")
-            hidden_states = self.final_attn_res([*attn_res_sources, hidden_states])
-            nvtx_range_pop(msg="attn_res.mtp_final_aggregate")
-
         if self.mhc_enabled:
-            if self.config.mhc_learned_output_contract:
+            if self.config.mhc_connection_variant == "gated_residual":
+                hidden_states = self.hc_exit_contract(hidden_states)
+            elif self.config.mhc_learned_output_contract:
                 hidden_states = learned_output_contract(
                     hidden_states,
                     self.hc_head_fn,
@@ -3444,8 +2208,10 @@ class MultiTokenPredictionLayer(MegatronModule):
                     .to(hidden_states.dtype)
                 )
 
-        # Layer norm before shared head layer.
-        hidden_states = apply_module(self.final_layernorm)(hidden_states)
+        # Layer norm before shared head layer (None for the gated-residual variant, whose
+        # exit contract is the last normalization).
+        if self.final_layernorm is not None:
+            hidden_states = apply_module(self.final_layernorm)(hidden_states)
         # TENorm produces a "viewed" tensor. This will result in schedule.py's
         # deallocate_output_tensor() throwing an error, so a viewless tensor is
         # created to prevent this.
@@ -3490,7 +2256,6 @@ class MultiTokenPredictionLayer(MegatronModule):
         hidden_states = self._proj_and_transformer_layer(
             hidden_states=hidden_states,
             decoder_input=decoder_input,
-            input_ids=next_token_ids,
             attention_mask=attention_mask,
             rotary_pos_emb=rotary_pos_emb,
             rotary_pos_cos=rotary_pos_cos,
@@ -3505,7 +2270,6 @@ class MultiTokenPredictionLayer(MegatronModule):
         self,
         hidden_states: Tensor,
         decoder_input: Tensor,
-        input_ids: Optional[Tensor] = None,
         attention_mask: Optional[Tensor] = None,
         padding_mask: Optional[Tensor] = None,
         context: Optional[Tensor] = None,
@@ -3532,6 +2296,7 @@ class MultiTokenPredictionLayer(MegatronModule):
           context entered before ``te_checkpoint``; see the
           ``outer_quantization_context`` block below.
         """
+
         assert (
             not self.is_hybrid_mtp
         ), "Hybrid MTP delegates full activation recomputation to its nested HybridStack."
@@ -3539,7 +2304,6 @@ class MultiTokenPredictionLayer(MegatronModule):
         def custom_forward(
             hidden_states,
             decoder_input,
-            input_ids,
             attention_mask,
             padding_mask,
             context,
@@ -3552,7 +2316,6 @@ class MultiTokenPredictionLayer(MegatronModule):
             return self._proj_and_transformer_layer(
                 hidden_states=hidden_states,
                 decoder_input=decoder_input,
-                input_ids=input_ids,
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 context=context,
@@ -3598,7 +2361,6 @@ class MultiTokenPredictionLayer(MegatronModule):
                 self.tp_group,
                 hidden_states,
                 decoder_input,
-                input_ids,
                 attention_mask,
                 padding_mask,
                 context,
@@ -3611,7 +2373,9 @@ class MultiTokenPredictionLayer(MegatronModule):
             )
 
         if self.config.recompute_method == 'uniform':
-            # A legacy GPT MTP layer is already a single Transformer-layer recompute unit.
+            # Uniformly divide the total number of Transformer layers and checkpoint
+            # the input activation of each divided chunk.
+            # A method to further reduce memory usage reducing checkpoints.
             assert (
                 self.config.recompute_num_layers == 1
             ), "recompute_num_layers must be 1 for MTP recompute"
@@ -3625,7 +2389,6 @@ class MultiTokenPredictionLayer(MegatronModule):
             outputs = self._proj_and_transformer_layer(
                 hidden_states=hidden_states,
                 decoder_input=decoder_input,
-                input_ids=input_ids,
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 context=context,
@@ -3660,15 +2423,12 @@ class MultiTokenPredictionLayer(MegatronModule):
         attention_bias: Optional[Tensor] = None,
         inference_params: Optional[InferenceParams] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_roll_context: Optional[MTPSequenceRollContext] = None,
-        roll_depth: int = 0,
         sequence_len_offset: Optional[Tensor] = None,
         embedding=None,
         decoder_input: Optional[Tensor] = None,
         mtp_input_mask: Optional[Tensor] = None,
         packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
         cp_layout_plan: Optional[THDCPLayoutPlan] = None,
-        attn_res_sources: Optional[tuple] = None,
     ):
         """
         Execute the forward pass through the Multi-Token Prediction (MTP) layer.
@@ -3685,15 +2445,9 @@ class MultiTokenPredictionLayer(MegatronModule):
             rotary_pos_emb (Tensor, optional): Rotary positional embeddings.
             rotary_pos_cos (Tensor, optional): Cosine component of rotary positional embeddings.
             rotary_pos_sin (Tensor, optional): Sine component of rotary positional embeddings.
-            sequence_roll_context: Layout-specific state shared by MTP rolls
-                in this microbatch.
-            roll_depth: Zero-based prediction depth selecting the prefetched
-                successor row for this repeated roll.
             sequence_len_offset (Tensor, optional): Offset for sequence length, if applicable.
             embedding (Callable): The embedding module from gpt model to compute the decoder input.
             mtp_input_mask (Tensor, optional): Mask of valid MTP conditioning tokens.
-            attn_res_sources (tuple, optional): Immutable trunk depth-source tuple consumed
-                by this depth's AttnRes aggregations when Attention Residuals are enabled.
 
         Returns:
             Union[Tensor, Tuple[Tensor, Tensor]]: The output hidden states tensor of shape
@@ -3717,8 +2471,6 @@ class MultiTokenPredictionLayer(MegatronModule):
                 hidden_states=hidden_states,
                 packed_seq_params=packed_seq_params,
                 mtp_input_mask=mtp_input_mask,
-                sequence_roll_context=sequence_roll_context,
-                roll_depth=roll_depth,
             )
         else:
             decoder_input, hidden_states = self._get_precomputed_embeddings(
@@ -3732,13 +2484,9 @@ class MultiTokenPredictionLayer(MegatronModule):
             self.config.recompute_granularity == 'full' and self.training and not self.is_hybrid_mtp
         )
         if use_outer_recompute:
-            assert (
-                not self.attn_res_enabled
-            ), "Attention residuals do not support full recompute (rejected in config)."
             hidden_states = self._checkpointed_forward(
                 hidden_states=hidden_states,
                 decoder_input=decoder_input,
-                input_ids=input_ids,
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 context=context,
@@ -3754,15 +2502,9 @@ class MultiTokenPredictionLayer(MegatronModule):
                 cp_layout_plan=cp_layout_plan,
             )
         else:
-            # Thread the depth sources only when attention residuals are on, so overrides of
-            # ``_proj_and_transformer_layer`` with the pre-AttnRes signature keep working.
-            attn_res_kwargs = (
-                {"attn_res_sources": attn_res_sources} if self.attn_res_enabled else {}
-            )
             hidden_states = self._proj_and_transformer_layer(
                 hidden_states=hidden_states,
                 decoder_input=decoder_input,
-                input_ids=input_ids,
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 context=context,
@@ -3776,7 +2518,6 @@ class MultiTokenPredictionLayer(MegatronModule):
                 sequence_len_offset=sequence_len_offset,
                 packed_seq_params_by_layout=packed_seq_params_by_layout,
                 cp_layout_plan=cp_layout_plan,
-                **attn_res_kwargs,
             )
 
         return hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask
@@ -3842,8 +2583,6 @@ class MultiTokenPredictionInputs:
     mtp_input_mask: Optional[Tensor]
     packed_seq_params: Optional[PackedSeqParams]
     padding_mask: Optional[Tensor] = None
-    # Immutable trunk depth-source tuple (Attention Residuals), in the MTP layout.
-    attn_res_sources: Optional[tuple] = None
 
 
 def _get_mtp_block_submodules(
@@ -3914,8 +2653,6 @@ class MultiTokenPredictionBlock(MegatronModule):
     ):
         """
         Args:
-            hash_moe_layer_threshold (int, optional): Global Hybrid layer-number threshold passed
-                to each nested MTP HybridStack.
             name (str | None): module instance name passed top-down from its paranet module
         """
         super().__init__(config=config)
@@ -4039,23 +2776,12 @@ class MultiTokenPredictionBlock(MegatronModule):
         packed_seq_params: Optional[PackedSeqParams],
         cp_batch: Optional[ContextParallelBatch],
         padding_mask: Optional[Tensor] = None,
-        attn_res_sources: Optional[tuple] = None,
     ) -> MultiTokenPredictionInputs:
         """Prepare MTP inputs, including the batch-major, optionally SP-sharded padding mask."""
         source_layout = (
-            cp_batch.boundary_layout
-            if cp_batch is not None
-            else (
-                self.config.linear_cp_layout
-                if getattr(self.config, "_linear_cp_layout_explicit", True)
-                else self.config.cp_partition_mode
-            )
+            cp_batch.boundary_layout if cp_batch is not None else self.config.linear_cp_layout
         )
-        target_layout = (
-            self.config.attention_cp_layout
-            if getattr(self.config, "_linear_cp_layout_explicit", True)
-            else source_layout
-        )
+        target_layout = self.config.attention_cp_layout
         runtime_cp_group = resolve_cp_group(self.cp_group, packed_seq_params)
         assert runtime_cp_group is not None, "MTP requires a context-parallel group"
         runtime_tp_cp_group = resolve_tp_cp_group(
@@ -4065,11 +2791,6 @@ class MultiTokenPredictionBlock(MegatronModule):
             tp_group=self.tp_group,
         )
         requires_conversion = runtime_cp_group.size() > 1 and source_layout != target_layout
-        padding_mask_is_replicated = (
-            padding_mask is not None
-            and self.sequence_parallel
-            and padding_mask.shape[1] != hidden_states.shape[0]
-        )
 
         if requires_conversion:
             if cp_batch is None:
@@ -4106,14 +2827,12 @@ class MultiTokenPredictionBlock(MegatronModule):
                     runtime_tp_cp_group,
                     cp_batch.thd_plan,
                 )
-            if attn_res_sources is not None:
-                # Every trunk depth source is an [s, b, h] activation in the
-                # decoder layout. MTP depths aggregate them token-aligned with
-                # the converted trunk hidden state, so convert each one the same
-                # way; the result stays an immutable tuple.
-                attn_res_sources = tuple(
-                    convert_cp_layout(
-                        source,
+            if padding_mask is not None:
+                # Convert validity so any new THD padding slots (zero-filled by
+                # layout conversion) remain excluded from routing.
+                padding_mask = (
+                    ~convert_cp_layout(
+                        (~padding_mask).transpose(0, 1).contiguous(),
                         source_layout,
                         target_layout,
                         runtime_cp_group,
@@ -4122,27 +2841,9 @@ class MultiTokenPredictionBlock(MegatronModule):
                         runtime_tp_cp_group,
                         cp_batch.thd_plan,
                     )
-                    for source in attn_res_sources
+                    .transpose(0, 1)
+                    .contiguous()
                 )
-            if padding_mask is not None:
-                # Convert validity so any new THD padding slots (zero-filled by
-                # layout conversion) remain excluded from routing.
-                validity = (~padding_mask).transpose(0, 1).unsqueeze(-1).contiguous()
-                if padding_mask_is_replicated:
-                    validity = scatter_to_sequence_parallel_region(validity, group=self.tp_group)
-                validity = convert_cp_layout(
-                    validity,
-                    source_layout,
-                    target_layout,
-                    runtime_cp_group,
-                    self.sequence_parallel,
-                    self.tp_group,
-                    runtime_tp_cp_group,
-                    cp_batch.thd_plan,
-                )
-                if padding_mask_is_replicated:
-                    validity = gather_from_sequence_parallel_region(validity, group=self.tp_group)
-                padding_mask = (~validity).squeeze(-1).transpose(0, 1).contiguous()
             packed_seq_params = cp_batch.get_packed_seq_params(target_layout)
             layout_batch = cp_batch.get_batch(target_layout)
             input_ids = layout_batch["tokens"]
@@ -4163,7 +2864,6 @@ class MultiTokenPredictionBlock(MegatronModule):
             mtp_input_mask=mtp_input_mask,
             packed_seq_params=packed_seq_params,
             padding_mask=padding_mask,
-            attn_res_sources=attn_res_sources,
         )
 
     def _build_layers(self, pg_collection):
@@ -4259,6 +2959,7 @@ class MultiTokenPredictionBlock(MegatronModule):
                 ]
             )
 
+    @nvtx_decorator(message="MTP::block")
     def forward(
         self,
         input_ids: Optional[Tensor],
@@ -4274,7 +2975,6 @@ class MultiTokenPredictionBlock(MegatronModule):
         attention_bias: Optional[Tensor] = None,
         inference_params: Optional[InferenceParams] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_roll_context: Optional[MTPSequenceRollContext] = None,
         sequence_len_offset: Optional[Tensor] = None,
         extra_block_kwargs: Optional[dict] = None,
         embedding=None,
@@ -4283,7 +2983,6 @@ class MultiTokenPredictionBlock(MegatronModule):
         mhc_multistream: Optional[Tensor] = None,
         packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
         cp_layout_plan: Optional[THDCPLayoutPlan] = None,
-        attn_res_sources: Optional[tuple] = None,
     ) -> Tensor:
         """
         Perform the forward pass through all of the MTP modules.
@@ -4295,16 +2994,7 @@ class MultiTokenPredictionBlock(MegatronModule):
                 used as the input to MTP depths when hyper connections are enabled.
             attention_mask (Tensor): Boolean tensor of shape [1, 1, s, s] for masking
                 self-attention.
-            padding_mask (Tensor, optional): Padding mask for MoE routing (True = padded).
-                Each MTP layer rolls this mask in sync with input_ids/position_ids using
-                a True field fill value so boundary positions are marked as padded.
-            sequence_roll_context: Layout-specific metadata shared across all MTP
-                depths.
             mtp_input_mask (Tensor, optional): Mask of valid MTP conditioning tokens.
-            attn_res_sources: Complete immutable trunk depth-source tuple used by
-                every MTP depth when Attention Residuals are enabled. With
-                ``mtp_detach_heads``, the tuple is detached together with the
-                trunk hidden state before entering the first depth.
 
         Returns:
             (Tensor): The mtp loss tensor of shape [b, s].
@@ -4321,10 +3011,6 @@ class MultiTokenPredictionBlock(MegatronModule):
 
         if self.config.mtp_detach_heads:
             hidden_states = hidden_states.detach()
-            if attn_res_sources is not None:
-                # Keep the detach semantics: MTP depths must not backprop into
-                # the trunk through the depth-source history either.
-                attn_res_sources = tuple(source.detach() for source in attn_res_sources)
 
         hidden_state_mixing_enabled = self.config.mtp_hsm and self.training
         if hidden_state_mixing_enabled:
@@ -4346,15 +3032,8 @@ class MultiTokenPredictionBlock(MegatronModule):
                 if padding_mask is not None:
                     # Precomputed embeddings bypass the layer's _get_embeddings,
                     # so shift validity here alongside those embeddings.
-                    valid_mask = (~padding_mask).transpose(0, 1).contiguous()
-                    if self.sequence_parallel and valid_mask.shape[0] != decoder_input.shape[0]:
-                        # The parent may supply a full CP-local mask. Match the
-                        # embedding shard before the roll gathers its SP slices.
-                        valid_mask = scatter_to_sequence_parallel_region(
-                            valid_mask, group=self.tp_group
-                        )
                     valid_mask, _ = roll_tensor_precomputed_embeddings(
-                        valid_mask,
+                        (~padding_mask).transpose(0, 1).contiguous(),
                         shifts=-1,
                         dims=0,
                         sp_group=self.tp_group if self.sequence_parallel else None,
@@ -4444,15 +3123,12 @@ class MultiTokenPredictionBlock(MegatronModule):
                 rotary_pos_cos=rotary_pos_cos,
                 rotary_pos_sin=rotary_pos_sin,
                 packed_seq_params=packed_seq_params,
-                sequence_roll_context=sequence_roll_context,
-                roll_depth=iteration,
                 packed_seq_params_by_layout=packed_seq_params_by_layout,
                 cp_layout_plan=cp_layout_plan,
                 sequence_len_offset=sequence_len_offset,
                 embedding=embedding,
                 decoder_input=decoder_input,
                 mtp_input_mask=mtp_input_mask,
-                attn_res_sources=attn_res_sources,
                 **(extra_block_kwargs or {}),
             )
 

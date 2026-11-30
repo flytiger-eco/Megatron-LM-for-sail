@@ -7,6 +7,7 @@ import time
 
 _PROGRAM_START_TIME = time.time()
 
+import logging
 
 from megatron.rank_log_setup import suppress_duplicate_logs_off_rank0
 
@@ -26,12 +27,7 @@ from megatron.core.datasets.data_schedule import get_batch_on_this_rank_for_sequ
 from megatron.core.enums import ModelType
 from megatron.core.models.gpt import GPTModel
 from megatron.core.package_info import __version__ as mcore_version
-from megatron.core.packed_seq_params import (
-    PackedSeqParams,
-    get_thd_padding_kwargs,
-    pad_sequence_for_thd,
-    resolve_thd_tail_padding_policy,
-)
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import get_context_parallel_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
@@ -68,7 +64,10 @@ from megatron.training.arguments import parse_and_validate_args
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
-from megatron.training.utils import is_first_or_last_pipeline_stage, prepare_packed_seq_params
+from megatron.training.utils import (
+    get_pipeline_prefetched_tokens,
+    is_first_or_last_pipeline_stage,
+)
 from model_provider import model_provider
 
 try:
@@ -78,13 +77,11 @@ try:
     from megatron.post_training.utils import maybe_enable_modelopt
 
     has_nvidia_modelopt = True
-except ImportError as error:
-    missing_module = error.name or ""
-    if missing_module != "modelopt" and not missing_module.startswith("modelopt."):
-        raise
+except ImportError:
     has_nvidia_modelopt = False
 
 stimer = StragglerDetector()
+logger = logging.getLogger(__name__)
 
 # Canonical, ordered schema of the fields ``get_batch`` returns. Kept alphabetical
 # to match the historical ``sorted(batch.keys())`` order that callers unpack into.
@@ -97,8 +94,6 @@ BATCH_KEYS = [
     "local_cp_size",
     "loss_mask",
     "max_seqlen",
-    # Dev-only varlen SBHD validation field; see needs_padding_mask in get_batch.
-    "padding_mask",
     "position_ids",
     "tokens",
 ]
@@ -120,7 +115,7 @@ def get_batch(
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(
                 required_pgs=["tp", "pp", "cp", "tp_cp", "dynamic_cp", "dynamic_tp_cp"]
             )
-        batch = get_batch_on_this_rank_for_sequence_packing(
+        return get_batch_on_this_rank_for_sequence_packing(
             data_iterator,
             vpp_size=cfg.model.transformer.virtual_pipeline_model_parallel_size,
             mtp_on_this_rank=mtp_on_this_rank_func(
@@ -136,32 +131,12 @@ def get_batch(
             pg_collection=pg_collection,
             config=cfg.model.transformer,
         )
-        # NOTE(nightly-sync 26_10_2026): restored dev-only frontend hook. Main's DCP V2
-        # rewrite (ea99fdfce) returned the scheduler's tuple directly, dropping this call.
-        # Main has no prepare_packed_seq_params at all, so this is a merge accident, not an
-        # intentional removal: cp_balanced_indexer still raises "The frontend must call
-        # prebuild_balanced_layouts before model forward" without it, and dev's
-        # tests/unit_tests/data/test_get_batch.py::
-        # test_gpt_scheduler_prebuilds_balanced_indexer_from_normalized_config asserts it
-        # runs off the normalized TransformerConfig rather than raw args.
-        prepare_packed_seq_params(batch[5], cfg.model.transformer, cp_group=pg_collection.cp)
-        return batch
 
     cp_size = cfg.model.transformer.context_parallel_size
     tp_rank = mpu.get_tensor_model_parallel_rank()
     is_sft = args.sft
     has_cu_seqlens = is_sft or args.dataloader_inter_document_masking
     create_attention_mask_in_dataloader = args.create_attention_mask_in_dataloader
-    # NOTE(nightly-sync 26_10_2026): restored dev-only plumbing, the same feature already
-    # restored in pretrain_hybrid.get_batch. Main's DCP V2 rewrite of this function
-    # (ea99fdfce) dropped all three of dev's varlen-SBHD references here, but the callee in
-    # megatron/core/utils.py still takes needs_padding_mask and megatron/core/context_parallel
-    # still partitions "padding_mask" (with fill_value=True), so the caller was the only side
-    # that lost it. Dev's tests/unit_tests/data/test_varlen_dataset.py::
-    # test_sbhd_get_batch_returns_dataset_padding_mask asserts the mask survives this handoff.
-    needs_padding_mask = getattr(args, "use_varlen_dataset", False) and getattr(
-        args, "varlen_sbhd_validation", False
-    )
     # Use the caller's pipeline group when it is given, so a model on its own grid places MTP by
     # the same group the model uses (GPTModel/HybridModel read pg_collection.pp).
     pp_group = pg_collection.pp if pg_collection is not None else None
@@ -181,9 +156,14 @@ def get_batch(
         not is_first_or_last_pipeline_stage(vp_stage)
         and not mtp_on_this_rank
         and not has_cu_seqlens
-        and not needs_padding_mask
     ):
-        return [None for _ in BATCH_KEYS]
+        if not getattr(args, "engram_enabled", False):
+            return [None for _ in BATCH_KEYS]
+        # Engram layers on middle stages consume the pipeline-prefetched tokens. No other
+        # field of the batch reaches this stage, and none is needed to hash n-grams.
+        middle_batch = {key: None for key in BATCH_KEYS}
+        middle_batch['tokens'] = get_pipeline_prefetched_tokens(data_iterator)
+        return [middle_batch[key] for key in BATCH_KEYS]
 
     batch = {}
     if tp_rank == 0:
@@ -210,35 +190,52 @@ def get_batch(
         pipeline_model_parallel_size=cfg.model.transformer.pipeline_model_parallel_size,
         is_pipeline_first_stage=mpu.is_pipeline_first_stage(),
         is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
-        needs_padding_mask=needs_padding_mask,
     )
-    # Non-validation TP receivers do not allocate this optional field.
-    batch.setdefault("padding_mask", None)
 
     batch = flatten_batch_for_packed_sequences(batch)
 
-    # NOTE(nightly-sync 26_10_2026): `and not needs_padding_mask` restores dev's gating. Dev
-    # reached this reduced path only when is_packed_sequence was set, which varlen SBHD
-    # validation never sets, so dev's middle stages fell through to the full CP-partitioned
-    # batch -- every stage needs the mask so its local MoE layers exclude physical padding.
-    # Main cannot regress here: with needs_padding_mask set and has_cu_seqlens False, main's
-    # own `assert has_cu_seqlens` below would already fire, so main never ran this config.
-    if (
-        not is_first_or_last_pipeline_stage(vp_stage)
-        and not mtp_on_this_rank
-        and not needs_padding_mask
-    ):
+    if getattr(args, "engram_enabled", False):
+        prefetched_tokens = get_pipeline_prefetched_tokens(data_iterator)
+        if getattr(args, "engram_verify_training", False) and batch.get('tokens') is not None:
+            # The last pipeline stage consumes its own iterator for labels; its tokens must
+            # match the batch broadcast from the first stage or the sampler states diverged.
+            # Packed rows are compared on the common prefix: the local row is still unpadded
+            # here while the prefetched row is already zero-padded to the sequence capacity.
+            local_tokens = batch['tokens'].to(
+                device=prefetched_tokens.device, dtype=prefetched_tokens.dtype
+            )
+            common_length = min(local_tokens.shape[-1], prefetched_tokens.shape[-1])
+            assert torch.equal(
+                local_tokens[..., :common_length], prefetched_tokens[..., :common_length]
+            ), (
+                "Engram pipeline-prefetched tokens do not match this rank's own data iterator; "
+                "the data sampler state has diverged across pipeline stages."
+            )
+        if batch.get('tokens') is not None:
+            # Keep the batch's own unpadded length: pad_sequence_for_thd derives the local
+            # valid length from the token shape. Substituting the padded row here would
+            # silently mark the dummy tail as valid for MoE routing statistics.
+            batch['tokens'] = prefetched_tokens[..., : batch['tokens'].shape[-1]]
+        else:
+            # Packed middle stages never run pad_sequence_for_thd; use the full padded row
+            # so hash and hidden lengths match the fixed pipeline activation shape.
+            batch['tokens'] = prefetched_tokens
+
+    if not is_first_or_last_pipeline_stage(vp_stage) and not mtp_on_this_rank:
         assert has_cu_seqlens
-        # NOTE(nightly-sync 26_10_2026): keyed rather than positional. This was a 10-element
-        # tuple hand-aligned to BATCH_KEYS; restoring dev's "padding_mask" entry made that
-        # alignment silently wrong, so build it by key like the full return below does.
-        reduced = {
-            **dict.fromkeys(BATCH_KEYS),
-            'cu_seqlens': batch['cu_seqlens'],
-            'cu_seqlens_padded': batch['cu_seqlens_padded'],
-            'max_seqlen': batch['max_seqlen'],
-        }
-        return [reduced[key] for key in BATCH_KEYS]
+        return (
+            None,
+            batch['cu_seqlens'],
+            batch['cu_seqlens_padded'],
+            None,
+            None,
+            None,
+            None,
+            batch['max_seqlen'],
+            None,
+            # Engram layers on middle stages consume the pipeline-prefetched tokens.
+            batch.get('tokens') if getattr(args, "engram_enabled", False) else None,
+        )
 
     batch = get_batch_on_this_cp_rank(
         batch,
@@ -262,7 +259,12 @@ SPIKY_LOSS_FACTOR = 10
 
 @lru_cache(maxsize=1)
 def _build_cached_logits_loss_func(
-    logprobs_dir, decode_threads, msc_prefetch_depth, kd_loss_alpha, ignore_errors, ignore_hash
+    logprobs_dir,
+    decode_threads,
+    msc_prefetch_depth,
+    kd_loss_alpha,
+    ignore_errors,
+    ignore_hash,
 ):
     """Build (once) the offline knowledge-distillation loss callable for cached logits.
 
@@ -375,7 +377,7 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
             data_iterator, vp_stage, pg_collection=get_attr_wrapped_model(model, "pg_collection")
         )
 
-        # Only populated by the has_cu_seqlens (--sft) BATCH_KEYS branch below;
+        # Only populated by the has_cu_seqlens (--sft) 10-tuple branch below;
         # stays None for the 6-/7-tuple (unpacked) batch shapes.
         cu_seqlens = None
         cu_seqlens_padded = None
@@ -403,15 +405,11 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
                 local_cp_size,
                 loss_mask,
                 max_seqlen,
-                # NOTE(nightly-sync 26_10_2026): restored dev-only BATCH_KEYS entry, so this
-                # branch now binds the mask instead of hardcoding None. This is the consumer
-                # side of needs_padding_mask in get_batch -- varlen SBHD validation needs the
-                # mask on every PP stage for its local MoE layers.
-                padding_mask,
                 position_ids,
                 tokens,
             ) = batch
 
+            padding_mask = None
             packed_seq_params = None
             if cu_seqlens is not None:
                 # Squeeze the batch dim: the batch dict keeps cu_seqlens as (1, N)
@@ -437,50 +435,6 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
                     cp_group=dynamic_cp_group,
                     tokens_per_sample=args.seq_length,
                 )
-                # NOTE(nightly-sync 26_10_2026): restored dev-only post-pack THD padding for the
-                # non-scheduler path. Main's DCP V2 rewrite (ea99fdfce) moved this
-                # PackedSeqParams construction out of get_batch, where dev padded the CP-local
-                # batch. As on dev, middle stages without sequence tensors keep their raw
-                # boundaries and prepare them against the full sequence capacity.
-                model_config = get_attr_wrapped_model(model, "config")
-                model_pg_collection = get_attr_wrapped_model(model, "pg_collection")
-                static_cp_group = getattr(model_pg_collection, "cp", None)
-                raw_metadata = all(tensor is None for tensor in (tokens, labels, padding_mask))
-                if model_config.pad_packed_seq_alignment is not None and not raw_metadata:
-                    alignment, target_len, max_num_seqs = get_thd_padding_kwargs(
-                        model_config.pad_packed_seq_alignment,
-                        model_config.max_seqlen_per_dp_cp_rank,
-                        model_config.thd_max_packed_sequences,
-                        model_config.cuda_graph_impl != "none",
-                    )
-                    tokens, labels, loss_mask, position_ids, packed_seq_params, padding_mask = (
-                        pad_sequence_for_thd(
-                            tokens,
-                            labels,
-                            loss_mask,
-                            position_ids,
-                            packed_seq_params,
-                            alignment=alignment,
-                            target_len=target_len,
-                            max_num_seqs=max_num_seqs,
-                            tail_padding_policy=resolve_thd_tail_padding_policy(model_config),
-                            padding_mask=padding_mask,
-                            cp_group=static_cp_group,
-                        )
-                    )
-                # NOTE(nightly-sync 26_10_2026): restored dev-only hook. Dev prepared every
-                # PackedSeqParams it produced, and pretrain_hybrid.forward_step carries the
-                # same call. Main's DCP V2 rewrite (ea99fdfce) moved this construction out of
-                # get_batch, so metadata built here never passes through the scheduler branch
-                # that prepares it, leaving finalize_packed_seq_params to never resolve the
-                # THD CP routes. Scoped to this branch so the scheduler path, already prepared
-                # in get_batch, is not finalized twice.
-                prepare_packed_seq_params(
-                    packed_seq_params,
-                    model_config,
-                    capacity=args.seq_length if raw_metadata else None,
-                    cp_group=static_cp_group,
-                )
 
         # Offline logits KD: record this microbatch's global (un-CP-sharded)
         # document boundaries so the saver can persist them alongside the
@@ -495,6 +449,18 @@ def forward_step(data_iterator, model: GPTModel, return_schedule_plan: bool = Fa
             )
 
     timers('batch-generator').stop()
+
+    if getattr(args, "engram_verify_training", False):
+        flat_tokens = tokens.reshape(-1).to(torch.int64)
+        positions = torch.arange(
+            1, flat_tokens.numel() + 1, dtype=torch.int64, device=flat_tokens.device
+        )
+        logger.info(
+            "[Engram batch] "
+            f"rank={torch.distributed.get_rank()} iteration={args.curr_iteration + 1} "
+            f"token_sum={flat_tokens.sum().item()} "
+            f"token_ordered_checksum={(flat_tokens * positions).sum().item()}"
+        )
 
     with stimer:
         if return_schedule_plan:
