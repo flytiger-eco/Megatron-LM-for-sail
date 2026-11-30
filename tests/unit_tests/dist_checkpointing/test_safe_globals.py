@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from megatron.core.safe_globals import SafeUnpickler
+from megatron.core.transformer.attention import QKVLayout
 from megatron.core.utils import is_torch_min_version
 from tests.unit_tests.test_utilities import Utils
 
@@ -23,18 +24,20 @@ class UnsafeClass:
 
 
 class TestSafeGlobals:
-    def test_safe_globals(self, tmp_path_dist_ckpt):
+    @pytest.mark.parametrize(
+        "dummy_obj", [Namespace(dummy_value=0), QKVLayout(2, (8, 4, 4), (4, 4, 4, 4))]
+    )
+    def test_safe_globals(self, tmp_path_dist_ckpt, dummy_obj):
         if Utils.world_size > 1:
             Utils.initialize_distributed()
         # create dummy checkpoint
         ckpt_path = tmp_path_dist_ckpt / "test_safe_globals.pt"
-        dummy_obj = Namespace(dummy_value=0)
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             torch.save(dummy_obj, ckpt_path)
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
 
-        torch.load(ckpt_path)
+        assert torch.load(ckpt_path) == dummy_obj
 
     @pytest.mark.skipif(not is_torch_min_version("2.6a0"), reason="PyTorch 2.6 is required")
     def test_unsafe_globals(self, tmp_path_dist_ckpt):
