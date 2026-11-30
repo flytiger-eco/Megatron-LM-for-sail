@@ -87,13 +87,6 @@ compilation happen on CPU during the build, not inside device workers.
 Preparation checks dependencies and the UT tokenizer cache; each UT bucket checks
 the shared runtime, data delivery, and device visibility before execution.
 
-Runtime dependencies use the fixed Flytiger package index. ModelOpt 0.45.0 is the
-sole exception because the index does not provide it: the build downloads the
-existing version from an official PyPI wheel pinned by URL and SHA-256.
-`export_environment.py` verifies its name, version, URL, and hash in the installation
-report, which is retained in the bundle. Failed builds expose missing package
-specifications while keeping raw download URLs and other raw output suppressed.
-
 `Dockerfile.ppu-control` builds the CPU control image, published by Docker's
 build-push action. Configure, scheduling, and aggregation jobs use its digest.
 Preflight checks dependency versions, imports, launchers, and platform backends.

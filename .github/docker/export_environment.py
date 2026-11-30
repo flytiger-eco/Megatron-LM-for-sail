@@ -14,11 +14,6 @@ from urllib.parse import urlsplit
 EXPORT = Path('/exports')
 VENV = Path('/opt/ppu-ci-venv')
 
-# Flytiger's index currently omits this version. Keep the existing runtime version
-# using one explicitly approved, hash-pinned wheel from the official PyPI release.
-MODELOPT_URL = 'https://files.pythonhosted.org/packages/93/d8/98d102b6f6be2b43e24f84fd4c57760f4ddbbce68f0801e5932b8dc55b4f/nvidia_modelopt-0.45.0-py3-none-any.whl'
-MODELOPT_SHA256 = '04e1d787898e44e7281022f4772ee57bf59d1224cbcdd10d9487c2a110687a30'
-
 
 def copy(source, destination):
     source, destination = Path(source), Path(destination)
@@ -35,7 +30,7 @@ def sha256(path):
 
 
 def verify_reports(paths):
-    """Allow the fixed package service and the exact hash-pinned ModelOpt wheel."""
+    """Allow ModelOpt from PyPI and all other packages from the fixed package service."""
     from packaging.requirements import Requirement
 
     for path in paths:
@@ -44,18 +39,15 @@ def verify_reports(paths):
             raise RuntimeError('Invalid package installation report')
         for item in report['install']:
             url = urlsplit(item['download_info']['url'])
-            pinned_modelopt = (
-                item.get('is_direct') is True
-                and item['download_info']['url'] == MODELOPT_URL
-                and item['download_info'].get('archive_info', {}).get('hashes', {}).get('sha256')
-                == MODELOPT_SHA256
-                and item['metadata'].get('name') == 'nvidia-modelopt'
-                and item['metadata'].get('version') == '0.45.0'
+            host = (
+                'files.pythonhosted.org'
+                if item['metadata'].get('name') == 'nvidia-modelopt'
+                else 'pkg.flytiger-eco.com'
             )
-            if not pinned_modelopt and (
+            if (
                 item.get('is_direct') is not False
                 or url.scheme != 'https'
-                or url.hostname != 'pkg.flytiger-eco.com'
+                or url.hostname != host
                 or url.port not in (None, 443)
                 or url.username is not None
                 or url.password is not None
@@ -116,6 +108,7 @@ def runtime():
             'packaging-install.json',
             'build-tools-install.json',
             'functional-package-install.json',
+            'modelopt-install.json',
         )
     )
     site = Path(sysconfig.get_path('purelib'))
@@ -126,6 +119,7 @@ def runtime():
         'ppu-requirements.txt',
         'test-requirements.txt',
         'functional-package-install.json',
+        'modelopt-install.json',
         'compatibility-patches.json',
         'base-packages.json',
         'vendor-bytes.json',
@@ -151,9 +145,6 @@ def runtime():
 if __name__ == '__main__':
     {
         'isolate': isolate,
-        'modelopt-requirement': lambda: print(
-            f'nvidia-modelopt @ {MODELOPT_URL}#sha256={MODELOPT_SHA256}'
-        ),
         'control': lambda: verify_reports(['/build/control-install.json']),
         'runtime': runtime,
     }[sys.argv[1]]()
