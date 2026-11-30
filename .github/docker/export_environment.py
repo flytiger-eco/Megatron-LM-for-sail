@@ -30,7 +30,7 @@ def sha256(path):
 
 
 def verify_reports(paths):
-    """Reject successful exports sourced outside the fixed package service."""
+    """Allow ModelOpt from PyPI and all other packages from the fixed package service."""
     from packaging.requirements import Requirement
 
     for path in paths:
@@ -39,10 +39,15 @@ def verify_reports(paths):
             raise RuntimeError('Invalid package installation report')
         for item in report['install']:
             url = urlsplit(item['download_info']['url'])
+            host = (
+                'files.pythonhosted.org'
+                if item['metadata'].get('name') == 'nvidia-modelopt'
+                else 'pkg.flytiger-eco.com'
+            )
             if (
                 item.get('is_direct') is not False
                 or url.scheme != 'https'
-                or url.hostname != 'pkg.flytiger-eco.com'
+                or url.hostname != host
                 or url.port not in (None, 443)
                 or url.username is not None
                 or url.password is not None
@@ -103,6 +108,7 @@ def runtime():
             'packaging-install.json',
             'build-tools-install.json',
             'functional-package-install.json',
+            'modelopt-install.json',
         )
     )
     site = Path(sysconfig.get_path('purelib'))
@@ -113,6 +119,7 @@ def runtime():
         'ppu-requirements.txt',
         'test-requirements.txt',
         'functional-package-install.json',
+        'modelopt-install.json',
         'compatibility-patches.json',
         'base-packages.json',
         'vendor-bytes.json',
