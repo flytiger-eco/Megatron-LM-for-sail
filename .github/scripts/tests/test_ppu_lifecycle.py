@@ -153,14 +153,92 @@ def test_invalid_dispatch_cannot_take_ownership(github, permission):
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_pr_rerun_is_not_a_new_authorization(github, manual):
+def test_full_pr_rerun_reauthorizes_and_replaces_the_previous_attempt(github, monkeypatch, manual):
+    previous = pending(github)
+    assert auth.publish_status(previous, "failure", "Infrastructure failure", github) == "published"
     ctx = context() if manual else context("pull_request_target")
     ctx["run_attempt"] = "2"
+    github.run["run_attempt"] = 2
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     event = {"number": 7, "pull_request": pr()}
     inputs = {"pr_number": "7", "pr_sha": SHA, "pr_base_sha": BASE_SHA} if manual else {}
-    with pytest.raises(ValueError, match="rerun"):
-        auth.authorize(event, inputs, ctx, github)
-    assert not github.writes
+    result = auth.authorize(event, inputs, ctx, github)
+    assert result["allowed"] and result["run_attempt"] == 2
+    assert auth.publish_status(result, "pending", result["reason"], github) == "published"
+    assert auth.execution_guard(result, github)
+    assert not auth.execution_guard(previous, github)
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_full_retry_replans_against_the_current_base(github, monkeypatch, manual):
+    pending(github)
+    event = {"number": 7, "pull_request": copy.deepcopy(github.pull)}
+    github.base_ref_sha = "e" * 40
+    github.pull["base"]["sha"] = github.base_ref_sha
+    github.parents[0]["sha"] = github.base_ref_sha
+    monkeypatch.setenv("GITHUB_RUN_ID", "200")
+    auth.invalidate_base(github.base_ref_sha, github)
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    github.run["run_attempt"] = 2
+    ctx = context() if manual else context("pull_request_target")
+    inputs = {"pr_number": "7", "pr_sha": SHA, "pr_base_sha": BASE_SHA} if manual else {}
+    result = auth.authorize(event, inputs, {**ctx, "run_attempt": "2"}, github)
+    assert result["allowed"] and result["base_sha"] == github.base_ref_sha
+    assert auth.publish_status(result, "pending", result["reason"], github) == "published"
+    assert auth.execution_guard(result, github)
+
+
+@pytest.mark.parametrize("fork", [False, True])
+def test_pr_number_only_dispatch_resolves_and_authorizes_the_current_snapshot(github, fork):
+    github.pull = pr(fork)
+    result = auth.authorize({}, {"pr_number": "7"}, context(), github)
+    assert result["allowed"] and result["manual_pr"]
+    assert (result["pr_head_sha"], result["base_sha"]) == (SHA, BASE_SHA)
+    github.permission = "read"
+    with pytest.raises(ValueError, match="permission"):
+        auth.authorize({}, {"pr_number": "7"}, context(), github)
+
+
+@pytest.mark.parametrize("change", [None, "head", "base", "scope", "newer_run", "permission"])
+def test_failed_job_retry_reuses_only_a_current_authorization(github, monkeypatch, change):
+    original = pending(github)
+    assert auth.publish_status(original, "failure", "Build failed", github) == "published"
+    saved = copy.deepcopy(original)
+    if change == "head":
+        github.pull["head"]["sha"] = "e" * 40
+    elif change == "base":
+        github.base_ref_sha = "e" * 40
+    elif change == "scope":
+        github.pull["labels"] = [{"name": "Run functional tests"}]
+    elif change == "newer_run":
+        newer = authorization(github, run="124")
+        assert auth.publish_status(newer, "pending", "New run", github) == "published"
+    elif change == "permission":
+        github.permission = "read"
+    github.run["run_attempt"] = 2
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "maintainer")
+    if change == "permission":
+        with pytest.raises(ValueError, match="permission"):
+            auth.resume_authorization(original, github)
+        return
+    resumed = auth.resume_authorization(original, github)
+    assert original == saved  # Build/plan identities remain valid for successful upstream jobs.
+    assert resumed["run_attempt"] == 2
+    writes = len(github.writes)
+    assert auth.execution_guard(resumed, github) is (change is None)
+    result = auth.publish_status(resumed, "success", "Retry passed", github)
+    assert result == ("published" if change is None else "stale")
+    assert len(github.writes) == writes + (change is None)
+
+
+@pytest.mark.parametrize("change", ["run_id", "future_attempt"])
+def test_retry_rejects_authorization_from_another_execution(github, change):
+    original = pending(github)
+    original["run_id" if change == "run_id" else "run_attempt"] = "124" if change == "run_id" else 2
+    with pytest.raises(ValueError, match="different run or a future attempt"):
+        auth.resume_authorization(original, github)
 
 
 @pytest.mark.parametrize(
