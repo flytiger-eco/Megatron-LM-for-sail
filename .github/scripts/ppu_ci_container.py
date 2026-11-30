@@ -210,6 +210,23 @@ def failure_markers(stdout, stderr):
     return ','.join(label for label, pattern in patterns if re.search(pattern, text)) or 'unknown'
 
 
+def unavailable_requirements(stdout, stderr):
+    """Expose only bounded package specifications, never raw pip URLs or messages."""
+    requirements = set()
+    specification = re.compile(
+        r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}'
+        r'(?:\[[A-Za-z0-9_,.-]{1,80}\])?'
+        r'(?:[<>=!~]{1,3}[A-Za-z0-9.*+!_-]{1,80}'
+        r'(?:,[<>=!~]{1,3}[A-Za-z0-9.*+!_-]{1,80})*)?'
+    )
+    for output in (stdout, stderr):
+        for line in output[-1024 * 1024 :].splitlines():
+            match = re.search(r'ERROR: No matching distribution found for (.+)$', line)
+            if match and specification.fullmatch(match[1]) and len(match[1]) <= 200:
+                requirements.add(match[1])
+    return ', '.join(sorted(requirements)[:8])
+
+
 def command(
     args,
     *,
@@ -229,6 +246,8 @@ def command(
             if diagnostics
             else ''
         )
+        if diagnostics and (missing := unavailable_requirements(process.stdout, process.stderr)):
+            suffix += '; unavailable requirements=' + missing
         raise ValidationError(failure + suffix)
     return process.stdout.rstrip('\n')
 

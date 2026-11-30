@@ -704,3 +704,77 @@ def test_restore_exposes_only_the_verified_runtime(tmp_path, monkeypatch, damage
         assert (venv / 'lib/python3.12/site-packages/torch/__init__.py').read_text() == 'torch'
         assert (tools / 'yq').read_bytes() == (evidence / 'functional-tools/yq').read_bytes()
     assert not (tmp_path / 'escaped').exists()
+
+
+@pytest.mark.parametrize(
+    'damage', ['none', 'url', 'hash', 'missing_hash', 'version', 'name', 'direct', 'transitive']
+)
+def test_modelopt_report_exception_is_bound_to_one_wheel(tmp_path, damage):
+    item = {
+        'is_direct': True,
+        'download_info': {
+            'url': exporter.MODELOPT_URL,
+            'archive_info': {'hashes': {'sha256': exporter.MODELOPT_SHA256}},
+        },
+        'metadata': {'name': 'nvidia-modelopt', 'version': '0.45.0', 'requires_dist': []},
+    }
+    if damage == 'url':
+        item['download_info']['url'] += '?token=private'
+    elif damage == 'hash':
+        item['download_info']['archive_info']['hashes']['sha256'] = '0' * 64
+    elif damage == 'missing_hash':
+        item['download_info'].pop('archive_info')
+    elif damage in ('name', 'version'):
+        item['metadata'][damage] = 'other'
+    elif damage == 'direct':
+        item['is_direct'] = False
+    elif damage == 'transitive':
+        item['metadata']['requires_dist'] = ['other @ https://example.com/private.whl']
+    report = tmp_path / 'install.json'
+    report.write_text(json.dumps({'version': '1', 'install': [item]}))
+    if damage == 'none':
+        exporter.verify_reports([report])
+    else:
+        with pytest.raises(RuntimeError, match='fixed package index'):
+            exporter.verify_reports([report])
+
+
+def test_failed_build_reports_package_without_raw_credentials(monkeypatch):
+    monkeypatch.setattr(
+        container.subprocess,
+        'run',
+        lambda *a, **kw: SimpleNamespace(
+            returncode=1,
+            stdout='',
+            stderr=(
+                'Downloading https://user:private@example.com/pkg.whl\n'
+                '#7 35.33 ERROR: No matching distribution found for nvidia-modelopt==0.45.0\n'
+            ),
+        ),
+    )
+    with pytest.raises(container.ValidationError) as error:
+        container.command(['docker', 'buildx'], diagnostics=True)
+    assert 'package-unavailable' in str(error.value)
+    assert 'unavailable requirements=nvidia-modelopt==0.45.0' in str(error.value)
+    assert 'private' not in str(error.value)
+    assert 'https' not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    'unsafe',
+    [
+        'pkg @ https://user:private@example.com/pkg.whl',
+        'https://user:private@example.com/pkg.whl',
+        '/private/local/pkg.whl',
+        'pkg==1.0 token=private',
+        'pkg==1.0;private',
+        'x' * 201,
+    ],
+)
+def test_package_diagnostics_reject_urls_paths_and_extra_text(unsafe):
+    assert (
+        container.unavailable_requirements(
+            '', f'ERROR: No matching distribution found for {unsafe}'
+        )
+        == ''
+    )

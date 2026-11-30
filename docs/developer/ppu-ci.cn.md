@@ -71,6 +71,11 @@ Bundle 将源码和编译产物还原到 `/opt/ppu-ci-source`，将 Python 环�
 当前不直接消费 NVIDIA `uv.lock`。依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
 准备阶段检查依赖和 UT tokenizer 缓存；各 UT bucket 验证共享运行环境、数据交付及设备可见性后运行。
 
+运行环境依赖使用固定的 Flytiger 包源。ModelOpt 0.45.0 是唯一例外：该版本在包源中不可用，
+因此从官方 PyPI 下载固定 URL、固定 SHA-256 的 wheel，保持现有版本不变。
+`export_environment.py` 校验安装报告中的包名、版本、URL 和哈希；报告随 bundle 保留。
+构建失败日志保留缺失依赖的包名和版本，继续隐藏原始下载地址及其他原始输出。
+
 CPU 控制环境由 `Dockerfile.ppu-control` 构建，经 Docker 官方 build-push action 发布；
 配置、调度和汇总 jobs 按 digest 使用同一控制镜像。
 预检查确认依赖版本、导入、launcher 和平台后端；checkpoint、Apex 等上游内部 API 的

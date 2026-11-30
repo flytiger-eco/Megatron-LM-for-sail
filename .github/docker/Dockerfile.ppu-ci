@@ -68,7 +68,7 @@ python -m pip install --index-url "$PIP_INDEX_URL" --no-build-isolation \
     pytest-timeout click wrapt requests tensorstore scipy scikit-learn \
     'pydantic<2.14' boto3 'multi-storage-client~=0.50' 'einops~=0.8' 'uv==0.13.0' \
     'google-api-python-client>=2' pyzmq msgpack 'openai[aiohttp]' fastapi uvicorn datasets \
-    'nvidia-modelopt==0.45.0' 'tensorboard==2.20.0' 'google-crc32c==1.7.1' 'pyyaml==6.0.3'
+    "$(python /build/export_environment.py modelopt-requirement)" 'tensorboard==2.20.0' 'google-crc32c==1.7.1' 'pyyaml==6.0.3'
 python -I - <<'PY'
 import hashlib
 import importlib.metadata as md
