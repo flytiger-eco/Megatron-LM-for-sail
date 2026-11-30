@@ -410,7 +410,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         env.get("ENABLE_LIGHTWEIGHT_MODE", False)
     )
     skip = enabled(env.get("SKIP_PYTEST", False))
-    capture = bool(config.get("golden_capture_dev_sha"))
+    capture = bool(config.get("golden_capture_sha"))
     if capture and (lightweight or skip):
         raise ValueError(f"Golden capture requires a full numeric case: {name}")
     observation = (
@@ -455,7 +455,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         "upstream_nodes": spec.get("nodes"),
         "upstream_gpus": spec.get("gpus"),
         "recipe_path": spec["recipe_path"],
-        # Capture selects from main; the pinned dev checkout supplies the executable and config.
+        # Capture selects from main; the pinned source checkout supplies the executable and config.
         "recipe_sha256": None if capture else sha256(safe_file(root, spec["recipe_path"])),
         "scopes": sorted({row["scope"] for row in specs}),
         "cadence": sorted({cadence for row in specs for cadence in row["cadence"]}),
@@ -491,7 +491,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
 
 
 def catalogue(root: Path, control: Path, config: dict) -> dict:
-    capture = bool(config.get("golden_capture_dev_sha"))
+    capture = bool(config.get("golden_capture_sha"))
     reference = control if capture else root
     files = baseline_inventory(reference)
     names = sorted({str(Path(path).parent) for path in files})
@@ -613,8 +613,8 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
     for key in ("target_sha", "control_sha"):
         if not re.fullmatch(r"[0-9a-f]{40}", str(identity.get(key, ""))):
             raise ValueError(f"Invalid functional identity: {key}")
-    if config.get("golden_capture_dev_sha") not in (None, identity["target_sha"]):
-        raise ValueError("Golden capture target differs from the authorized dev SHA")
+    if config.get("golden_capture_sha") not in (None, identity["target_sha"]):
+        raise ValueError("Golden capture target differs from the authorized source SHA")
     positive(identity.get("run_id"), "run_id", 10**18)
     positive(identity.get("run_attempt"), "run_attempt", 10**9)
     manifest = {
@@ -645,7 +645,7 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
         )
     ]
     recipes = sorted({case["recipe_path"] for case in manifest["functional"].values()})
-    source_files = protected if config.get("golden_capture_dev_sha") else protected + recipes
+    source_files = protected if config.get("golden_capture_sha") else protected + recipes
     manifest["source_files"] = {name: sha256(safe_file(root, name)) for name in source_files}
     manifest["control_files"] = {
         name: sha256(safe_file(control, name)) for name in protected + recipes
@@ -980,7 +980,10 @@ def main() -> None:
     identity = {
         key: authorization[key] for key in ("target_sha", "control_sha", "run_id", "run_attempt")
     }
-    if config.get("golden_capture_dev_sha") != authorization.get("golden_capture_dev_sha"):
+    if any(
+        config.get(key) != authorization.get(key)
+        for key in ("golden_capture_ref", "golden_capture_sha")
+    ):
         raise ValueError("Golden capture request differs from its authorization")
     generate(args.root, args.control, config, identity, args.output)
 

@@ -5,16 +5,19 @@ import shutil
 from pathlib import Path
 
 import pytest
+import yaml
 from test_ppu_functional import ROOT, functional, metric
-from test_ppu_functional_results import results
-from test_ppu_quick import BASE_SHA, BRANCH, CONTROL_SHA, auth, context
+from test_ppu_functional_results import envelope, results, training_outputs
+from test_ppu_functional_runtime import runtime
+from test_ppu_quick import BASE_SHA, CONTROL_SHA, auth, context
 
 DEV_REF = "refs/heads/dev"
 CAPTURE = {
     "test_kind": "functional",
     "functional_mode": "regression",
     "functional_scope": "L0",
-    "functional_dev_sha": BASE_SHA,
+    "functional_capture_ref": "dev",
+    "functional_capture_sha": BASE_SHA,
 }
 
 
@@ -25,9 +28,12 @@ def capture_api(path):
     return {"object": {"sha": branches[path]}}
 
 
-def test_capture_is_bound_to_the_current_dev_snapshot_and_fresh_run(monkeypatch):
-    decision = auth.authorize({}, CAPTURE, context(), capture_api)
-    assert decision["target_sha"] == decision["golden_capture_dev_sha"] == BASE_SHA
+@pytest.mark.parametrize("branch,sha", [("main", CONTROL_SHA), ("dev", BASE_SHA)])
+def test_capture_is_bound_to_current_source_and_fresh_run(monkeypatch, branch, sha):
+    request = {**CAPTURE, "functional_capture_ref": branch, "functional_capture_sha": sha}
+    decision = auth.authorize({}, request, context(), capture_api)
+    assert decision["target_sha"] == decision["golden_capture_sha"] == sha
+    assert decision["golden_capture_ref"] == branch
     assert decision["control_sha"] == CONTROL_SHA
     assert decision["pr_number"] == 0
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
@@ -35,10 +41,10 @@ def test_capture_is_bound_to_the_current_dev_snapshot_and_fresh_run(monkeypatch)
     assert auth.execution_guard(decision, capture_api)
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     assert not auth.execution_guard(decision, capture_api)
-    with pytest.raises(ValueError, match="current trusted main and dev"):
-        auth.authorize({}, CAPTURE, {**context(), "run_attempt": "2"}, capture_api)
-    with pytest.raises(ValueError, match="current trusted main and dev"):
-        auth.authorize({}, {**CAPTURE, "functional_dev_sha": "d" * 40}, context(), capture_api)
+    with pytest.raises(ValueError, match="current trusted main and source"):
+        auth.authorize({}, request, {**context(), "run_attempt": "2"}, capture_api)
+    with pytest.raises(ValueError, match="current trusted main and source"):
+        auth.authorize({}, {**request, "functional_capture_sha": "d" * 40}, context(), capture_api)
 
 
 @pytest.mark.parametrize(
@@ -49,7 +55,10 @@ def test_capture_is_bound_to_the_current_dev_snapshot_and_fresh_run(monkeypatch)
         {"functional_mode": "assets"},
         {"functional_scope": "auto"},
         {"functional_repeat": 2},
-        {"functional_dev_sha": "dev"},
+        {"functional_capture_sha": "dev"},
+        {"functional_capture_sha": "", "functional_capture_ref": "main"},
+        {"functional_capture_ref": "none"},
+        {"functional_capture_ref": "other"},
     ],
 )
 def test_capture_rejects_other_admission_routes_and_partial_work(changes):
@@ -57,7 +66,6 @@ def test_capture_rejects_other_admission_routes_and_partial_work(changes):
         auth.authorize({}, {**CAPTURE, **changes}, context(), capture_api)
     with pytest.raises(ValueError, match="trusted main"):
         auth.authorize({}, CAPTURE, context(ref=DEV_REF), capture_api)
-    assert BRANCH != DEV_REF
 
 
 def test_capture_uses_main_selection_and_dev_config_without_dev_goldens(tmp_path):
@@ -113,7 +121,7 @@ def test_candidate_artifact_keeps_full_precision_and_reports_missing_cases(tmp_p
     manifest = {
         "functional": {row["id"]: row for row in (captured, missing)},
         "identity": {"target_sha": BASE_SHA},
-        "config": {"scope": "all"},
+        "config": {"scope": "all", "golden_capture_ref": "dev"},
     }
     summary = {
         "success": False,
@@ -133,6 +141,7 @@ def test_candidate_artifact_keeps_full_precision_and_reports_missing_cases(tmp_p
     provenance = json.loads((output / "provenance.json").read_text())
     assert not provenance["complete"]
     assert provenance["identity"]["target_sha"] == BASE_SHA
+    assert provenance["source_branch"] == "dev"
     assert provenance["captured"] == [
         {
             "case": captured["name"],
@@ -140,3 +149,137 @@ def test_candidate_artifact_keeps_full_precision_and_reports_missing_cases(tmp_p
             "sha256": functional.sha256(saved),
         }
     ]
+
+
+class CaptureRunner:
+    """Produce synthetic worker outputs then exercise real capture evidence validation."""
+
+    cancelled = False
+    timed_out = False
+
+    def __init__(self, manifest, case, failure):
+        self.manifest = manifest
+        self.case = case
+        self.failure = failure
+        self.extractions = []
+        self.resume_called = False
+
+    def run(self, command, *, cwd, env, log, deadline):
+        directory = Path(env["OUTPUT_PATH"])
+        if command[0] == "bash":
+            config_path = directory / "model_config.yaml"
+            config = yaml.safe_load(config_path.read_text())
+            assert config["ENV_VARS"]["SKIP_PYTEST"] == 1
+            assert env["ENABLE_LIGHTWEIGHT_MODE"] == "false"
+            config["MODEL_ARGS"]["--exit-interval"] = self.case["train_iters"]
+            config_path.write_text(yaml.safe_dump(config))
+            training_outputs(self.manifest, self.case, directory, 1, 1)
+            for path in directory.glob("*.json"):
+                path.unlink()
+            log.write_text("Training completed\n")
+        elif command[1:3] == ["-m", "pytest"]:
+            self.resume_called = True
+            if self.failure == "missing_resume":
+                return 0
+            node = "test_pretraining_resume_checkpoint_pipeline.py::test_resume_checkpoint_pipeline"
+            inputs = {
+                arg: functional.sha256(Path(command[command.index("--" + arg) + 1]))
+                for arg in (
+                    "model-config-path",
+                    "actual-values-first-run-path",
+                    "actual-values-second-run-path",
+                )
+            }
+            (directory / "pytest-resume.json").write_text(
+                json.dumps(
+                    {
+                        **results.identity_fields(self.manifest, self.case, 1, 1),
+                        "phase": "resume",
+                        "inputs": inputs,
+                        "train_iters": self.case["train_iters"],
+                        "complete": True,
+                        "exitstatus": 0,
+                        "duration_seconds": 0.1,
+                        "approximate": "--allow-nondeterministic-algo" in command,
+                        "collection_errors": [],
+                        "collected": [node],
+                        "tests": {
+                            node: {
+                                "setup": "passed",
+                                "call": "failed" if self.failure == "failed_resume" else "passed",
+                                "teardown": "passed",
+                            }
+                        },
+                    }
+                )
+            )
+        else:
+            output = Path(command[command.index("--output-path") + 1])
+            self.extractions.append(output.name)
+            if self.failure == "extraction":
+                return 1
+            train_iters = self.case["train_iters"]
+            resumed = output.name == "observation_2nd.json"
+            start = train_iters // 2 + 1 if resumed else 1
+            end = train_iters - (resumed and self.failure == "truncated_resume")
+            output.write_text(
+                json.dumps(
+                    {
+                        name: metric(start=start, end=end, precision="full")
+                        for name in self.case["metrics"]
+                    }
+                )
+            )
+        return 0
+
+
+@pytest.mark.parametrize(
+    "test_type,failure",
+    [
+        ("regular", None),
+        ("regular", "extraction"),
+        ("ckpt-resume", None),
+        ("ckpt-resume", "missing_resume"),
+        ("ckpt-resume", "failed_resume"),
+        ("ckpt-resume", "truncated_resume"),
+    ],
+)
+def test_capture_runtime_only_exports_verified_training(tmp_path, monkeypatch, test_type, failure):
+    config = functional.select_config(CAPTURE)
+    catalogue = functional.catalogue(ROOT, ROOT, config)
+    case = next(row for row in catalogue["functional"].values() if row["test_type"] == test_type)
+    case["assets"] = []
+    case["tokenizer_dependencies"] = []
+    # A passing approximate comparison alone must not accept a missing resumed step.
+    case["approximate"] = test_type == "ckpt-resume"
+    manifest = {
+        **catalogue,
+        "schema_version": 2,
+        "test_kind": "functional",
+        "functional": {case["id"]: case},
+        "config": config,
+        "source_files": {},
+        "identity": {
+            "target_sha": BASE_SHA,
+            "control_sha": CONTROL_SHA,
+            "run_id": "123",
+            "run_attempt": 1,
+        },
+    }
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    (assets / "fixture.txt").write_text("mock worker assets\n")
+    monkeypatch.setenv("PPU_POD_ASSETS_ROOT", str(assets))
+    directory = tmp_path / case["id"]
+    runner = CaptureRunner(manifest, case, failure)
+    record = runtime.run_case(manifest, ROOT, case["id"], directory, runner=runner)
+    assert record["success"] is (failure is None)
+    assert runner.resume_called is (test_type == "ckpt-resume")
+    assert len(runner.extractions) == (2 if test_type == "ckpt-resume" else 1)
+    envelope(manifest, case, directory)
+    summary = results.summarize(manifest, tmp_path)
+    assert summary["success"] is (failure is None)
+    assert not summary["numerical_validation"]
+    results.write_golden_candidates(manifest, summary, tmp_path)
+    saved = tmp_path / "golden-candidates" / case["golden_path"]
+    assert saved.is_file() is (failure is None)

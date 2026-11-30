@@ -128,10 +128,9 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
     if not (event_name == "push" and ref.startswith("refs/tags/v")):
         policy.trusted_ref(base_ref)
     test_kind = policy.validate_route(event_name, ref, inputs)
-    if test_kind == "functional":
-        policy.functional_request(inputs)
-        if full_sha(context["sha"]) != full_sha(context["control_sha"]):
-            raise ValueError("Functional dispatch must use the same trusted source/control commit")
+    functional_config = policy.functional_request(inputs) if test_kind == "functional" else {}
+    if test_kind == "functional" and full_sha(context["sha"]) != full_sha(context["control_sha"]):
+        raise ValueError("Functional dispatch must use the same trusted source/control commit")
     number = str(inputs.get("pr_number", ""))
     requested_sha, requested_base = inputs.get("pr_sha", ""), inputs.get("pr_base_sha", "")
     manual_pr = event_name == "workflow_dispatch" and bool(
@@ -164,17 +163,25 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
             permission = api(f"collaborators/{actor}/permission")["permission"]
             if permission not in policy.MANUAL_RUN_PERMISSIONS:
                 raise ValueError("The actor must have write/maintain/admin permission")
-        capture_sha = inputs.get("functional_dev_sha")
-        if capture_sha:
+        if capture_ref := functional_config.get("golden_capture_ref"):
+            capture_sha = functional_config["golden_capture_sha"]
+            current_main = current_base_sha(api)
+            current_source = (
+                current_main if capture_ref == "main" else current_base_sha(api, "refs/heads/dev")
+            )
             if (
                 result["run_attempt"] != 1
-                or not base_is_current(result["control_sha"], api)
-                or not base_is_current(capture_sha, api, "refs/heads/dev")
+                or result["control_sha"] != current_main
+                or capture_sha != current_source
             ):
                 raise ValueError(
-                    "Dev golden capture requires current trusted main and dev SHAs and a new dispatch"
+                    "Golden capture requires current trusted main and source SHAs and a new dispatch"
                 )
-            result.update(target_sha=capture_sha, golden_capture_dev_sha=capture_sha)
+            result.update(
+                target_sha=capture_sha,
+                golden_capture_ref=capture_ref,
+                golden_capture_sha=capture_sha,
+            )
         if manual_pr:
             if str(context["run_attempt"]) != "1":
                 raise ValueError(
@@ -548,11 +555,12 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
     if not authorization.get("allowed"):
         return False
     if not authorization["pr_number"]:
-        if capture_sha := authorization.get("golden_capture_dev_sha"):
+        if capture_sha := authorization.get("golden_capture_sha"):
             return (
                 authorization["test_kind"] == "functional"
                 and authorization["event_name"] == "workflow_dispatch"
                 and authorization["base_ref"] == BRANCH
+                and authorization.get("golden_capture_ref") in policy.BRANCHES
                 and authorization["target_sha"] == capture_sha
                 and str(authorization["run_id"]) == os.environ.get("GITHUB_RUN_ID")
                 and str(authorization["run_attempt"]) == os.environ.get("GITHUB_RUN_ATTEMPT")

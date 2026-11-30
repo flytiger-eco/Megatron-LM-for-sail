@@ -274,6 +274,17 @@ def verify_repeat(manifest: dict, case: dict, directory: Path, attempt: int, rep
         golden_candidate(directory / "observation.json", case)
         expected_reports = set()
         if phase_count(case) == 2:
+            resumed = control.read_metrics(directory / "observation_2nd.json")
+            final_step = case["effective_train_iters"]
+            for name in case["metrics"]:
+                metric = resumed.get(name, {})
+                if metric.get("value_precision") != "full" or not all(
+                    control.finite(metric["values"].get(step))
+                    for step in range(final_step // 2 + 1, final_step + 1)
+                ):
+                    raise ValueError(
+                        f"Incomplete or non-finite resumed golden capture: {case['name']}/{name}"
+                    )
             verify_pytest(directory, "resume", manifest, case, attempt, repeat)
             expected_reports.add("pytest-resume.json")
         if {path.name for path in directory.glob("pytest-*.json")} != expected_reports:
@@ -598,6 +609,7 @@ def write_golden_candidates(manifest: dict, summary: dict, directory: Path) -> N
                 "identity": manifest["identity"],
                 "manifest_sha256": summary["manifest_sha256"],
                 "scope": manifest["config"]["scope"],
+                "source_branch": manifest["config"]["golden_capture_ref"],
                 "complete": summary["success"],
                 "captured": captured,
             },
@@ -643,7 +655,7 @@ def main() -> None:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
             stream.write("\n".join(summary) + "\n")
     print("\n".join(summary))
-    if manifest["config"].get("golden_capture_dev_sha"):
+    if manifest["config"].get("golden_capture_sha"):
         write_golden_candidates(manifest, result, args.results)
     raise SystemExit(0 if result["success"] else 1)
 
