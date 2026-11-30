@@ -42,6 +42,15 @@ on:
         type: choice
         options: [assets, regression]
         default: assets
+      functional_capture_ref:
+        description: Source branch for a manual M890 golden capture
+        type: choice
+        options: [none, main, dev]
+        default: none
+      functional_capture_sha:
+        description: Full current SHA of the selected golden capture branch
+        type: string
+        default: ''
       functional_scope:
         description: Exact upstream DEV tier, the mr tier, the deduplicated active L0-L3 union, or auto (L1 nightly cadence for regression, all for assets)
         type: choice

@@ -97,10 +97,11 @@ def verify_source(manifest: dict, root: Path, case: dict) -> None:
     files = {
         **manifest["source_files"],
         case["config_path"]: case["config_sha256"],
-        case["golden_path"]: case["golden_sha256"],
         case["training_script"]: case["training_script_sha256"],
-        case["recipe_path"]: case["recipe_sha256"],
     }
+    if case["observation"] != "golden_capture":
+        files[case["recipe_path"]] = case["recipe_sha256"]
+        files[case["golden_path"]] = case["golden_sha256"]
     if case["second_golden_path"]:
         files[case["second_golden_path"]] = case["second_golden_sha256"]
     for name, expected in files.items():
@@ -112,8 +113,9 @@ def verify_runtime_config(root: Path, case: dict, directory: Path) -> None:
     expected = control.m890_model_config(root / case["config_path"], case["name"])
     expected.setdefault("ENV_VARS", {})["N_REPEAT"] = 1
     expected["MODEL_ARGS"]["--exit-interval"] = case["effective_train_iters"]
-    if case["observation"] == "lightweight":
+    if case["observation"] in ("lightweight", "golden_capture"):
         expected["ENV_VARS"]["SKIP_PYTEST"] = 1
+    if case["observation"] == "lightweight":
         if case["test_type"] == "ckpt-resume":
             expected["MODEL_ARGS"]["--save-interval"] = 2
     actual = yaml.safe_load((directory / "model_config.yaml").read_text())
@@ -181,7 +183,11 @@ def verify_pytest(
     if report["tests"][nodes[0]] != {"setup": "passed", "call": "passed", "teardown": "passed"}:
         raise ValueError(f"Upstream pytest skipped or failed a test/fixture: {phase}")
     finite_seconds(report["duration_seconds"])
-    actual = directory / Path(case["golden_path"]).name
+    actual = directory / (
+        "observation.json"
+        if case["observation"] == "golden_capture"
+        else Path(case["golden_path"]).name
+    )
     expected = {"model-config-path": control.sha256(directory / "model_config.yaml")}
     if phase == "regular":
         expected.update(
@@ -204,6 +210,26 @@ def verify_pytest(
         or report.get("train_iters") != case["effective_train_iters"]
     ):
         raise ValueError("Upstream pytest report does not match the compared inputs")
+
+
+def golden_candidate(path: Path, case: dict) -> dict:
+    """Select complete, finite full-precision metrics from a capture."""
+    observed = control.read_metrics(path)
+    want = case["effective_train_iters"]
+    chosen = {}
+    for name in case["metrics"]:
+        metric = observed.get(name)
+        if (
+            not metric
+            or metric["value_precision"] != "full"
+            or metric["start_step"] != 1
+            or metric["end_step"] != want
+            or metric["step_interval"] != 1
+            or not all(control.finite(value) for value in metric["values"].values())
+        ):
+            raise ValueError(f"Incomplete or non-finite golden capture: {case['name']}/{name}")
+        chosen[name] = metric
+    return chosen
 
 
 def verify_repeat(manifest: dict, case: dict, directory: Path, attempt: int, repeat: int) -> dict:
@@ -244,7 +270,26 @@ def verify_repeat(manifest: dict, case: dict, directory: Path, attempt: int, rep
     if execution["runtime_config_sha256"] != control.sha256(directory / "model_config.yaml"):
         raise ValueError("Runtime configuration digest mismatch")
     verify_rank_logs(case, directory)
-    if case["observation"]:
+    if case["observation"] == "golden_capture":
+        golden_candidate(directory / "observation.json", case)
+        expected_reports = set()
+        if phase_count(case) == 2:
+            resumed = control.read_metrics(directory / "observation_2nd.json")
+            final_step = case["effective_train_iters"]
+            for name in case["metrics"]:
+                metric = resumed.get(name, {})
+                if metric.get("value_precision") != "full" or not all(
+                    control.finite(metric["values"].get(step))
+                    for step in range(final_step // 2 + 1, final_step + 1)
+                ):
+                    raise ValueError(
+                        f"Incomplete or non-finite resumed golden capture: {case['name']}/{name}"
+                    )
+            verify_pytest(directory, "resume", manifest, case, attempt, repeat)
+            expected_reports.add("pytest-resume.json")
+        if {path.name for path in directory.glob("pytest-*.json")} != expected_reports:
+            raise ValueError("Unexpected pytest evidence in golden capture")
+    elif case["observation"]:
         for phase in range(1, phase_count(case) + 1):
             name = "observation.json" if phase == 1 else "observation_2nd.json"
             values = control.read_metrics(directory / name)
@@ -538,6 +583,42 @@ def summarize(manifest: dict, directory: Path) -> dict:
     }
 
 
+def write_golden_candidates(manifest: dict, summary: dict, directory: Path) -> None:
+    output = directory / "golden-candidates"
+    captured = []
+    for case, report in zip(manifest["functional"].values(), summary["cases"], strict=True):
+        if not report["success"]:
+            continue
+        case_dir = directory / f"{control.policy.artifact_prefix()}{case['id']}"
+        repeat_dir = case_dir / f"attempt-{report['attempts'][-1]['index']}" / "repeat-1"
+        values = golden_candidate(repeat_dir / "observation.json", case)
+        destination = output / case["golden_path"]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(values, indent=2, allow_nan=False) + "\n")
+        captured.append(
+            {
+                "case": case["name"],
+                "path": case["golden_path"],
+                "sha256": control.sha256(destination),
+            }
+        )
+    output.mkdir(exist_ok=True)
+    (output / "provenance.json").write_text(
+        json.dumps(
+            {
+                "identity": manifest["identity"],
+                "manifest_sha256": summary["manifest_sha256"],
+                "scope": manifest["config"]["scope"],
+                "source_branch": manifest["config"]["golden_capture_ref"],
+                "complete": summary["success"],
+                "captured": captured,
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True, type=Path)
@@ -574,6 +655,8 @@ def main() -> None:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
             stream.write("\n".join(summary) + "\n")
     print("\n".join(summary))
+    if manifest["config"].get("golden_capture_sha"):
+        write_golden_candidates(manifest, result, args.results)
     raise SystemExit(0 if result["success"] else 1)
 
 

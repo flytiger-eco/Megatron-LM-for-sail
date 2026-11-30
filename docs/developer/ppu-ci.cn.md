@@ -117,6 +117,12 @@ UT 单 bucket 使用 `test_kind=unit scope=full suite_family=nvidia-dev unit_buc
 检查 UT `failed=0`；FT 检查 `numerical_validation=true`、`numeric_passed=1`、`numeric_failed=0`。
 CPU 回归、assets 成功和镜像缓存命中都不代表训练精度或性能已验收。
 
+采集 M890 golden 时，从 `main` 手动调度 `test_kind=functional`、`functional_mode=regression`，
+选择 `functional_capture_ref=main` 或 `dev`，并用 `functional_capture_sha` 填写该分支的当前完整 SHA。
+`functional_scope=all` 复用 `main` 的全量名单，`L0` 可用于试跑。用例按所选 SHA 的训练配置执行，
+恢复类用例检查恢复后的完整步数，并做两阶段数值比较。`ppu-m890-goldens` 产物包含候选值及分支和 SHA，
+审核后通过普通 PR 纳入对应分支。
+
 失败先按 authorize / configure / assets / runtime-environment / UT / FT 定位；保留日志与对应 SHA。
 仅已识别的基础设施故障允许在 case 剩余预算内重试；数值失败不靠重试或修改 golden 消除。
 历史调试记录查 Git 历史和 Actions，不在这份维护说明中累积运行日志。
