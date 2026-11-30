@@ -208,6 +208,9 @@ jobs:
        (needs.pr-pending.result == 'success' && needs.pr-pending.outputs.status_result == 'published'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Only the trusted control checkout is built here, so permit cache exports
+    # even when pull_request_target defaults to read-only cache access.
+    cache-mode: write
     permissions:
       contents: read
       pull-requests: read
