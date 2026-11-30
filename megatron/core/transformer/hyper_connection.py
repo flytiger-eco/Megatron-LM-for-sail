@@ -5,7 +5,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -29,44 +29,30 @@ from megatron.core.transformer.residual_recompute import (
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
-from megatron.core.utils import ensure_params_ready, nvtx_decorator
-
-if TYPE_CHECKING:
-    from megatron.core.tensor_parallel.random import MHCCheckpointManager
-    from megatron.core.transformer.mhc_recompute import MHCRecomputeArenaSlot
+from megatron.core.utils import nvtx_decorator
 
 _MHC_SINKHORN_EPS = 1e-6
 _MHC_COMPUTE_H_EPS = 1e-6
 
 
 def _resolve_mhc_checkpoint(
-    manager: CheckpointWithoutOutputManager | None,
-    checkpoint_fn: Callable[..., Tensor] | None,
-    *,
-    output_slot: Optional['MHCRecomputeArenaSlot'] = None,
+    manager: CheckpointWithoutOutputManager | None, checkpoint_fn: Callable[..., Tensor] | None
 ) -> Callable[..., Tensor]:
     """Resolve a ``checkpoint(function, *args)`` callable.
 
     Use checkpoint_fn if supplied; otherwise create a fresh CheckpointWithoutOutput
-    per call and register it with manager, if provided. The managed checkpoint writes
-    its single output into output_slot, if provided. Reject supplying checkpoint_fn
-    together with manager or output_slot.
+    per call and register it with manager, if provided. Reject supplying both.
     """
     if checkpoint_fn is not None:
         if manager is not None:
             raise ValueError("Specify either checkpoint_fn or an mHC recompute manager, not both.")
-        if output_slot is not None:
-            raise ValueError(
-                "An mHC output_slot requires an mHC recompute manager, not checkpoint_fn."
-            )
         return checkpoint_fn
 
     from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
 
     def checkpoint_with_manager(function, *args):
         # Preserve the legacy fp8=False default.
-        ckpt = CheckpointWithoutOutput(ckpt_manager=manager, output_slot=output_slot)
-        return ckpt.checkpoint(function, *args)
+        return CheckpointWithoutOutput(ckpt_manager=manager).checkpoint(function, *args)
 
     return checkpoint_with_manager
 
@@ -107,7 +93,6 @@ def finalize_mhc_recompute_layer(
     finalize_recompute_block(mhc_manager, hidden_states, is_last_in_recompute_block)
 
 
-# dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
 @torch.compile
 def _sinkhorn_iterations(input_logits: Tensor, num_iterations: int, eps: float) -> Tensor:
     M = input_logits.softmax(dim=-1) + eps
@@ -154,79 +139,12 @@ def native_sinkhorn(input_logits: Tensor, num_iterations: int, eps: float = 1e-6
     return SinkhornKnopp.apply(input_logits, num_iterations, eps)
 
 
-# dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
 @torch.compile
 def native_h_aggregate(x: Tensor, h_pre: Tensor) -> Tensor:
     """Native n-stream weighted aggregation: out = sum_j(h_pre_j * x_j)."""
     return (x * h_pre.unsqueeze(-1)).sum(dim=2).to(x.dtype)
 
 
-@torch.compile
-def _native_h_aggregate_into_forward(x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
-    """Fuse the same multiply/reduction as native_h_aggregate into caller-owned storage."""
-    return torch.sum(x * h_pre.unsqueeze(-1), dim=2, out=out)
-
-
-class NativeHAggregateInto(torch.autograd.Function):
-    """Native H-aggregate whose result is produced in caller-owned storage.
-
-    The explicit output is needed when the consumer is a CUDA Graph: its input
-    address is part of the captured launch parameters and therefore cannot be
-    repaired by rebinding a logical tensor after recomputation.
-    """
-
-    @staticmethod
-    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
-        """Aggregate into caller-owned ``out`` after validating its contract."""
-        if out.shape != x.shape[:2] + x.shape[3:]:
-            raise ValueError(
-                f"H-aggregate output shape {tuple(out.shape)} does not match "
-                f"{tuple(x.shape[:2] + x.shape[3:])}"
-            )
-        if out.dtype != x.dtype or out.device != x.device:
-            raise ValueError("H-aggregate output dtype/device must match x")
-        # Mirror FusedHAggregateInto.forward's contract exactly: the consumer graph
-        # dereferences the address seen at capture time, so a strided slot would
-        # hand it a layout it was not captured against. Unreachable while the arena
-        # only vends contiguous views -- the point is that both entry points fail
-        # on the same inputs if that ever changes.
-        if not out.is_contiguous():
-            raise ValueError("H-aggregate caller-owned output must be contiguous")
-        if out.requires_grad:
-            raise ValueError("H-aggregate caller-owned output must be a detached tensor")
-
-        ctx.mark_dirty(out)
-        # An eager multiply materializes a rounded intermediate;
-        # the allocating path fuses it with the reduction. Keep both paths fused
-        # without allocating an aggregate and copying it into the graph's slot.
-        _native_h_aggregate_into_forward(x, h_pre, out)
-        ctx.save_for_backward(x, h_pre)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_output: Tensor):
-        """Back-propagate the aggregation, accumulating grad_h in fp32."""
-        x, h_pre = ctx.saved_tensors
-        grad_output_expanded = grad_output.unsqueeze(2)
-        grad_x = grad_output_expanded * h_pre.unsqueeze(-1)
-        # grad_h reduces over the hidden dimension, thousands of elements wide,
-        # while the forward only reduces over the handful of residual streams.
-        # Upcast both operands: torch.sum already accumulates bf16 in fp32, so
-        # asking for dtype=float32 would change nothing; the cost is rounding each
-        # product to bf16 before that reduction. h_pre carries the residual mixing
-        # coefficients, so error here shifts how streams combine in every layer.
-        # Matches _torch_h_aggregate_bwd, including its note on why the
-        # temporary-free matmul form is not used.
-        grad_h = torch.sum(grad_output_expanded.float() * x.float(), dim=-1)
-        return grad_x.to(dtype=x.dtype), grad_h.to(dtype=h_pre.dtype), None
-
-
-def native_h_aggregate_into(x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
-    """Native weighted aggregation that writes directly to ``out``."""
-    return NativeHAggregateInto.apply(x, h_pre, out)
-
-
-# dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
 @torch.compile
 def native_h_post_bda(
     h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
@@ -262,7 +180,6 @@ def _proj_rms_impl(
     return proj, norm
 
 
-# dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
 @torch.compile
 def native_proj_rms(
     x: Tensor, weight: Tensor, eps: float = 1e-6, eps_inside_sqrt: bool = False
@@ -275,7 +192,6 @@ def native_proj_rms(
     return _proj_rms_impl(x, weight, eps, eps_inside_sqrt)
 
 
-# dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
 @torch.compile
 def native_fused_add_3(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
     """Native 3-way elementwise add (torch.compile fuses into single kernel)."""
@@ -351,11 +267,17 @@ class HyperConnectionModule(MegatronModule):
         layer_number: Current layer index for initialization
     """
 
+    produces_h_res: bool = True
+    """Whether ``forward``'s ``h_res`` slot carries a tensor. mHC mixes streams through a
+    Sinkhorn-projected H_res, so it does. Call sites that have to decide whether the slot is a
+    real value read this rather than testing the variant name; see
+    :class:`~megatron.core.transformer.gated_residual.GatedResidualModule`."""
+
     def __init__(self, config: TransformerConfig, layer_number: int):
         super().__init__(config)
         self.config = config
         self.layer_number = layer_number
-        self.n = config.num_residual_streams
+        self.n = config.mhc_num_residual_streams
         self.hidden_size = config.hidden_size
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
         self.sinkhorn_eps = _MHC_SINKHORN_EPS
@@ -404,7 +326,6 @@ class HyperConnectionModule(MegatronModule):
                 raise ValueError("Fused mHC does not support FP32 mixing or epsilon inside sqrt.")
             from megatron.core.fusions.fused_mhc_kernels import (
                 fused_h_aggregate,
-                fused_h_aggregate_into,
                 fused_h_post_bda,
                 fused_proj_rms_compute_h,
                 fused_sinkhorn,
@@ -415,13 +336,11 @@ class HyperConnectionModule(MegatronModule):
             log_fused_mhc_backend_once(backend)
             self._sinkhorn_op = partial(fused_sinkhorn, backend=backend)
             self._h_aggregate_op = partial(fused_h_aggregate, backend=backend)
-            self._h_aggregate_into_op = partial(fused_h_aggregate_into, backend=backend)
             self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
             self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
-            self._h_aggregate_into_op = native_h_aggregate_into
             self._h_post_bda_op = native_h_post_bda
             self._proj_rms_compute_h_op = None
 
@@ -456,8 +375,6 @@ class HyperConnectionModule(MegatronModule):
         # Keep the activation-dtype input in autograd and upcast inside the recomputed
         # projection. This avoids retaining a full FP32 copy of the residual stream.
         x_2d = x.reshape(s * b, nC)
-        # mapping_proj is read here, not called, so its forward pre-hook never publishes it.
-        ensure_params_ready([self.mapping_proj.weight])
         weight = self.mapping_proj.weight
         if torch.is_grad_enabled() and (x_2d.requires_grad or weight.requires_grad):
             proj, r = checkpoint(
@@ -470,9 +387,8 @@ class HyperConnectionModule(MegatronModule):
             )
         else:
             proj, r = self._proj_rms_op(x_2d, weight, self.norm_eps)
-        return proj.view(s, b, proj.shape[-1]), r.view(s, b, 1)
+        return proj.view(s, b, -1), r.view(s, b, 1)
 
-    # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
     @torch.compile
     def _compute_h(self, proj: Tensor, r: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
         """
@@ -525,8 +441,6 @@ class HyperConnectionModule(MegatronModule):
         if self._proj_rms_compute_h_op is not None:
             # Fused path: proj_rms + compute_h in one kernel launch sequence
             x_2d = x.reshape(s * b, self.n * self.hidden_size)
-            # The fused kernel reads mapping_proj.weight without calling mapping_proj.
-            ensure_params_ready([self.mapping_proj.weight])
             with torch.cuda.nvtx.range("HyperConnection::fused_proj_rms_compute_h"):
                 h_pre, h_post, h_res, _ = self._proj_rms_compute_h_op(
                     x_2d,
@@ -557,7 +471,6 @@ class HyperConnectionModule(MegatronModule):
         dtype = torch.float32 if self.config.mhc_keep_mappings_in_fp32 else x.dtype
         return h_pre.to(dtype), h_post.to(dtype), h_res.to(dtype)
 
-    # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
     @torch.compile
     def _apply_h_post(self, x: Tensor, h_post: Tensor) -> Tensor:
         """
@@ -596,7 +509,7 @@ class HyperConnectionModule(MegatronModule):
         self,
         x_with_bias: Tuple[Tensor, Optional[Tensor]],
         h_post: Tensor,
-        manager: Optional['MHCCheckpointManager'] = None,
+        manager: Optional[CheckpointWithoutOutputManager] = None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """
         Apply H_post to x and optionally bias, with optional checkpointing.
@@ -609,7 +522,7 @@ class HyperConnectionModule(MegatronModule):
                 - x: [s, b, C] - hidden states
                 - bias: [C] or None - optional bias tensor
             h_post: [s, b, n] - expansion weights
-            manager: Optional MHCCheckpointManager for checkpoint management.
+            manager: Optional CheckpointWithoutOutputManager for checkpoint management.
                 When provided, wraps _apply_h_post with CheckpointWithoutOutput.
 
         Returns:
@@ -641,7 +554,7 @@ class HyperConnectionModule(MegatronModule):
 
         return x_out, bias_out
 
-    def aggregate(self, x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
+    def aggregate(self, x: Tensor, h_pre: Tensor) -> Tensor:
         """
         Aggregate n-stream to 1-stream.
 
@@ -655,11 +568,8 @@ class HyperConnectionModule(MegatronModule):
         s, b, _ = x.shape
         C = self.hidden_size
         x_streams = x.view(s, b, self.n, C)
-        if out is None:
-            return self._h_aggregate_op(x_streams, h_pre)
-        return self._h_aggregate_into_op(x_streams, h_pre, out)
+        return self._h_aggregate_op(x_streams, h_pre)
 
-    # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
     @torch.compile
     def apply_h_res(self, h_res: Tensor, residual: Tensor) -> Tensor:
         """
@@ -689,8 +599,7 @@ class HyperConnectionModule(MegatronModule):
     def forward(
         self,
         hidden_states: Tensor,
-        mhc_recompute_manager: Optional['MHCCheckpointManager'] = None,
-        output_slot: Optional['MHCRecomputeArenaSlot'] = None,
+        mhc_recompute_manager: Optional[CheckpointWithoutOutputManager] = None,
         return_residual: bool = False,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
@@ -705,36 +614,27 @@ class HyperConnectionModule(MegatronModule):
 
         Args:
             hidden_states: [s, b, n*C] - n-stream hidden states
-            mhc_recompute_manager: Optional MHCCheckpointManager for checkpoint management.
+            mhc_recompute_manager: Optional CheckpointWithoutOutputManager for checkpoint
+                management.
                 When provided, uses _forward_with_checkpoint for memory-efficient execution.
-            output_slot: Optional arena slot used as the aggregate kernel's
-                caller-owned output for both forward and recompute. A differing
-                slot dtype is handled by casting the aggregate into the slot.
-                Requires mhc_recompute_manager.
             return_residual: Also return the residual view selected by BroadcastTensorFused.
             checkpoint_fn: Checkpoint callable for aggregation; mutually exclusive with
-                mhc_recompute_manager and output_slot.
+                mhc_recompute_manager.
 
         Returns:
-            A 3-tuple by default, or a 4-tuple when return_residual=True.
-            Internal mHC consumers request the residual branch explicitly so
-            fused_h_res_h_post_bda consumes the BroadcastTensorFused output.
+            The compatible 3-tuple ``(aggregated, h_res, h_post)`` by default.
+            HybridModel callers set ``return_residual=True`` to also receive the
+            residual branch created by ``BroadcastTensorFused``.
             aggregated: [s, b, C] - aggregated input for layer computation
             h_res: [s, b, n, n] - residual mixing matrix (for fused kernel)
             h_post: [s, b, n] - expansion weights
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
-
         if mhc_recompute_manager is not None or checkpoint_fn is not None:
             result = self._forward_with_checkpoint(
-                hidden_states,
-                mhc_recompute_manager,
-                output_slot=output_slot,
-                checkpoint_fn=checkpoint_fn,
+                hidden_states, mhc_recompute_manager, checkpoint_fn=checkpoint_fn
             )
         else:
-            if output_slot is not None:
-                raise ValueError("fixed mHC outputs require an mHC recompute manager")
             result = self._forward_normal(hidden_states)
         return result if return_residual else result[:3]
 
@@ -768,8 +668,7 @@ class HyperConnectionModule(MegatronModule):
     def _forward_with_checkpoint(
         self,
         hidden_states: Tensor,
-        manager: Optional['MHCCheckpointManager'] = None,
-        output_slot: Optional['MHCRecomputeArenaSlot'] = None,
+        manager: CheckpointWithoutOutputManager | None = None,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
@@ -783,12 +682,8 @@ class HyperConnectionModule(MegatronModule):
 
         Args:
             hidden_states: [s, b, n*C] - n-stream hidden states
-            manager: Optional MHCCheckpointManager for unified recomputation
-            output_slot: Optional attention CUDA Graph input slot. Aggregation
-                preserves the input dtype before casting into a differing slot dtype.
-                Requires manager.
-            checkpoint_fn: Checkpoint callable, mutually exclusive with manager and
-                output_slot.
+            manager: CheckpointWithoutOutputManager for unified recomputation
+            checkpoint_fn: Checkpoint callable, mutually exclusive with manager.
 
         Returns:
             aggregated: [s, b, C] - aggregated input for layer computation
@@ -796,7 +691,7 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
-        checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn, output_slot=output_slot)
+        checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn)
 
         # Split into 3 views to avoid extra grad accumulations in backward
         hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
@@ -805,22 +700,8 @@ class HyperConnectionModule(MegatronModule):
 
         h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
 
-        def aggregate_function(x, h):
-            # Both forward and recompute must populate the graph's captured input address.
-            # Read writer per call so each invocation gets a fresh detached view.
-            out = output_slot.writer
-            if out.dtype == x.dtype:
-                return self.aggregate(x, h, out=out)
-
-            # FP32 residual streams can feed a lower-precision attention graph.
-            # Preserve the aggregation precision and checkpoint the cast/copy too,
-            # so recompute restores the captured bytes before attention backward.
-            return out.copy_(self.aggregate(x, h))
-
-        # Checkpoint aggregate - auto-registers to manager. Without an output slot, pass the
-        # bound aggregate so a caller-supplied checkpoint_fn receives the owner method.
-        aggregate_fn = self.aggregate if output_slot is None else aggregate_function
-        aggregated = checkpoint_fn(aggregate_fn, hs_for_aggregate, h_pre)
+        # Checkpoint aggregate - auto-registers to manager
+        aggregated = checkpoint_fn(self.aggregate, hs_for_aggregate, h_pre)
 
         return aggregated, h_res, h_post, hs_for_residual
 
@@ -879,7 +760,7 @@ class HyperConnectionModule(MegatronModule):
         dropout_prob: float,
         training: bool,
         fused: bool,
-        manager: Optional['MHCCheckpointManager'] = None,
+        manager: Optional[CheckpointWithoutOutputManager] = None,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
     ) -> Tensor:
@@ -904,7 +785,7 @@ class HyperConnectionModule(MegatronModule):
             dropout_prob: Dropout probability
             training: Whether in training mode
             fused: Whether to use fused BDA implementation
-            manager: Optional MHCCheckpointManager for checkpoint management.
+            manager: Optional CheckpointWithoutOutputManager for checkpoint management.
                 When provided, each operation is wrapped with CheckpointWithoutOutput.
             checkpoint_fn: Optional output-discard checkpoint callable for this write.
                 Mutually exclusive with manager; omit both for an eager or terminal write.
@@ -1020,7 +901,7 @@ class HyperConnectionModule(MegatronModule):
         dropout_prob: float,
         training: bool,
         fused: bool,
-        manager: Optional['MHCCheckpointManager'] = None,
+        manager: CheckpointWithoutOutputManager | None = None,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
     ) -> Tensor:
@@ -1040,7 +921,7 @@ class HyperConnectionModule(MegatronModule):
             dropout_prob: Dropout probability
             training: Whether in training mode
             fused: Whether to use fused BDA implementation
-            manager: Optional MHCCheckpointManager for checkpoint management
+            manager: CheckpointWithoutOutputManager for checkpoint management
             checkpoint_fn: Checkpoint callable, mutually exclusive with manager.
 
         Returns:
@@ -1061,15 +942,10 @@ class HyperConnectionModule(MegatronModule):
 
 @dataclass(frozen=True)
 class HyperConnectionExecutionContext:
-    """Current mHC parameter owner and BDA fusion setting for one residual operation.
-
-    ``owner_residual_view`` makes an input-residual read carry the owner's residual view
-    for this call only, for callers whose other execution path already carries that view.
-    """
+    """Current mHC parameter owner and BDA fusion setting for one residual operation."""
 
     owner: HyperConnectionModule
     bias_dropout_fusion: bool = False
-    owner_residual_view: bool = False
 
 
 class HyperConnectionResidualConnection(ResidualConnection):
@@ -1128,7 +1004,7 @@ class HyperConnectionResidualConnection(ResidualConnection):
     ) -> tuple[Tensor, ResidualConnectionState]:
         """Share owner invocation and state packing without choosing a replay policy."""
 
-        if self.use_input_residual and not execution_context.owner_residual_view:
+        if self.use_input_residual:
             # Preserve the dedicated Transformer's residual path and three-output owner hooks.
             residual = hidden_states
             branch_input, h_res, h_post = apply_module(execution_context.owner)(
@@ -1227,7 +1103,69 @@ class HyperConnectionResidualConnection(ResidualConnection):
         )
 
 
-# ==================== Checkpoint utilities for mHC ====================
+@torch.compile
+def _native_h_aggregate_into_forward(x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
+    """Fuse the same multiply/reduction as native_h_aggregate into caller-owned storage."""
+    return torch.sum(x * h_pre.unsqueeze(-1), dim=2, out=out)
+
+
+class NativeHAggregateInto(torch.autograd.Function):
+    """Native H-aggregate whose result is produced in caller-owned storage.
+
+    The explicit output is needed when the consumer is a CUDA Graph: its input
+    address is part of the captured launch parameters and therefore cannot be
+    repaired by rebinding a logical tensor after recomputation.
+    """
+
+    @staticmethod
+    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
+        """Aggregate into caller-owned ``out`` after validating its contract."""
+        if out.shape != x.shape[:2] + x.shape[3:]:
+            raise ValueError(
+                f"H-aggregate output shape {tuple(out.shape)} does not match "
+                f"{tuple(x.shape[:2] + x.shape[3:])}"
+            )
+        if out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("H-aggregate output dtype/device must match x")
+        # Mirror FusedHAggregateInto.forward's contract exactly: the consumer graph
+        # dereferences the address seen at capture time, so a strided slot would
+        # hand it a layout it was not captured against. Unreachable while the arena
+        # only vends contiguous views -- the point is that both entry points fail
+        # on the same inputs if that ever changes.
+        if not out.is_contiguous():
+            raise ValueError("H-aggregate caller-owned output must be contiguous")
+        if out.requires_grad:
+            raise ValueError("H-aggregate caller-owned output must be a detached tensor")
+
+        ctx.mark_dirty(out)
+        # An eager multiply materializes a rounded intermediate;
+        # the allocating path fuses it with the reduction. Keep both paths fused
+        # without allocating an aggregate and copying it into the graph's slot.
+        _native_h_aggregate_into_forward(x, h_pre, out)
+        ctx.save_for_backward(x, h_pre)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        """Back-propagate the aggregation, accumulating grad_h in fp32."""
+        x, h_pre = ctx.saved_tensors
+        grad_output_expanded = grad_output.unsqueeze(2)
+        grad_x = grad_output_expanded * h_pre.unsqueeze(-1)
+        # grad_h reduces over the hidden dimension, thousands of elements wide,
+        # while the forward only reduces over the handful of residual streams.
+        # Upcast both operands: torch.sum already accumulates bf16 in fp32, so
+        # asking for dtype=float32 would change nothing; the cost is rounding each
+        # product to bf16 before that reduction. h_pre carries the residual mixing
+        # coefficients, so error here shifts how streams combine in every layer.
+        # Matches _torch_h_aggregate_bwd, including its note on why the
+        # temporary-free matmul form is not used.
+        grad_h = torch.sum(grad_output_expanded.float() * x.float(), dim=-1)
+        return grad_x.to(dtype=x.dtype), grad_h.to(dtype=h_pre.dtype), None
+
+
+def native_h_aggregate_into(x: Tensor, h_pre: Tensor, out: Tensor) -> Tensor:
+    """Native weighted aggregation that writes directly to ``out``."""
+    return NativeHAggregateInto.apply(x, h_pre, out)
 
 
 class HyperConnectionCheckpoint:

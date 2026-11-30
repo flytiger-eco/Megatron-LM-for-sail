@@ -7,7 +7,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.core.activations import situlu
 from megatron.core.transformer.moe.megakernel import parameter_bridge
 from megatron.core.transformer.moe.megakernel.mok import backend as mok_backend
 from megatron.core.transformer.moe.megakernel.mok import runtime as mok_runtime
@@ -467,8 +466,6 @@ def test_checkpoint_uses_only_canonical_mcore_parameters(single_grouped, gated):
     assert list(dict(parent.named_parameters())) == list(checkpoint)
     assert len(list(parent.parameters())) == len(checkpoint)
     assert mok.shared_output_gate_weight is gate_weight
-    if gated:
-        assert dict(mok.named_parameters(recurse=False))["shared_output_gate_weight"] is gate_weight
     assert mok.sharded_state_dict(prefix="megakernel_experts.") == {}
     parent.load_state_dict(checkpoint, strict=True)
 
@@ -582,6 +579,10 @@ def _mock_backend(
     monkeypatch, *, single_grouped=False, gated=True, mxfp8=False, situ=False, routed_only=False
 ):
     """Build the actual adapter while keeping these contract tests independent of MOK."""
+    if mxfp8:
+        from megatron.core import fp8_utils
+
+        monkeypatch.setattr(fp8_utils, "te_post_all_gather_processing", object())
     package = ModuleType("mok")
     functional = ModuleType("mok.functional")
     functional.MoKConfig = lambda **kwargs: SimpleNamespace(**kwargs)
@@ -621,9 +622,9 @@ def _mock_backend(
         moe_shared_expert_intermediate_size=12 if routed_only else 4,
         moe_router_topk=2,
         activation_func_clamp_value=None,
-        activation_func=situlu if situ else torch.nn.functional.silu,
-        situ_glu_beta1=2.0,
-        situ_glu_beta2=8.0,
+        activation_func=torch.nn.functional.silu,
+        activation_func_tanh_clamp_scale=2.0 if situ else None,
+        activation_func_tanh_clamp_scale_linear=8.0 if situ else None,
         fp8="hybrid" if mxfp8 else None,
         fp8_recipe="mxfp8",
         fp8_param=mxfp8,

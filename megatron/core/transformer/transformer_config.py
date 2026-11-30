@@ -1,7 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import argparse
-import inspect
 import logging
 import math
 import os
@@ -21,15 +19,12 @@ from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.core.transformer.cuda_graph_config import (
     ALLOWED_INFERENCE_SCOPES,
-    PACKED_DSA_CP_CUDA_GRAPH_WARNING,
     cuda_graph_captures_attention,
+    cuda_graph_uses_static_thd_inputs,
     get_deprecated_cuda_graph_modules_migration,
-    is_packed_dsa_cp_cuda_graph_experimental,
-    is_whole_moe_cuda_graph_scope,
     normalize_cuda_graph_modules,
     normalize_inference_cuda_graph_scope,
     validate_deprecated_cuda_graph_modules_migration_inputs,
-    validate_moe_cuda_graph_support,
 )
 from megatron.core.transformer.enums import (
     AttnBackend,
@@ -40,10 +35,8 @@ from megatron.core.transformer.enums import (
 )
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
-from megatron.core.utils import experimental_api
 
 from .._rank_utils import log_single_rank
-from ..activations import situlu
 from ..fusions.fused_bias_geglu import quick_gelu
 from ..model_parallel_config import ModelParallelConfig
 from ..utils import (
@@ -66,58 +59,7 @@ except ImportError:
     HAVE_PACKAGING = False
 
 
-def _validate_dsa_index_share_pipeline_layout(
-    layout: PipelineParallelLayerLayout, num_layers: int, topk_freq: int, skip_topk_offset: int
-) -> None:
-    """Reject a pipeline layout whose model chunks would start on a DSA index-sharing layer.
-
-    With ``dsa_indexer_topk_freq > 1`` a skip layer reuses the top-k of the most recent
-    computing layer through the index-share holders of one model chunk's forward, so that
-    computing layer must run earlier in the same (PP rank, VPP stage) chunk. The model
-    builders check each local chunk once the model is built; this checks every chunk of the
-    layout at configuration time, so an invalid PP or VPP layout fails on every rank alike
-    and without a GPU.
-
-    Decoder layers are numbered 1..``num_layers`` in the layout's execution order (VPP stage
-    major, then PP rank) and MTP layers continue from ``num_layers + 1``. Within a chunk the
-    numbers are consecutive, so a chunk is valid exactly when its first DSA layer computes
-    its own top-k: every later skip layer of the chunk then finds its source inside the chunk.
-    """
-    # Lazy import: the DSA module imports this one.
-    from megatron.core.transformer.experimental_attention_variant.dsa import (
-        is_dsa_skip_topk_layer,
-        source_dsa_compute_layer,
-    )
-
-    next_decoder_layer = 1
-    for vp_stage in range(layout.virtual_pipeline_model_parallel_size):
-        for pp_rank in range(layout.pipeline_model_parallel_size):
-            chunk = layout.layout[pp_rank][vp_stage]
-            num_decoder_layers = chunk.count(LayerType.decoder)
-            if num_decoder_layers > 0:
-                first_layer = next_decoder_layer
-                next_decoder_layer += num_decoder_layers
-            elif LayerType.mtp in chunk:
-                first_layer = num_layers + 1
-            else:
-                continue
-            if not is_dsa_skip_topk_layer(first_layer, skip_topk_offset, topk_freq):
-                continue
-            source_layer = source_dsa_compute_layer(first_layer, skip_topk_offset, topk_freq)
-            kind = "decoder" if num_decoder_layers > 0 else "MTP"
-            raise ValueError(
-                f"pipeline_model_parallel_layout {layout!r} is invalid for DSA top-k sharing: "
-                f"the chunk at PP rank {pp_rank}, VPP stage {vp_stage} starts on {kind} layer "
-                f"{first_layer}, which reuses the top-k of layer {source_layer} from an earlier "
-                "chunk. Cross-layer top-k sharing does not cross PP/VPP chunk boundaries, so "
-                "every chunk must start on a layer that computes its own top-k "
-                f"(dsa_indexer_topk_freq={topk_freq}, "
-                f"dsa_indexer_skip_topk_offset={skip_topk_offset})."
-            )
-
-
 @dataclass
-@experimental_api
 class TransformerConfig(ModelParallelConfig):
     """Configuration object for megatron-core transformers.
 
@@ -144,14 +86,6 @@ class TransformerConfig(ModelParallelConfig):
     We compute the average of the MTP losses across all depths, 
     and multiply it the scaling factor to obtain the overall MTP loss, 
     which serves as an additional training objective.
-    """
-
-    mtp_loss_type: str = "cross_entropy"
-    """Training objective for Multi-Token Prediction (MTP) heads.
-
-    Supported values are ``cross_entropy`` and ``e2e_tv``. The end-to-end total
-    variation objective directly optimizes the normalized expected acceptance
-    length under rejection-sampling verification.
     """
 
     mtp_ce_loss_weight: float = 1.0
@@ -371,6 +305,11 @@ class TransformerConfig(ModelParallelConfig):
     """Number of experts to use for MoE layer. When set, it replaces MLP with MoE layer. Set to None
     for no MoE."""
 
+    engram_enabled: bool = False
+    """Whether Engram n-gram memory modules are attached to selected transformer layers.
+    Engram shards its lookup tables over the expert-parallel dimension, so enabling it
+    also permits expert parallelism without MoE experts."""
+
     rotary_interleaved: bool = False
     """True is rotate pairs of even and odd dimensions (RoFormer style), False is rotate pairs of
     first half and second half (LLaMa style). Default to False."""
@@ -407,46 +346,7 @@ class TransformerConfig(ModelParallelConfig):
     defualts to False. Setting qk_clip will automatically log the max logit"""
 
     attention_output_gate: bool = False
-    """Whether to apply output gating to attention layers.
-
-    The gate projection granularity is controlled by
-    ``gated_attention_proj_granularity``. It is mutually exclusive with
-    ``head_wise_attn_gate``.
-    """
-
-    gated_attention_proj_granularity: Literal['elementwise', 'headwise'] = "elementwise"
-    """Projection granularity for ``attention_output_gate``.
-
-    ``elementwise`` projects one gate per attention output element. ``headwise`` projects one
-    scalar gate per attention head and is currently supported only by Multi-Latent Attention.
-    """
-
-    attention_output_gate_fusion: bool = False
-    """Fuse the elementwise ``attention_output_gate`` of Multi-Latent Attention (the FP32
-    sigmoid, its cast to the activation dtype and the multiply) into one Triton kernel per
-    direction (``megatron.core.fusions.fused_attention_output_gate``). Forward values and
-    gradients are bit-identical to the eager composition, which keeps the FP32 sigmoid output
-    and the cast scale alive until backward; the fusion keeps only the two gate inputs.
-    Requires ``attention_output_gate`` with ``gated_attention_proj_granularity='elementwise'``,
-    ``multi_latent_attention`` and Triton; the headwise gate and regular attention are not
-    supported yet.
-    """
-
-    rotary_base_per_layer: Optional[List[float]] = None
-    """Per-layer RoPE theta values. Length must equal num_layers. When set, each
-    SelfAttention layer creates its own RotaryEmbedding with the corresponding base;
-    the shared model-level rotary_pos_emb is not created."""
-    head_wise_attn_gate: bool = False
-    """Apply a per-head scalar output gate (Step-3.5-Flash g_proj):
-    num_attention_heads scalar gates fused as the trailing rows of
-    linear_qkv; sigmoid scales each head uniformly across head_dim.
-    Contrast with `attention_output_gate` (full head_dim gate, inline
-    per-group); the two are mutually exclusive. Self-attention only.
-    dist-ckpt TP resharding is handled by a ShardedTensorFactory in
-    SelfAttention.sharded_state_dict. Requires (validated in
-    __post_init__): num_attention_heads % tp == 0,
-    num_query_groups >= tp, and under fp8/fp4 a per-partition
-    linear_qkv_out_dim aligned to 16/32."""
+    """Whether to apply output gate to the attention layers."""
 
     test_mode: bool = False
     """Whether to run real-time tests."""
@@ -469,24 +369,16 @@ class TransformerConfig(ModelParallelConfig):
     # attention variant
     ####################
     experimental_attention_variant: Optional[
-        Literal['gdn', 'gdn2', 'kda', 'gated_delta_net', 'dsa', 'dsv4_hybrid']
+        Literal['gdn', 'gdn2', 'dsa', 'dsv4_hybrid', 'gated_delta_net', 'qsa']
     ] = None
-    """Type of experimental attention variant to use.
-
-    ``gdn`` and ``kda`` select Gated DeltaNet and Kimi Delta Attention, respectively.
-    ``gdn2`` selects the GDN2 (Gated DeltaNet-2) variant of the gated delta net layer, with
+    """Type of attention variant to use. Supports gdn, gdn2, dsa, dsv4_hybrid, and qsa.
+    'qsa' is the GQA-based Qwen Sparse Attention variant (streaming indexer + block-granular
+    sparse selection); it also selects the layer built for hybrid pattern symbol 'Q'.
+    gdn2 selects the GDN2 (Gated DeltaNet-2) variant of the gated delta net layer, with
     channel-wise decay, erase and write gates; it requires flash-linear-attention >= 0.5.1.
     Both gdn and gdn2 also select the layer built for the hybrid layer pattern symbol 'G'.
-    ``gated_delta_net`` is a deprecated compatibility alias for ``gdn`` and is normalized in
-    ``__post_init__`` with a ``DeprecationWarning``.
-    """
-
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
-    """How THD sequence rows are partitioned across context-parallel ranks.
-
-    Contiguous partitioning is defined only for THD inputs; BSHD context parallelism uses the
-    standard zigzag layout.
-    """
+    'gated_delta_net' is a deprecated alias of 'gdn': it is normalized to 'gdn' in
+    __post_init__ and emits a DeprecationWarning."""
 
     experimental_attention_variant_loss_scale_func: Optional[Callable[[torch.Tensor], None]] = None
     """Optional hook for experimental attention variants to receive the main loss scale."""
@@ -528,18 +420,6 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use sparse DSA indexer loss. If True, the indexer loss will be computed using the
     top-k indices."""
 
-    dsa_indexer_precision: Literal["bf16", "mxfp8"] = "bf16"
-    """Precision used only by the fused compact DSA indexer forward and Top-K."""
-
-    dsa_compact_indexer_workspace_sharing: bool = True
-    """Under CUDA graphs the fused compact DSA indexer keeps a persistent workspace per static
-    geometry (MXFP8 q/k quantization destinations, packed scales, candidate offsets) that has to be
-    prepared outside capture. When True, every CSA layer built from this config shares one such
-    workspace per geometry and balanced-indexer slot instead of owning its own copy: the layers of
-    a graph run serially on one stream and nothing in the workspace outlives the indexer dispatch
-    that fills it, so sharing only removes duplicates (one workspace per layer costs ~7 GiB per
-    rank on DSv4 at 16K tokens). False restores per-layer workspaces."""
-
     dsa_kernel_backend: (
         Literal["none", "tilelang", "cudnn", "min-memory-triton", "min-memory-torch", "reference"]
         | None
@@ -548,8 +428,6 @@ class TransformerConfig(ModelParallelConfig):
 
     When unset, DSv4 hybrid resolves to ``cudnn`` and every other attention variant to
     ``none``, which the DSA-over-GQA path then resolves again as described below.
-    Explicit ``tilelang`` or ``cudnn`` enables only that backend; unsupported DSA-over-MLA
-    layouts continue to use the PyTorch fallback.
 
     Support matrix:
 
@@ -575,10 +453,10 @@ class TransformerConfig(ModelParallelConfig):
     """Whether DSA indexer RoPE should use MLA-style interleaving."""
 
     dsa_indexer_rotate_activation: bool = True
-    """Whether DSA indexer should apply Hadamard rotation before scoring."""
+    """Whether DSA indexer should apply Hadamard rotate_activation to q/k before scoring."""
 
     dsa_indexer_scoring_relu: bool = True
-    """Whether DSA indexer should apply ReLU to q@k scores before weighting."""
+    """Whether DSA indexer should apply ReLU to q@k^T scores before weighting."""
 
     dsa_indexer_qk_proj_use_quantization: bool = True
     """Whether indexer query/key projections use the enclosing FP8/FP4 context.
@@ -594,65 +472,12 @@ class TransformerConfig(ModelParallelConfig):
     dsa_indexer_weights_proj_use_quantization: bool = True
     """Whether ``DSAIndexer`` weights projection follows the enclosing FP8/FP4
     quantization context. Disable this to keep the projection parameter outside FP8/FP4;
-    ``dsa_indexer_weights_proj_output_dtype`` then controls its BF16 or FP32 output contract.
-    This option does not affect ``CSAIndexer``, which keeps its FP8-disabled BF16 projection."""
+    ``dsa_indexer_weights_proj_output_dtype`` then controls its BF16 or FP32 output contract."""
 
     dsa_indexer_weights_proj_output_dtype: Literal["bf16", "fp32"] = "bf16"
     """Output dtype of the ``DSAIndexer`` weights projection. BF16 preserves the existing
     path. FP32 uses a true FP32-output projection and is not compatible with the cuDNN DSA
-    backend. The final index scores remain FP32 independently of this option. This option does
-    not affect ``CSAIndexer``, which keeps its FP8-disabled BF16 projection."""
-
-    dsa_cp_balance_indexer: bool = False
-    """Enable the load-balanced context-parallel DSA indexer path. The contiguous CP split makes the
-    causal indexer's per-query cost grow with rank, so later CP ranks become stragglers. When True,
-    each rank instead scores a balanced low-position + high-position chunk pair (two launches of the
-    existing indexer kernel) so every rank does ~constant work, then combines the top-k back to
-    contiguous order. Balancing requires the per-sequence zigzag and the fused indexer kernel
-    backend. Eligibility is decided from the actual microbatch: its per-rank row count must be
-    even, and every padded sequence length (including any capacity tail) must be divisible by
-    ``2 * cp_size``. ``pad_packed_seq_alignment`` only controls capacity rounding and may be
-    ``None``, ``"max"``, or an integer; it is not an eligibility guarantee. An ineligible eager
-    pack takes the contiguous reference path for that microbatch, so eager runs may switch paths
-    and capacities between packs. The current
-    fused kernel package silently corrupts any fused call above 32768 query rows that is
-    not the process's first fused call (verified on GB200, cudnn-frontend 1.26.0): the
-    balanced two-half-call path therefore fails closed above per-rank capacities of
-    2 * 32768 rows, balanced-run reference fallbacks above 32768 rows take the unfused
-    implementation, and pre-existing paths keep their behavior with a once-per-process
-    correctness warning. Whether balancing is worthwhile for a workload is decided once,
-    at recipe level, by this flag.
-    Selection Q inherits the effective per-layer precision. Only delayed-scaling selection
-    uses a stateless nonquantized projection; its canonical local projection still records once
-    in eval/no-grad checkpoint forwards so amax and recompute metadata remain consistent.
-    Compact BF16/MXFP8 scoring returns its sparse-loss prediction with the selected indices in
-    the existing combine collectives. MXFP8 never takes an unfused BF16 fallback.
-    For Transformer Engine CUDA graphs that capture attention, fixed-capacity dynamic-pack routing
-    is enabled automatically when ``sequence_packing_scheduler="dp_balanced"``. Data preparation
-    then builds one fixed-shape source plan from each microbatch's ``cu_seqlens``. The decoder stack
-    copies its two typed metadata owners once into a fixed-address graph-slot arena shared by all
-    captured DSA callables. Staged route inputs retain their originating slot so replay cannot
-    follow mutable layer microbatch state; this does not change the existing CUDA-graph/recompute
-    compatibility matrix. PP/VPP also requires ``cuda_graph_dynamic_microbatches`` so a graph input
-    slot cannot be reused while its forward remains live. Dynamic CP, local CUDA graphs, and
-    full-iteration CUDA graphs do not use dynamic-pack routing. A step batch-size schedule may not
-    increase the source global batch size after capture; doing so would require retaining graph
-    instances sized for the largest future schedule entry. Other graph configurations retain the
-    static-composition behavior."""
-
-    @property
-    def dsa_cp_balance_indexer_graph_dynamic_packs(self) -> bool:
-        """Whether CUDA-graphed balanced DSA routing supports varying pack compositions.
-
-        This is derived rather than user-configurable so data preparation, graph capture, and
-        replay always agree on whether fixed-capacity dynamic route metadata is required.
-        """
-        return bool(
-            self.dsa_cp_balance_indexer
-            and self.cuda_graph_impl == "transformer_engine"
-            and cuda_graph_captures_attention(self)
-            and self.sequence_packing_scheduler == "dp_balanced"
-        )
+    backend. The final index scores remain FP32 independently of this option."""
 
     dsa_indexer_kpool: int = 1
     """Number of keys per softmax-weighted indexer pool; 1 keeps per-token selection.
@@ -672,19 +497,15 @@ class TransformerConfig(ModelParallelConfig):
     """
 
     ####################
-    # DeepSeek-v4 hybrid attention
+    # Compressed sparse attention
     ####################
     csa_window_size: int = 128
     """Sliding window size for compressed sparse attention."""
 
-    hca_aligned_backward: bool = False
-    """Enable cuDNN aligned HCA backward for GB300/Rubin, CP4/8/16 and 8K-128K tokens.
-    Requires one padded sequence and a supporting cuDNN Frontend; other layouts use stock.
-    Captured replay must preserve boundaries; warm backward eagerly before capture."""
-
     csa_compress_ratios: Optional[List[int]] = None
-    """Per-layer compress ratios, e.g. [0, 0, 4, 128, 4, 128, ...]. A value of 0 is a
-    sliding-window-only layer (no compressor / no top-k indexer; the 'W' hybrid layer symbol)."""
+    """Per-layer compress ratios, e.g. [0, 0, 4, 128, 4, 128, ...].
+    The decoder occupies the first ``num_layers`` entries. MTP attention layers use the tail;
+    HybridModel patterns with multiple inner layers therefore require one entry per inner layer."""
 
     csa_compress_rotary_base: float = 40000.0
     """RoPE base for compressed KV positions in compressed sparse attention."""
@@ -693,16 +514,98 @@ class TransformerConfig(ModelParallelConfig):
     """Whether to use dense mode for compressed sparse attention. If True, the CSA indexer will be
     disabled."""
 
-    apply_dsa_kernel_fusion: Optional[bool] = None
-    """Deprecated DSv4 fused-kernel switch. Use ``dsa_kernel_backend`` instead. For
-    ``dsv4_hybrid`` only, True maps to ``cudnn`` and False maps to ``none``."""
+    ####################
+    # QSA (Qwen Sparse Attention)
+    ####################
+    qsa_indexer_n_heads: int = 4
+    """Number of QSA indexer query heads (MQA over one shared index key head)."""
+
+    qsa_indexer_head_dim: int = 128
+    """Dimension per QSA indexer head (query heads and the shared key head)."""
+
+    qsa_indexer_budget: int = 2048
+    """QSA token budget: number of KV tokens each query attends to through block
+    selection. Selected block count is ``qsa_indexer_budget // qsa_indexer_compress_ratio``.
+    Sequences no longer than the budget degenerate to dense causal attention."""
+
+    qsa_indexer_compress_ratio: int = 4
+    """QSA block size in tokens: index keys are mean-pooled (parameter-free) over
+    fixed, causal-prefix-aligned groups of this many tokens; selection is block-granular."""
+
+    qsa_indexer_loss_coeff: Optional[float] = None
+    """Coefficient for the QSA indexer sparse-KL distillation loss (teacher = the main
+    attention distribution aggregated to blocks, normalized over the selected block set
+    only). None or 0 disables indexer training."""
+
+    qsa_indexer_loss_chunk: int = 256
+    """Query-chunk size for the QSA indexer distillation loss.
+
+    Pure memory staging: the loss's softmax is over the token axis and its accumulator is
+    per-chunk, so this cannot change any result - it trades peak memory for kernel launches.
+    On the Qwen3.8-Flash-Next proxy shape, 1024 costs 0.8 GiB and 4096 costs 13.1 GiB more
+    peak memory than 256."""
+
+    qsa_indexer_loss_impl: Literal["reference", "layout", "fused"] = "fused"
+    """Implementation of the QSA indexer distillation loss (same loss definition for all).
+
+    ``reference``: the original eager path (materializes the gathered selected keys).
+    ``layout``: eager, bit-identical teacher targets without materializing the gathered
+    keys (one GEMM per query chunk over its causal key range, then a logit gather).
+    ``fused``: CuTe DSL teacher kernel (Blackwell, bf16) on the main path's q/k plus the
+    CuTe DSL sparse student; CUDA-graph capturable, deterministic indexer gradients."""
+
+    qsa_use_sparse_attention: bool = False
+    """Use the sparse GQA kernel path (gathered block-sparse attention over the selected
+    4-token blocks; supports BSHD and packed THD). The kernels are CuTe DSL kernels for
+    Blackwell (SM100-class) GPUs with bf16/fp16 inputs; building a QSA layer elsewhere
+    raises. When False, the dense-mask
+    bridge is used: the selection is materialized as a [b, s, s] bool mask fed to dense
+    core attention — functionally identical, no sparsity speedup, BSHD only."""
+
+    qsa_attn_backend: Optional[Literal["dense", "cute", "cudnn"]] = None
+    """QSA attention implementation.
+
+    ``dense``: the dense-mask bridge (see ``qsa_use_sparse_attention=False``). ``cute``: the
+    in-tree CuTe DSL sparse kernels (``qsa_use_sparse_attention=True``). ``cudnn``: the same
+    sparse path with cuDNN Frontend's QSA kernels (``cudnn.ops.qsa_forward``; backward chosen by
+    ``qsa_cudnn_bwd_impl``); bf16, head dim 256, 24 query / 2 KV or 12 / 1 heads per rank,
+    4-token blocks, SM100/SM103, no context parallelism. None (default) follows
+    ``qsa_use_sparse_attention``; any other value sets it (``dense`` -> False, else True)."""
+
+    qsa_dense_when_fits: bool = False
+    """Run QSA layers as plain dense causal attention when every document fits the budget.
+
+    A document of at most ``qsa_indexer_budget`` tokens selects all of its visible blocks
+    (own block + top ``budget / compress_ratio``), so QSA on it is exactly dense causal
+    attention within the document. With this flag the indexer (projection, block keys,
+    top-k) and the sparse kernel are skipped; q/k/v, RoPE and the output gate are the same,
+    and core attention is the layer's TransformerEngine attention with a (padding-)causal
+    mask over the packed THD documents. The indexer gets no gradient and is frozen, so
+    ``qsa_indexer_loss_coeff`` must be None or 0 (no silent change of the training
+    objective). The caller guarantees the fit (e.g. ``--seq-length <= qsa_indexer_budget``,
+    validated by the training arguments); each layer additionally checks it on its first
+    eager forward. Single-rank attention only (no context parallelism)."""
+
+    qsa_cudnn_bwd_impl: Literal["qsa_api", "sparse_gqa"] = "sparse_gqa"
+    """Backward of ``qsa_attn_backend='cudnn'``. ``sparse_gqa`` (default): the index-list QSA
+    backward (``cudnn.sdpa.bwd.sparse_gqa_bwd_wrapper_sm100``), one launch per sequence; it needs
+    exactly 512 selected blocks, a GQA ratio of 12 or 16 with an even KV head count per rank, and
+    no CUDA-graph capture of packed (THD) inputs. ``qsa_api``: ``cudnn.ops.qsa_backward`` on the
+    forward's block bitmap; serves the rest (e.g. 12 query / 1 KV heads at TP2). ``sparse_gqa`` is
+    the default because its backward is faster than ``qsa_api`` at lower peak memory, single
+    sequence and packed THD alike."""
+
+    qsa_cp_packing_layout: Literal["per_document", "per_sequence"] = "per_document"
+    """How packed THD batches are zigzag-sharded across context-parallel ranks for QSA.
+    'per_document' splits every document independently into 2*cp chunks (each document
+    length must be divisible by 2*cp); 'per_sequence' zigzags the flattened pack (what
+    per-sequence balancing / inter-document masking dataloaders produce). This is a
+    caller contract — both layouts are legal for the same cu_seqlens and cannot be
+    inferred. Ignored for cp=1 and for BSHD inputs."""
 
     ####################
     # linear attention
     ####################
-    linear_attention_type: Optional[str] = None
-    """Type of linear attention to use.
-    Deprecated. Use experimental_attention_variant instead."""
     linear_attention_freq: Optional[Union[int, List[int]]] = None
     """Frequency between LA (linear attention) layers 
     and SDPA (scaled dot-product attention) layers.
@@ -710,13 +613,44 @@ class TransformerConfig(ModelParallelConfig):
     - An integer N: Represents a (N-1):N ratio, meaning (N-1) LA layers for every 1 SDPA layer
     - A list that defines a custom pattern, e.g.: [1,1,1,0,1,1,1,0,1,1,1,0]"""
 
-    gdn_kernel_backend: Literal["transformer_engine", "fla", "torch"] = "fla"
+    gdn_kernel_backend: Literal["transformer_engine", "fla", "torch", "cudnn", "internal"] = "fla"
     """Kernel backend for Gated DeltaNet. The selected backend is required to be available;
-    there is no automatic fallback. ``torch`` selects the PyTorch-native reference
-    implementation and is required when deterministic mode is enabled."""
+    there is no automatic fallback between these values. ``torch`` selects the PyTorch-native
+    reference implementation and is required when deterministic mode is enabled.
+
+    ``cudnn`` uses cuDNN Frontend's FLA-compatible GDN adapter
+    (``cudnn.fla.accelerate_fla``), which keeps its own automatic fla fallback for
+    unsupported inputs; with context parallelism it supports only headwise CP, and with
+    attention CUDA-graph capture it requires ``cuda_graph_warmup_steps > 0``.
+
+    ``internal`` is the in-tree SM10x (Blackwell) CuTe DSL GDR backend in
+    ``ssm/gated_delta_net/internal_gdn_backend``: fused CuTe DSL forward and backward plus
+    CuTe DSL context-parallel boundary preprocessing for chunkwise CP. The
+    ``MCORE_GDN_INTERNAL_BACKEND`` environment variable sets its runtime dispatch: ``auto``
+    (default) runs CuTe DSL where the inputs are supported and fla otherwise (per call, and
+    for the backward separately: the fused CuTe backward serves bf16 H=64, D=128); ``cute``
+    raises instead of falling back; ``fla`` bypasses CuTe DSL. Layers whose attention is
+    captured into a CUDA graph with packed (THD) inputs use fla."""
+
+    gdn_gdr_recompute_h: bool = False
+    """Whether the internal GDR backward recomputes recurrent states instead of saving them.
+    Requires ``gdn_kernel_backend='internal'``."""
+
+    has_gated_delta_net_layers: bool = False
+    """Whether the model actually builds GatedDeltaNet layers. Set for hybrid models whose
+    layer pattern contains 'G'; a pure-GDN model instead signals this through
+    experimental_attention_variant='gdn'. A hybrid stack cannot use the variant name for this:
+    it is a single global value and a GDN+attention hybrid (Qwen3.8-Flash-Next is GDN+QSA)
+    must set it to the attention family so the right layer spec is composed."""
 
     linear_conv_kernel_dim: Optional[int] = 4
     """Conv kernel dimension for the gated delta net."""
+
+    gdn_output_gate_activation: Optional[Literal['silu', 'sigmoid']] = None
+    """Activation of the GDN output gate. ``None`` keeps the historical behaviour of reusing
+    the model-wide ``activation_func`` (silu for Qwen3-Next). Qwen3.8-Flash-Next specifies
+    ``sigmoid`` for the output gate only; this knob must not change the causal-conv
+    activation or the MLP activation."""
 
     linear_key_head_dim: Optional[int] = 128
     """Query and key head dimension for the gated delta net."""
@@ -730,33 +664,17 @@ class TransformerConfig(ModelParallelConfig):
     linear_num_value_heads: Optional[int] = 32
     """Number of value and gate heads for the gated delta net."""
 
-    kda_f_lora_rank: Optional[int] = None
-    """Rank of KDA's bias-free low-rank F-decay projection; None keeps it full-rank."""
-
-    kda_gate_lora_rank: Optional[int] = None
-    """Rank of KDA's bias-free low-rank output gate; None keeps it full-rank.
-
-    When both KDA ranks are None, KDA uses its legacy fused input projection.
-    """
-
-    kda_safe_gate: bool = False
-    """Whether the KDA kernel should use bounded gate values."""
-
-    kda_lower_bound: Optional[float] = None
-    """Optional lower bound for KDA's bounded gate values."""
-
     gdn_pre_gated_delta_rule_fusion: bool = False
-    """Whether to use streamed Triton pre-GDR preprocessing for GDN-family attention."""
+    """Whether to use the streamed Triton fusion for GatedDeltaNet pre-GDR preprocessing."""
+
+    gdn_gated_output_norm_fusion: bool = False
+    """Fuse GatedDeltaNet output RMSNorm and SiLU gating. Unsupported configurations and
+    layouts raise on every forward; see docs/developer/gdn_ew_fusion.md for requirements."""
 
     gdn_conv_pad_alignment: Optional[int] = None
     """When set, pad packed GDN causal-conv inputs to this token alignment.
     This is only valid without chunkwise CP: padding a chunk-local causal-conv input changes
     the sequence seen by later chunks and therefore changes the GDN recurrence numerics."""
-
-    gdn_gated_output_norm_fusion: bool = False
-    """Fuse GDN-family output RMSNorm with SiLU gating for GDN or sigmoid gating for KDA.
-    Unsupported configurations and layouts raise on every forward; see
-    docs/developer/gdn_ew_fusion.md for requirements."""
 
     ####################
     # initialization
@@ -897,12 +815,12 @@ class TransformerConfig(ModelParallelConfig):
     fused_single_qkv_rope: bool = False
     """If set, avoid splitting QKV before ROPE forward and avoid concatenating ROPE dgrads."""
 
+    fused_residual_rmsnorm: bool = False
+    """If True, fuses residual connection and RMSNorm backward pass when TE is used."""
+
     use_transformer_engine_op_fuser: bool = False
     """If True, submodules may use Transformer Engine's operation fuser
     API to enable advanced fusions."""
-
-    fused_residual_rmsnorm: bool = False
-    """If True, fuses residual connection and RMSNorm backward pass when TE is used."""
 
     ####################
     # activation recomputation
@@ -938,17 +856,10 @@ class TransformerConfig(ModelParallelConfig):
     recompute_modules: Optional[List[str]] = None
     """The submodules to recompute.
     choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe",
-    "shared_experts", "mhc", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv",
+    "shared_experts", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
     "shortcut_pre_mlp_layernorm", "residual_stream", "dsa_simple_routing",
-    "dsa_indexer_k", "dsa_selected_scores", "attn_res".
+    "dsa_indexer_k", "dsa_selected_scores".
     default: ["core_attn"].
-    "attn_res": recompute the Attention Residuals depth aggregation: its output (the
-            sublayer's norm input, or the normalized input under attn_res_norm_fusion) is
-            released after the sublayer's forward and rebuilt from the depth sources when
-            the sublayer output's gradient arrives, before the "layernorm" checkpoint of the
-            same sublayer replays. The depth sources and partial sums stay saved. Requires
-            enable_attention_residuals=True; incompatible with attn_norm/mlp_norm offloading.
-            Uses output-discarding checkpointing.
     "core_attn": recompute the core attention part of the transformer layer.
     "moe_act": recompute the MoE MLP activation function.
     "layernorm": recompute the input_layernorm and pre_mlp_layernorm.
@@ -956,20 +867,7 @@ class TransformerConfig(ModelParallelConfig):
     "mlp": recompute the dense MLP submodule.
     "moe": recompute the MoE layer.
     "shared_experts": recompute the shared experts in the MoE layer.
-    "mhc": recompute HyperConnection intermediate activations via
-            CheckpointWithoutOutput + MHCCheckpointManager. Requires
-            enable_hyper_connections=True. Cannot be used with "mlp".
-    "gdn": recompute the entire GDN-family layer, including GatedDeltaNet and KDA
-            (input projections, conv1d, gated delta rule, gated norm, CP all-to-all, and
-            out_proj). Requires a GDN-family experimental attention variant or a hybrid model.
-    "gdn_norm_out": recompute gated output normalization and layout restoration for
-            Gated DeltaNet-family layers, including GatedDeltaNet and KDA.
-    "gdp_in_proj": recompute the GatedDeltaProduct input projection and its CP gather/split
-    preprocessing.
-    "gdp_qkv": recompute the GatedDeltaProduct causal conv and QKV preparation.
-    "moe_act", "layernorm", "mla_up_proj", "mhc", "gdn_norm_out", "gdp_in_proj", and
-    "gdp_qkv" use output-discarding checkpointing,
-    "core_attn", "mlp", "moe", "shared_experts", and "gdn" use normal checkpointing.
+    "gdn": recompute the full GDN-family layer, including gated norm.
     "gdn_norm_out": recompute the GatedDeltaNet output norm and HP-to-CP all-to-all.
     "gdp_in_proj": recompute the GatedDeltaProduct input projection and its CP gather/split
     preprocessing.
@@ -1131,7 +1029,7 @@ class TransformerConfig(ModelParallelConfig):
     in the hidden_states gradient."""
 
     moe_shared_expert_gate: bool = False
-    """Enable gate for shared expert. Only effective when
+    """Enable gate for shared expert. Only effective when 
     moe-shared-expert-intermediate-size is set."""
 
     moe_shared_expert_overlap: bool = False
@@ -1156,8 +1054,8 @@ class TransformerConfig(ModelParallelConfig):
     """Enable ScMoE shortcut-connected routing. When enabled, the MoE router and routed experts
     process the preceding layer's output (via a shortcut connection) instead of the current layer's
     post-attention representation, allowing the two layers to be run in parallel and hiding the MoE
-    layer's A2A communication. Supported only by HybridStack and requires num_moe_experts > 0.
-    CUDA graphs are not supported. For the first MoE layer (no preceding layer), falls back to
+    layer's A2A coommuunication. Supported only by HybridStack and requires num_moe_experts > 0. 
+    CUDA graphs are not supported. For the first MoE layer (no preceding layer), falls back to 
     standard routing."""
 
     moe_shortcut_post_norm: bool = False
@@ -1181,12 +1079,9 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_megakernel_backend: Optional[str] = None
     """Optional backend that replaces MoE dispatch, expert computation, and combine.
-    Supported values: None, "cutemok" (cuDNN frontend's CuTe MoK, an optimized version of MOK;
-    NVIDIA/cudnn-frontend#2767) and the deprecated "mok", which runs as "cutemok" when CuTe MoK is
-    available and otherwise through the standalone mok package, with a FutureWarning either way.
-    Also supports "te_ppu_rtc" (BF16 interface prototype).
-    When set, the megakernel owns dispatch/combine; moe_token_dispatcher_type and
-    moe_flex_dispatcher_backend do not select its transport.
+    Supported values: None, "mok", and "te_ppu_rtc" (BF16 interface prototype). When set, the
+    megakernel owns dispatch/combine; moe_token_dispatcher_type and moe_flex_dispatcher_backend
+    do not select its transport.
     """
 
     moe_megakernel_backend_config: Optional[dict] = None
@@ -1294,19 +1189,19 @@ class TransformerConfig(ModelParallelConfig):
     and decreased for the experts with more assigned tokens.
     The default value 1e-3 is same as that used in DeepSeekV3."""
 
-    moe_router_quantile_balancing_estimation_scope: Literal['global_batch', 'micro_batch'] = (
-        "global_batch"
-    )
-    """Population used to estimate the Quantile Balancing bias.
-
-    ``global_batch`` preserves dev's Kimi K3 histogram estimator. ``micro_batch``
-    selects main's exact dual estimator, averaged and EMA-updated each global batch.
-    """
-
     moe_router_quantile_balancing_ema: float = 0.0
     """EMA coefficient for the micro-batch quantile-balancing bias (`qb_beta`). At each global
     batch the bias is updated as `qb_beta = ema * qb_beta + (1 - ema) * local_quantile`. The
     default 0.0 means no memory: the bias is replaced by the latest estimate each step."""
+
+    moe_router_quantile_balancing_estimation_scope: Literal['micro_batch', 'global_batch'] = (
+        "micro_batch"
+    )
+    """Population used to estimate the Quantile Balancing bias.
+
+    ``micro_batch`` preserves the pre-existing exact estimator. ``global_batch`` accumulates
+    Kimi K3 histograms across gradient-accumulation microbatches and estimates one pooled quantile.
+    """
 
     moe_router_qb_num_bins: int = 1000
     """Number of persistent uniform histogram bins per expert for global-batch QB."""
@@ -1322,17 +1217,6 @@ class TransformerConfig(ModelParallelConfig):
     If negative, generates bias once per layer and reuses it (abs value is std).
     This is an experimental feature for benchmarking purposes."""
 
-    moe_n_hash_layers: int = 0
-    """Number of leading layers that use hash-based MoE routing. Standard transformer
-    stacks compare this value with layer_number; hybrid stacks count only MoE positions
-    in the hybrid layer pattern. Hash layers use a pre-computed tid2eid lookup table for
-    expert selection instead of learned top-k routing."""
-
-    actual_vocab_size: Optional[int] = None
-    """Padded actual vocabulary size. Required when moe_n_hash_layers > 0 for the
-    tid2eid lookup buffer in hash-based MoE routing."""
-
-    dense_grouped_gemm: bool = False
     moe_num_hash_layers: int = 0
     """Number of leading MoE layers that use hash-based routing.
     In HybridModel this counts MoE positions in the layer pattern rather than
@@ -1343,16 +1227,10 @@ class TransformerConfig(ModelParallelConfig):
     Required when ``moe_num_hash_layers > 0``."""
 
     use_grouped_gemm_for_dense_mlp: bool = False
-    """Alias of ``dense_grouped_gemm``. Use GroupedLinear(num_groups=1) for dense MLP to
-    trigger the ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8 fusion on SM100+ with MXFP8 recipe.
+    """Use GroupedLinear(num_groups=1) for dense MLP to trigger the
+    ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8 fusion on SM100+ with MXFP8 recipe.
     Requires ``use_te_op_fuser=True`` and SwiGLU activation.
     """
-
-    log_moe_overload_factor: bool = False
-    """When True, log MoE overload metrics (avg/max vs balanced token count per step; max cum
-    overload = peak cumulative actual tokens / peak cumulative balanced count over interleaved
-    fwd/bwd) to TensorBoard/W&B and console. Records tokens_per_expert.sum() after dispatch;
-    use for debugging."""
 
     moe_grouped_gemm: bool = True
     """Use grouped GEMM to execute multiple local MoE experts together (enabled by default).
@@ -1416,17 +1294,12 @@ class TransformerConfig(ModelParallelConfig):
     moe_permute_fusion_into_hybridep: bool = False
     """Fuse token rearrangement ops during token dispatching for HybridEP."""
 
-    moe_hybridep_pad_variable_tokens: bool = False
-    """Dynamically pad uneven local token counts to the HybridEP group maximum before dispatch.
-
-    Enable this when local token counts can differ across ranks. When disabled, the caller must
-    guarantee equal token counts across the HybridEP communication group, for example by padding
-    THD inputs to a fixed maximum before dispatch. CUDA Graph inputs should be statically padded
-    upstream and leave this option disabled.
-    """
-
     moe_hybridep_pad_uneven_dispatch_inputs: bool = False
-    """Main-branch spelling of moe_hybridep_pad_variable_tokens; either enables the same padding."""
+    """Pad uneven HybridEP dispatch inputs to the group maximum before dispatch.
+    Enable when local HybridEP input token counts can differ across ranks, for example
+    with dynamically packed THD inputs. Leave disabled when dispatcher inputs are
+    already padded to equal token counts.
+    """
 
     moe_per_layer_logging: bool = False
     """Enable per-layer logging for MoE, currently supports auxiliary loss and z loss."""
@@ -1434,14 +1307,6 @@ class TransformerConfig(ModelParallelConfig):
     moe_expert_capacity_factor: Optional[float] = None
     """moe_expert_capacity_factor (float): The capacity factor for each expert, None means no token
     will be dropped. The default is None."""
-
-    moe_expert_rank_capacity_factor: Optional[float] = None
-    """moe_expert_rank_capacity_factor (float): The capacity factor for each expert rank, i.e. the
-    per-rank token budget. None means no token will be dropped. The default is None.
-    With the 'hybridep' backend, tokens exceeding this budget are dropped. With the 'ncclep'
-    backend, setting it selects static shapes (fixed receive buffer, CUDA-graph capturable) and
-    leaving it None selects eager mode (receive buffer sized per step from the received-token
-    count)."""
 
     moe_pad_expert_input_to_capacity: bool = False
     """moe_pad_expert_input_to_capacity (bool): If True, pads the input for each expert to match
@@ -1482,9 +1347,6 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_latent_size: Optional[int] = None
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
-
-    moe_latent_up_projection_rmsnorm: bool = False
-    """Apply RMSNorm immediately before the duplicated MoE latent up-projection."""
 
     moe_use_norm_before_up_proj: bool = False
     """Apply normalization before the latent-to-hidden MoE projection. Requires
@@ -1530,24 +1392,10 @@ class TransformerConfig(ModelParallelConfig):
     """Routing-map format for HybridEP. ``indices`` requests int16 top-k indices and is the
     default, while ``bool`` forces the bool token-to-expert map. Index routing remains gated on
     Transformer Engine and HybridEP support and the int16 expert limit; unsupported configurations
-    fall back to the bool routing-map path."""
+    fall back to the bool routing-map path. ``moe_pad_expert_input_to_capacity`` also forces the
+    bool path (with a warning): a pad-to-capacity routing map can hold more than topk assignments
+    per token, which dense top-k indices cannot represent."""
 
-    moe_ncclep_static_shape: Optional[bool] = field(
-        default=None,
-        metadata={
-            "argparse_meta": {
-                "action": argparse.BooleanOptionalAction,
-                "arg_names": ["--moe-ncclep-static-shape"],
-            }
-        },
-    )
-    """Compatibility check for NCCL-EP shape policy, not an independent backend switch.
-    A rank capacity selects static shapes; omitting it selects eager shapes. Explicit
-    True/False must agree with that canonical capacity setting. Bounded dynamic views
-    cannot be requested by setting this flag to False while retaining a rank capacity."""
-
-    moe_ncclep_use_symm_mem: bool = False
-    """Compatibility alias for moe_ncclep_zero_copy, now implemented by NCCL-EP."""
     moe_ncclep_zero_copy: bool = False
     """For the 'ncclep' flex dispatcher: use the NCCL symmetric-memory zero-copy IO path
     (ep_bootstrap zero_copy + symm-mem-backed receive/combine buffers) instead of the default HBM
@@ -1581,6 +1429,14 @@ class TransformerConfig(ModelParallelConfig):
     This data format is experimental and primarily intended to enable
     advanced fused kernels. Requires BF16 or FP16 model parameters when GLU is enabled."""
 
+    moe_expert_rank_capacity_factor: Optional[float] = None
+    """moe_expert_rank_capacity_factor (float): The capacity factor for each expert rank, i.e. the
+    per-rank token budget. None means no token will be dropped. The default is None.
+    With the 'hybridep' backend, tokens exceeding this budget are dropped. With the 'ncclep'
+    backend, setting it selects static shapes (fixed receive buffer, CUDA-graph capturable) and
+    leaving it None selects eager mode (receive buffer sized per step from the received-token
+    count)."""
+
     ##################
     # Context Parallel
     ##################
@@ -1589,8 +1445,6 @@ class TransformerConfig(ModelParallelConfig):
     str: all layers share same communication type.
     List[str]: each layer has its separate communication type.
     cp_comm_type of each layer can be "p2p" or "all_gather" or "a2a" or "a2a+p2p".
-    This option controls standard attention layers. Linear-attention layers use
-    `linear_cp_mode` instead.
     "p2p": Exchange KV chunks with P2P communications in ring topology. P2P is async and can be
     overlapped with attention compute.
     "all_gather": All-gather to get full sequence of KV before attention. The all-gather is not
@@ -1602,20 +1456,17 @@ class TransformerConfig(ModelParallelConfig):
     and P2P communications in high-level CP groups (e.g., via IBLink).
     """
 
-    linear_cp_mode: Optional[Literal["headwise", "chunkwise"]] = None
-    """Linear-attention CP algorithm. Unset uses chunkwise for dev GDN/KDA and
-    legacy HybridModel configurations, and headwise for other layer families.
-    Explicit settings take precedence. Layer-specific config views preserve Mamba's
-    headwise default unless the explicit layout API requests chunkwise GDP execution."""
+    linear_cp_mode: Literal["headwise", "chunkwise"] = "headwise"
+    """Context-parallel algorithm for recurrent and linear-attention layers.
+    "headwise": scatter heads across the CP group with all-to-all (Ulysses-style); each rank
+    runs the kernel on the full sequence for a shard of heads.
+    "chunkwise": keep contiguous sequence shards on each CP rank and exchange the recurrent
+    state across ranks (Gated DeltaProduct and Gated DeltaNet; GDN uses FLA CP kernels and
+    runs in HybridModel, whose stack converts layers to ``linear_cp_layout='contiguous'``).
+    GDN2 supports only headwise CP."""
 
-    linear_cp_layout: Optional[CPLayout] = None
-    """Layout at linear-layer boundaries. Unset follows legacy cp_partition_mode;
-    GDN/KDA perform their own module-local chunkwise conversion. Set contiguous
-    explicitly with chunkwise GDP to use stack-level CP layout conversion."""
-
-    _linear_cp_layout_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
-    """Internal: whether linear_cp_layout was set explicitly. Derived in __post_init__ and
-    carried by dataclasses.replace(), so the filled-in zigzag default stays implicit."""
+    linear_cp_layout: CPLayout = "zigzag"
+    """CP layout for linear-attention layers."""
 
     attention_cp_layout: CPLayout = "zigzag"
     """CP layout for softmax-attention layers."""
@@ -1630,7 +1481,7 @@ class TransformerConfig(ModelParallelConfig):
     determines the scope of graph capture."""
 
     cuda_graph_use_single_mempool: bool = True
-    """For cuda_graph_impl "full_iteration" only.
+    """For cuda_graph_impl "local" with cuda_graph_scope "full_iteration" only.
 
     When True, full-iteration graph replay (training and evaluation) and optimizer graph
     capture/replay share the same CUDA graph memory pool."""
@@ -1690,13 +1541,15 @@ class TransformerConfig(ModelParallelConfig):
     transformed to an empty list in __post_init__. The deprecated values "full_iteration" and
     "full_iteration_inference" are also accepted and migrated to the new API in __post_init__."""
 
-    create_attention_mask_in_dataloader: bool = True
-    """Whether training data loaders create and pass an attention_mask tensor.
-
-    This mirrors the training argument of the same name so Transformer Engine CUDA graph capture
-    can preserve the actual forward signature. When disabled for causal/no-mask attention,
-    the graph capture path should not allocate a synthetic global-sequence attention mask.
-    """
+    cuda_graph_capture_engram_host: bool = False
+    """Capture the non-Engram part of each Engram-hosting layer under per-layer Transformer
+    Engine CUDA graphs. By default a layer that hosts an Engram module stays eager, because the
+    Engram hashed lookup and its all-to-all have data-dependent shapes. With this option the
+    hybrid hyper-connection wrapper (HybridStack with enable_mhc_connections) runs the Engram
+    lookup eagerly in front of the layer's graph and captures the rest of the layer (mHC
+    aggregate, attention, n-stream BDA, and a grouped MoE router prefix) like any other layer.
+    The math is unchanged: the Engram output is added to the n-stream input either way.
+    Requires cuda_graph_impl="transformer_engine" with the "attn" scope."""
 
     inference_cuda_graph_scope: Optional[InferenceCudaGraphScope] = field(
         default=None,
@@ -1729,36 +1582,31 @@ class TransformerConfig(ModelParallelConfig):
     CudaGraphScope instances deserialized from pre-refactor checkpoints are converted to their
     string names before normalization so existing CUDA_GRAPH_MODULES_DEPRECATIONS handles them."""
 
-    thd_max_packed_sequences: Optional[int] = field(
-        default=None, metadata={"argparse_meta": {"arg_names": ["--thd-max-packed-sequences"]}}
-    )
-    """Optional maximum number of THD packed sequences per microbatch, including any
-    dummy sequence appended for a padding tail. The dp_balanced packing scheduler reserves
-    that dummy slot when THD padding appends one. When set, cu_seqlens tensors are padded
-    to this size + 1 in both eager and CUDA Graph modes. THD CUDA Graph requires this value.
-
-    Sizing guidance: choose a value that comfortably covers the worst-case packing,
-    roughly ceil(max_seqlen_per_dp_cp_rank * cp_size / min_seq_len_after_filter).
-    Setting it too small results in more microbatches with smaller packs (wasted
-    token budget); setting it too large just allocates a slightly larger cu_seqlens
-    buffer."""
-
-    cuda_graph_dynamic_microbatches: bool = False
-    """Allow CUDA graph replay when runtime microbatch count varies across iterations.
-    This option is only meaningful for cuda_graph_impl=transformer_engine. For THD sequence
-    packing, capture uses a conservative upper bound on the packed microbatch count so graph
-    replay can cover iterations whose real packed microbatch count changes at a fixed source
-    global batch size. Increasing the source global batch size with step_batch_size_schedule
-    after capture is rejected rather than retaining an unbounded number of graph instances."""
-
     ####################
     # Hyper-Connection Configuration
     ####################
-    enable_hyper_connections: bool = False
+    enable_mhc_connections: bool = False
     """Enable mHC residual connections."""
 
-    num_residual_streams: int = 4
+    mhc_num_residual_streams: int = 4
     """Number of residual streams (n in paper)."""
+
+    mhc_connection_variant: str = "mhc"
+    """Which hyper-connection mathematics to use when enable_mhc_connections=True.
+
+    "mhc": Manifold-Constrained Hyper-Connections (Sinkhorn doubly-stochastic
+    cross-stream mixing + per-stream scalar read gate). The default; existing
+    behaviour is unchanged.
+    "gated_residual": the Qwen4-Exp variant — low-rank per-channel read gate
+    over group-RMS-normalized streams, per-stream scalar write gate, identity
+    residual (no cross-stream mixing). Removes the per-sublayer pre-norms
+    (the gated-residual group norm takes over that role).
+    """
+
+    hc_lowrank: int = 320
+    """Bottleneck width of the gated-residual read gate's two projections
+    ((n*C) -> hc_lowrank -> (n*C)). Only used with
+    mhc_connection_variant="gated_residual"."""
 
     mhc_sinkhorn_iterations: int = 20
     """Number of Sinkhorn-Knopp iterations for doubly stochastic projection."""
@@ -1784,6 +1632,15 @@ class TransformerConfig(ModelParallelConfig):
     Set ``mhc_fused_backend`` to request an explicit backend policy.
     """
 
+    mhc_fused_backend: Literal["auto", "native", "triton", "cutile"] = "auto"
+    """Backend policy for fused mHC operations.
+
+    ``auto`` selects the fastest available implementation for each operation.
+    Explicit policies require the requested dependency and device support, and
+    never select a different accelerated backend. Operations without an
+    implementation in the selected backend retain their native implementation.
+    """
+
     mhc_recompute_layer_num: Optional[int] = None
     """Number of layers per mHC recompute block, used when 'mhc' is in recompute_modules.
 
@@ -1798,51 +1655,6 @@ class TransformerConfig(ModelParallelConfig):
     If None, all layers of a TransformerBlock or HybridStack form a single recompute block.
 
     Must be a positive integer when set."""
-
-    mhc_recompute_attn_cuda_graph_split: bool = False
-    """Opt into the attention-only Transformer Engine CUDA Graph split for mHC recompute.
-
-    Off by default, in which case an mHC layer captures the same range as any other layer --
-    the whole ``_forward_attention``, mHC aggregate and post-processing included. The MLP-side
-    mHC recompute group then works as it does without CUDA graphs; checkpoints inside the
-    captured attention range are inert, as for any checkpoint a graph captures.
-
-    When set, the captured callable shrinks to input-layernorm plus self-attention, leaving the
-    mHC producer and post-processing eager so their per-microbatch checkpoint registration is
-    not swallowed by the capture. The eager producer then writes its aggregate directly into
-    the graph's captured input buffer through ``MHCRecomputeArena``, so forward and recompute
-    land at the same fixed address.
-
-    This buys the aggregate checkpoint's activation back -- one ``[s, b, C]`` per layer in the
-    recompute group -- at the cost of a smaller captured region. The rest of the mHC recompute
-    group is outside the attention graph either way and is unaffected. The split additionally
-    constrains the configuration (see ``__post_init__``), which is why it is opt-in rather than
-    implied by ``recompute_modules=[mhc]``.
-
-    Supported for GPT mHC layers and HybridStack attention-only mHC wrappers. Other HybridStack
-    layer families remain eager with the attention-only graph scope. ``mla_up_proj`` may also
-    be included in ``recompute_modules``; its checkpoint stays inside the attention consumer,
-    independently of the eager mHC recompute group. Packed (THD) sequences use the same
-    fixed-capacity sequence metadata inputs as ordinary attention CUDA graphs.
-    """
-
-    ####################
-    # Hyper-Connection Configuration
-    ####################
-    enable_mhc_connections: bool = False
-    """Enable mHC residual connections."""
-
-    mhc_num_residual_streams: int = 4
-    """Number of residual streams (n in paper)."""
-
-    mhc_fused_backend: Literal["auto", "native", "triton", "cutile"] = "auto"
-    """Backend policy for fused mHC operations.
-
-    ``auto`` selects the fastest available implementation for each operation.
-    Explicit policies require the requested dependency and device support, and
-    never select a different accelerated backend. Operations without an
-    implementation in the selected backend retain their native implementation.
-    """
 
     ####################
     # Wide Residual Configuration
@@ -1860,64 +1672,6 @@ class TransformerConfig(ModelParallelConfig):
     ``None`` places all local layers in one block. This setting requires selective
     recomputation with ``"residual_stream"`` in ``recompute_modules``.
     """
-
-    ####################
-    # Attention Residuals (AttnRes) Configuration
-    ####################
-    enable_attention_residuals: bool = False
-    """Enable Attention Residuals (AttnRes, arXiv:2603.15031): replaces the fixed residual
-    accumulation with per-token softmax attention over depth sources (token embedding, completed
-    depth-block sums, and the running intra-block partial sum). Each self-attention and MLP
-    sublayer aggregates the sources with its own zero-initialized pseudo-query, and the final
-    output head aggregates all sources before the final layernorm. Mutually exclusive with
-    enable_hyper_connections / enable_mhc_connections, wide_residual and
-    moe_shortcut_connection."""
-
-    attn_res_block_layers: Optional[int] = None
-    """Block AttnRes: number of transformer layers per depth block for GPT stacks (the paper's
-    block size S counted in sublayers is twice this value), or number of pattern entries per
-    depth block for hybrid stacks (each entry is one sublayer). Required when
-    enable_attention_residuals=True. The total number of trunk depth sources at the network
-    output is
-    floor((num_layers - 1) / attn_res_block_layers) + 2 (completed blocks + token embedding +
-    trailing partial block); every MTP depth reuses this immutable trunk source tuple and adds
-    its own running partial. The paper finds ~8-10 sources recover most of the quality gain."""
-
-    attn_res_impl: str = "fla"
-    """Implementation of the AttnRes depth aggregation.
-
-    Options:
-
-    - 'eager': a memory-lean custom autograd Function built from plain PyTorch ops.
-    - 'compile': a plain PyTorch forward wrapped in torch.compile, with AOTAutograd generating
-      its backward and one specialization per depth arity; falls back to the eager custom
-      Function with a warning if compilation is unavailable.
-    - 'fla': FLA's three-kernel fused training implementation with checkpoint_level=1; requires
-      flash-linear-attention.
-
-    The eager loop is CPU-dispatch-bound — measured ~3-4 ms of CPU wall per aggregation on GB200
-    at small hidden sizes — so 'fla' is the default, with 'compile' as the dependency-free
-    optimized path."""
-
-    attn_res_norm_fusion: bool = False
-    """Fuse the RMSNorm that consumes each AttnRes aggregation (the sublayer's input_layernorm
-    or pre_mlp_layernorm) into FLA's fused AttnRes kernel (``fused_attnres(output_rms_weight=...)``,
-    flash-linear-attention >= 0.5.1): the kernel emits the normalized sublayer input directly and
-    the mixed residual is never materialized. The norm modules keep owning their weights, so
-    checkpoints are interchangeable with the unfused path; only their forward is bypassed.
-    Requires attn_res_impl='fla', RMSNorm without zero-centered gamma and no attn_norm/mlp_norm
-    fine-grained offloading. Sublayers whose norm is folded into their first linear (TE
-    LayerNormLinear specs, e.g. the dense MLP entry of Kimi-K3; mla_down_proj_fusion is rejected)
-    keep the unfused aggregation, and so does the final-norm aggregation. With selective recompute,
-    'attn_res' and 'layernorm' must be enabled together or not at all: the fused output is the
-    norm output, so one output-discarding checkpoint covers both."""
-
-    hybrid_layer_pattern: Optional[str] = None
-    """Unified hybrid layer pattern string (mirrors --hybrid-layer-pattern; populated
-    automatically by the argument bridge). Consumed by config-only consumers that need the
-    hybrid pipeline segmentation — currently the attention-residual pipeline payload widths,
-    whose per-boundary slice counts derive from the cumulative '|' segment lengths. The
-    HybridModel itself keeps receiving the pattern through its constructor argument."""
 
     ####################
     # miscellaneous
@@ -1974,12 +1728,6 @@ class TransformerConfig(ModelParallelConfig):
 
     use_te_activation_func: bool = False
     """Whether to use ffn activation functions implemented by TransformerEngine"""
-
-    situ_glu_beta1: float = 4.0
-    """SiTU-GLU gate tanh soft-cap."""
-
-    situ_glu_beta2: float = 25.0
-    """SiTU-GLU up-branch tanh soft-cap."""
 
     use_te_rng_tracker: bool = False
     """ Whether to use the TE or MCore version of the RNG tracker. """
@@ -2093,12 +1841,6 @@ class TransformerConfig(ModelParallelConfig):
     """ Multimodal rope section is for channel dimension of temporal, height and width
     in rope calculation. """
 
-    mrope_interleaved: bool = False
-    """When True, use the interleaved T/H/W MRoPE layout (Qwen3.5-VL style) where
-    H freqs occupy stride-3 positions {1,4,7,...} and W freqs occupy {2,5,8,...}.
-    When False (default), use the original section-based layout (Qwen2-VL style)
-    that cycles through T/H/W per mrope_section chunk."""
-
     is_hybrid_model: bool = False
     """ Indicates whether this is a hybrid model. """
 
@@ -2173,9 +1915,6 @@ class TransformerConfig(ModelParallelConfig):
     """Transformer implementation to use.
     Options are 'transformer_engine' for Transformer Engine and 'local' for MCore."""
 
-    fallback_to_eager_attn: bool = False
-    """Whether to fallback to eager attention in TE implementation.
-    Suggested for when desired features are not available in TE implementation."""
     #####################################
     # Fine-grained Activation Offloading
     #####################################
@@ -2229,14 +1968,6 @@ class TransformerConfig(ModelParallelConfig):
     https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/fine_grained_activation_offloading.md#activation-offload-fraction.
     """
 
-    fine_grained_offloading_max_inflight_offloads: Optional[int] = None
-    """Per fine-grained offloading group name, max number of inflight offloads for that name not
-    yet joined on the main stream (wait_event on D2H). The same cap applies to every name (e.g.,
-    ``moe_act`` and ``qkv_linear`` each have their own pending queue). 0 = wait after every
-    offload for that name. 1 = at most one not-yet-waited offload per name, etc. None = do not
-    insert these joins. This feature is particularly useful when using with full-iteration CUDA
-    graphs"""
-
     moe_paged_stash: bool = False
     """If True, enable paged stash for all routed-expert activations needed for backward"""
 
@@ -2255,7 +1986,65 @@ class TransformerConfig(ModelParallelConfig):
     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
     negative = actual-max; scale = abs(factor)."""
 
+    fine_grained_offloading_max_inflight_offloads: Optional[int] = None
+    """Per fine-grained offloading group name, max number of inflight offloads for that name not
+    yet joined on the main stream (wait_event on D2H). The same cap applies to every name (e.g.,
+    ``moe_act`` and ``qkv_linear`` each have their own pending queue). 0 = wait after every
+    offload for that name. 1 = at most one not-yet-waited offload per name, etc. None = do not
+    insert these joins. This feature is particularly useful when using with full-iteration CUDA
+    graphs"""
+
     fine_grained_offloading_buffer_size_gib: float = 0.0
+
+    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
+
+    attn_res_block_layers: Optional[int] = None
+
+    situ_glu_beta2: float = 25.0
+
+    situ_glu_beta1: float = 4.0
+
+    enable_hyper_connections: bool = False
+
+    dsa_indexer_precision: Literal["bf16", "mxfp8"] = "bf16"
+
+    attn_res_norm_fusion: bool = False
+
+
+    head_wise_attn_gate: bool = False
+
+    gated_attention_proj_granularity: Literal['elementwise', 'headwise'] = "elementwise"
+
+    mrope_interleaved: bool = False
+
+    enable_attention_residuals: bool = False
+
+    dsa_compact_indexer_workspace_sharing: bool = True
+
+    kda_gate_lora_rank: Optional[int] = None
+
+    kda_f_lora_rank: Optional[int] = None
+
+    dsa_cp_balance_indexer: bool = False
+
+    attention_output_gate_fusion: bool = False
+
+    kda_lower_bound: Optional[float] = None
+
+    fallback_to_eager_attn: bool = False
+
+    rotary_base_per_layer: Optional[List[float]] = None
+
+    moe_n_hash_layers: int = 0
+
+    moe_hybridep_pad_variable_tokens: bool = False
+
+    kda_safe_gate: bool = False
+
+    hca_aligned_backward: bool = False
+
+    _linear_cp_layout_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
+
     """Fixed pinned activation buffer capacity per rank, in GiB; zero disables it.
     Capacity in bytes must be a positive multiple of 256 bytes and is pinned at that
     size, not rounded up to a power of two. The buffer is allocated once, at the first
@@ -2302,137 +2091,11 @@ class TransformerConfig(ModelParallelConfig):
                     "construct the config directly."
                 )
             setattr(new_config, name, value)
-        for config_type in type(config).__mro__:
-            for attr in getattr(config_type, "__slots__", ()):
-                if attr not in ("__dict__", "__weakref__") and hasattr(config, attr):
-                    setattr(new_config, attr, deepcopy(getattr(config, attr), memo))
         return new_config
-
-    def _normalize_sync_compatibility_fields(self) -> None:
-        """Normalize branch-compatible names before validating the shared configuration."""
-        if self.linear_attention_type is not None:
-            warnings.warn(
-                "linear_attention_type is deprecated, "
-                "use experimental_attention_variant instead."
-            )
-            self.experimental_attention_variant = self.linear_attention_type
-            self.linear_attention_type = None
-        self.moe_hybridep_pad_variable_tokens = (
-            self.moe_hybridep_pad_variable_tokens or self.moe_hybridep_pad_uneven_dispatch_inputs
-        )
-        self.moe_hybridep_pad_uneven_dispatch_inputs = self.moe_hybridep_pad_variable_tokens
-        if self.experimental_attention_variant == "dsv4_hybrid":
-            if self.cp_partition_mode == "contiguous":
-                self.attention_cp_layout = "contiguous"
-            self.cp_partition_mode = self.attention_cp_layout
-            if self.linear_cp_layout is None:
-                self.linear_cp_layout = self.attention_cp_layout
-        for legacy, canonical, default in (
-            ("moe_n_hash_layers", "moe_num_hash_layers", 0),
-            ("actual_vocab_size", "hash_moe_vocab_size", None),
-        ):
-            legacy_value = getattr(self, legacy)
-            canonical_value = getattr(self, canonical)
-            if legacy_value != default:
-                if canonical_value not in (default, legacy_value):
-                    raise ValueError(f"Conflicting {legacy} and {canonical}.")
-                canonical_value = legacy_value
-                setattr(self, canonical, canonical_value)
-            setattr(self, legacy, canonical_value)
-        self.enable_mhc_connections = self.enable_mhc_connections or self.enable_hyper_connections
-        self.enable_hyper_connections = self.enable_mhc_connections
-        if self.num_residual_streams != 4:
-            if self.mhc_num_residual_streams not in (4, self.num_residual_streams):
-                raise ValueError("Conflicting num_residual_streams and mhc_num_residual_streams.")
-            self.mhc_num_residual_streams = self.num_residual_streams
-        self.num_residual_streams = self.mhc_num_residual_streams
-        if self.num_residual_streams < 1:
-            raise ValueError("The number of mHC residual streams must be positive.")
-        if self.moe_latent_up_projection_rmsnorm and self.moe_use_norm_before_up_proj:
-            raise ValueError(
-                "Choose either fused latent RMSNorm or a separate latent norm, not both."
-            )
-        if self.moe_ncclep_use_symm_mem:
-            self.moe_ncclep_zero_copy = True
-        if (
-            self.moe_flex_dispatcher_backend == "ncclep"
-            and self.moe_ncclep_static_shape is True
-            and self.moe_expert_rank_capacity_factor is None
-        ):
-            raise ValueError(
-                "moe_ncclep_static_shape=True requires moe_expert_rank_capacity_factor."
-            )
-        if (
-            self.moe_flex_dispatcher_backend == "ncclep"
-            and self.moe_ncclep_static_shape is False
-            and self.moe_expert_rank_capacity_factor is not None
-        ):
-            raise ValueError(
-                "moe_ncclep_static_shape=False conflicts with moe_expert_rank_capacity_factor; "
-                "NCCL-EP shape policy is selected by the rank capacity, "
-                "not this compatibility flag."
-            )
-        self._linear_cp_mode_was_default = self.linear_cp_mode is None
-        if self.linear_cp_mode is None:
-            variant = self.experimental_attention_variant
-            self.linear_cp_mode = (
-                "headwise"
-                if self.moe_shortcut_connection
-                else (
-                    "chunkwise"
-                    if variant in ("gdn", "gated_delta_net", "kda")
-                    or (self.is_hybrid_model and variant != "gdn2")
-                    else "headwise"
-                )
-            )
-        if self.linear_cp_layout is None:
-            self._linear_cp_layout_explicit = False
-        elif self._linear_cp_layout_explicit is None or self.linear_cp_layout != "zigzag":
-            # dataclasses.replace() passes the filled-in zigzag default back through
-            # __init__; keep the carried flag so that default does not become explicit.
-            self._linear_cp_layout_explicit = True
-        if self.experimental_attention_variant == "dsv4_hybrid":
-            # Preserve dev's uniform runtime-CP ownership for DSv4. Migrating dynamic
-            # and balanced indexer routes to the newer per-layer layout manager is a
-            # separate refactor; the attention modules already own these boundaries.
-            if self.linear_cp_layout not in (None, self.attention_cp_layout) and (
-                self.context_parallel_size > 1 or self.dynamic_context_parallel
-            ):
-                raise ValueError("DSv4 requires a uniform attention/linear CP layout.")
-            self._linear_cp_layout_explicit = False
-        if self.linear_cp_layout is None:
-            self.linear_cp_layout = "zigzag"
-        if hasattr(self, "o_groups"):
-            for legacy, canonical, default in (
-                ("o_groups", "output_projection_groups", 8),
-                ("o_lora_rank", "output_projection_lora_rank", 1024),
-            ):
-                legacy_value = getattr(self, legacy)
-                canonical_value = getattr(self, canonical)
-                if legacy_value is not None:
-                    if canonical_value not in (default, legacy_value):
-                        raise ValueError(f"Conflicting {legacy} and {canonical}.")
-                    canonical_value = legacy_value
-                    setattr(self, canonical, canonical_value)
-                setattr(self, legacy, canonical_value)
-
-    def _validate_dsv4_execution_scope(self) -> None:
-        """Validate dev indexer choices before the shared layout/backend checks."""
-        if self.experimental_attention_variant != "dsv4_hybrid":
-            return
-        if self.dsa_indexer_precision not in ("bf16", "mxfp8"):
-            raise ValueError(
-                "dsa_indexer_precision must be 'bf16' or 'mxfp8', "
-                f"got {self.dsa_indexer_precision!r}"
-            )
 
     def _validate_cp_layouts(self) -> None:
         """Validate context-parallel layout settings."""
-        if (
-            self.linear_cp_mode == "chunkwise"
-            and self.linear_cp_layout != "contiguous"
-            and self._linear_cp_layout_explicit
-        ):
+        if self.linear_cp_mode == "chunkwise" and self.linear_cp_layout != "contiguous":
             raise ValueError("linear_cp_mode='chunkwise' requires linear_cp_layout='contiguous'.")
         if (
             self.context_parallel_size > 1
@@ -2454,239 +2117,12 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
-    def _validate_attention_residuals(self):
-        """Validate the Attention Residuals (AttnRes) configuration.
-
-        Supported: eager/compile/FLA training with TP/SP/CP/EP, pipeline parallelism
-        (non-interleaved: full depth-source prefix concatenated along the
-        sequence dimension; interleaved VPP: per-boundary deltas padded to a
-        uniform width plus a rank-local source cache — see
-        attention_residual.AttnResStageSources), selective recompute of modules
-        that live inside a sublayer (e.g. core_attn), MoE (incl. shared-expert
-        overlap), fine-grained activation offloading, and MTP in the standard
-        or hybrid last-stage placement. Everything rejected below either has no
-        mechanism yet (CUDA graphs, full recompute, EP-overlap fine-grained
-        schedule, zero-layer virtual chunks, the per-layer CP layout manager,
-        wide residuals, shortcut MoE blocks) or
-        would silently bypass the AttnRes residual interception (fused residual
-        norms, fp32 residual connection) or the interleaved schedule's uniform
-        payload-width reasoning (variable sequence lengths with VPP).
-
-        Two memory knobs are validated here as well: ``'attn_res'`` in
-        ``recompute_modules`` (output-discarding recompute of the aggregation) and
-        ``attn_res_norm_fusion`` (the consuming RMSNorm fused into the FLA kernel).
-        """
-        recompute_attn_res = (
-            self.recompute_granularity == "selective"
-            and self.recompute_modules is not None
-            and "attn_res" in self.recompute_modules
-        )
-        if not self.enable_attention_residuals:
-            if self.attn_res_block_layers is not None:
-                raise ValueError("attn_res_block_layers requires enable_attention_residuals=True.")
-            if self.attn_res_norm_fusion:
-                raise ValueError("attn_res_norm_fusion requires enable_attention_residuals=True.")
-            if recompute_attn_res:
-                raise ValueError(
-                    "'attn_res' in recompute_modules requires enable_attention_residuals=True."
-                )
-            return
-
-        if self.enable_hyper_connections or self.enable_mhc_connections:
-            raise ValueError(
-                "enable_attention_residuals and enable_hyper_connections / "
-                "enable_mhc_connections are mutually exclusive residual-stream generalizations."
-            )
-        if (
-            not isinstance(self.attn_res_block_layers, int)
-            or isinstance(self.attn_res_block_layers, bool)
-            or self.attn_res_block_layers < 1
-        ):
-            raise ValueError(
-                "enable_attention_residuals requires attn_res_block_layers to be a "
-                f"positive integer, got {self.attn_res_block_layers!r}."
-            )
-        if self.attn_res_impl not in ("eager", "compile", "fla"):
-            raise ValueError(
-                "attn_res_impl must be 'eager', 'compile', or 'fla', "
-                f"got {self.attn_res_impl!r}."
-            )
-        norm_offload_modules = set()
-        if self.fine_grained_activation_offloading and self.offload_modules:
-            norm_offload_modules = {"attn_norm", "mlp_norm"} & set(self.offload_modules)
-        if recompute_attn_res and norm_offload_modules:
-            # Both target the aggregation output (the norm input): the recompute releases it
-            # and regenerates it in backward, so there is nothing for the offload to transfer.
-            raise ValueError(
-                "'attn_res' in recompute_modules is incompatible with offload_modules "
-                f"{sorted(norm_offload_modules)}: they offload the AttnRes aggregation output "
-                "that the recompute discards. Remove one of the two."
-            )
-        if self.attn_res_norm_fusion:
-            if self.attn_res_impl != "fla":
-                raise ValueError(
-                    "attn_res_norm_fusion requires attn_res_impl='fla' (the consuming RMSNorm is "
-                    f"applied by FLA's fused_attnres kernel), got {self.attn_res_impl!r}."
-                )
-            if self.normalization != "RMSNorm" or self.layernorm_zero_centered_gamma:
-                raise ValueError(
-                    "attn_res_norm_fusion fuses a plain RMSNorm (y = x * rsqrt(mean(x^2) + eps) "
-                    "* w) into the aggregation; it requires normalization='RMSNorm' without "
-                    "layernorm_zero_centered_gamma."
-                )
-            if getattr(self, "mla_down_proj_fusion", False):
-                raise ValueError(
-                    "attn_res_norm_fusion requires standalone input norms; mla_down_proj_fusion "
-                    "folds the MLA input norm into the down projections."
-                )
-            if norm_offload_modules:
-                raise ValueError(
-                    "attn_res_norm_fusion is incompatible with offload_modules "
-                    f"{sorted(norm_offload_modules)}: the norm input is never materialized."
-                )
-            recompute_layernorm = (
-                self.recompute_granularity == "selective"
-                and self.recompute_modules is not None
-                and "layernorm" in self.recompute_modules
-            )
-            if recompute_layernorm != recompute_attn_res:
-                raise ValueError(
-                    "With attn_res_norm_fusion, 'attn_res' and 'layernorm' in recompute_modules "
-                    "must be enabled together or not at all: the fused kernel's output is the "
-                    "norm output, so one output-discarding checkpoint covers both (got "
-                    f"layernorm={recompute_layernorm}, attn_res={recompute_attn_res})."
-                )
-        unsupported = []
-        has_variable_sequences = (
-            self.variable_seq_lengths or self.sequence_packing_scheduler is not None
-        )
-        if has_variable_sequences and self.virtual_pipeline_model_parallel_size is not None:
-            # The packing scheduler sets variable_seq_lengths later in
-            # __post_init__, so check the scheduler itself here as well.
-            # Non-interleaved pipeline parallelism is fine with per-microbatch
-            # shapes: the boundary payload is one plain [s * slices, b, h]
-            # tensor whose shape p2p_communication exchanges dynamically, and
-            # unpacking only needs the static slice count derived from the
-            # layer layout. The interleaved schedule instead pads every
-            # boundary to a single uniform width computed from seq_length and
-            # keys its rank-local source cache by microbatch, neither of which
-            # has been reasoned through for variable shapes.
-            unsupported.append(
-                "variable_seq_lengths (incl. sequence packing) together with the "
-                "interleaved (VPP) schedule"
-            )
-        if self.virtual_pipeline_model_parallel_size is not None and (
-            self.account_for_embedding_in_pipeline_split or self.account_for_loss_in_pipeline_split
-        ):
-            # Zero-layer virtual chunks (standalone embedding/loss stages) are
-            # not covered by the delta-payload window bookkeeping yet.
-            unsupported.append(
-                "interleaved VPP together with account_for_embedding/loss_in_pipeline_split"
-            )
-        if self.cuda_graph_impl != "none":
-            unsupported.append(f"cuda_graph_impl={self.cuda_graph_impl!r}")
-        if self.recompute_granularity == "full":
-            unsupported.append("recompute_granularity='full'")
-        if self.overlap_moe_expert_parallel_comm:
-            unsupported.append("overlap_moe_expert_parallel_comm")
-        if self.fused_residual_rmsnorm:
-            unsupported.append("fused_residual_rmsnorm (bypasses residual interception)")
-        if self.fp32_residual_connection:
-            unsupported.append("fp32_residual_connection")
-        if self.apply_residual_connection_post_layernorm:
-            unsupported.append("apply_residual_connection_post_layernorm")
-        if self.cpu_offloading:
-            unsupported.append(
-                "cpu_offloading (depth sources outlive the per-layer lifetime model)"
-            )
-        if self.heterogeneous_block_specs:
-            unsupported.append("heterogeneous_block_specs")
-        if self.pipeline_model_parallel_layout is not None:
-            unsupported.append("pipeline_model_parallel_layout (incl. standalone MTP stages)")
-        if (
-            self.num_layers_in_first_pipeline_stage is not None
-            or self.num_layers_in_last_pipeline_stage is not None
-        ):
-            unsupported.append("num_layers_in_first/last_pipeline_stage")
-        if (
-            self.mtp_num_layers is not None
-            and self.pipeline_model_parallel_size > 1
-            and (
-                self.account_for_embedding_in_pipeline_split
-                or self.account_for_loss_in_pipeline_split
-            )
-        ):
-            # With these splits the final-layernorm stage (which aggregates and
-            # consumes the depth sources) can differ from the post_process stage
-            # that runs MTP; the depth-source hand-off does not cross that
-            # boundary yet.
-            unsupported.append("MTP together with account_for_embedding/loss_in_pipeline_split")
-        if self.wide_residual is not None:
-            # Wide residual streams generalize the residual stream in their own way
-            # (ResidualConnection read/write sites); AttnRes intercepts the same sites.
-            unsupported.append("wide_residual")
-        if self.moe_shortcut_connection:
-            # ShortcutMoEBlock runs an attention + MoE pair as one execution unit and
-            # bypasses the per-entry residual interception of the hybrid stack.
-            unsupported.append("moe_shortcut_connection")
-        if self.is_hybrid_model:
-            if self.pipeline_model_parallel_size > 1:
-                if not self.hybrid_layer_pattern:
-                    raise ValueError(
-                        "enable_attention_residuals with a hybrid model and pipeline "
-                        "parallelism requires hybrid_layer_pattern (the pipeline payload "
-                        "widths derive from the pattern's '|' segmentation)."
-                    )
-                main_pattern = self.hybrid_layer_pattern.split('/')[0]
-                if '|' in main_pattern:
-                    num_segments = main_pattern.count('|') + 1
-                    expected_segments = self.pipeline_model_parallel_size * (
-                        self.virtual_pipeline_model_parallel_size or 1
-                    )
-                    if num_segments != expected_segments:
-                        unsupported.append(
-                            f"hybrid pattern with {num_segments} pipe segments != "
-                            f"pipeline_model_parallel_size x virtual_pipeline_model_parallel_size "
-                            f"= {expected_segments}"
-                        )
-        if unsupported:
-            raise ValueError(
-                "enable_attention_residuals is not yet supported with: " + "; ".join(unsupported)
-            )
-
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
         super().__post_init__()
-        # Dynamic CP can assign a multi-rank group even when configured CP is one.
-        has_context_parallelism = self.context_parallel_size > 1 or self.dynamic_context_parallel
-
-        # Imported lazily because the module-spec module imports TransformerConfig.
-        from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
-            is_gated_delta_net_variant,
-            normalize_experimental_attention_variant,
-        )
-
-        if self.mtp_loss_type not in ("cross_entropy", "e2e_tv"):
-            raise ValueError(
-                "mtp_loss_type must be one of 'cross_entropy' or 'e2e_tv', "
-                f"got {self.mtp_loss_type!r}."
-            )
-        if self.mtp_loss_type == "e2e_tv":
-            if not self.mtp_detach_heads:
-                warnings.warn(
-                    "mtp_loss_type='e2e_tv' requires detached MTP inputs "
-                    "and shared output weights; "
-                    "setting mtp_detach_heads=True automatically to prevent MTP loss "
-                    "gradients from flowing into the main model.",
-                    UserWarning,
-                    stacklevel=2,
-                )
-                self.mtp_detach_heads = True
-        self._normalize_sync_compatibility_fields()
-        self._validate_dsv4_execution_scope()
         self._validate_cp_layouts()
 
         for name in ("mtp_ce_loss_weight", "mtp_kl_loss_weight"):
@@ -2758,6 +2194,14 @@ class TransformerConfig(ModelParallelConfig):
                     "read and write connection."
                 )
 
+        # Resolve deprecated attention variant spellings up front so that every consumer
+        # downstream only has to handle the canonical names. Imported lazily because the
+        # spec module imports this one.
+        from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
+            is_gated_delta_net_variant,
+            normalize_experimental_attention_variant,
+        )
+
         if self.experimental_attention_variant is not None:
             self.experimental_attention_variant = normalize_experimental_attention_variant(
                 self.experimental_attention_variant
@@ -2765,10 +2209,7 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.dsa_kernel_backend is None:
             self.dsa_kernel_backend = (
-                "cudnn"
-                if self.experimental_attention_variant == "dsv4_hybrid"
-                and self.apply_dsa_kernel_fusion is None
-                else "none"
+                "cudnn" if self.experimental_attention_variant == "dsv4_hybrid" else "none"
             )
 
         if self.use_transformer_engine_op_fuser and self.moe_grouped_gemm:
@@ -2829,38 +2270,6 @@ class TransformerConfig(ModelParallelConfig):
         if self.num_query_groups is None:
             self.num_query_groups = self.num_attention_heads
 
-        if self.gated_attention_proj_granularity not in ('elementwise', 'headwise'):
-            raise ValueError(
-                "gated_attention_proj_granularity must be either 'elementwise' or 'headwise', "
-                f"got {self.gated_attention_proj_granularity!r}."
-            )
-        if self.gated_attention_proj_granularity == 'headwise' and not self.multi_latent_attention:
-            raise ValueError(
-                "Regular attention does not support headwise "
-                "gated_attention_proj_granularity; use 'elementwise'."
-            )
-        if self.attention_output_gate_fusion:
-            if not self.attention_output_gate:
-                raise ValueError("attention_output_gate_fusion requires attention_output_gate.")
-            if self.gated_attention_proj_granularity != 'elementwise':
-                raise ValueError(
-                    "attention_output_gate_fusion supports only "
-                    "gated_attention_proj_granularity='elementwise', got "
-                    f"{self.gated_attention_proj_granularity!r}."
-                )
-            if not self.multi_latent_attention:
-                raise ValueError(
-                    "attention_output_gate_fusion is currently supported only with "
-                    "multi_latent_attention."
-                )
-            from megatron.core.fusions.fused_attention_output_gate import HAVE_TRITON
-
-            if not HAVE_TRITON:
-                raise ValueError(
-                    "attention_output_gate_fusion requires Triton >= 3.0 "
-                    "(triton.language.extra.libdevice)."
-                )
-
         if self.num_query_groups > 0 and self.num_attention_heads % self.num_query_groups != 0:
             raise ValueError(
                 f"num_query_groups ({self.num_query_groups}) must be a divisor of "
@@ -2876,186 +2285,34 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor_model_parallel_size ({self.tensor_model_parallel_size})."
             )
 
-        if self.head_wise_attn_gate:
-            tp = self.tensor_model_parallel_size
-            if self.attention_output_gate:
-                raise ValueError(
-                    "head_wise_attn_gate and attention_output_gate cannot both be enabled "
-                    "(incompatible linear_qkv row layouts)."
-                )
-            if self.num_attention_heads % tp != 0:
-                raise ValueError(
-                    f"head_wise_attn_gate requires num_attention_heads "
-                    f"({self.num_attention_heads}) divisible by tp ({tp})."
-                )
-            # The gate peel-off in SelfAttention runs before the
-            # num_query_groups < world_size AllGather+reslice fallback, so the
-            # gate cannot ride that path without over-taking V/K rows.
-            if self.num_query_groups < tp:
-                raise ValueError(
-                    f"head_wise_attn_gate requires num_query_groups "
-                    f"({self.num_query_groups}) >= tp ({tp})."
-                )
-            # TE FP8/FP4 GEMM requires per-partition output dim aligned to
-            # 16/32. attention_output_gate's wider gate gets this for free;
-            # head_wise's num_attention_heads-row increment can mis-align.
-            if self.fp8 is not None or self.fp4 is not None:
-                align = 32 if self.fp4 is not None else 16
-                linear_qkv_out_dim = (
-                    self.kv_channels * self.num_attention_heads
-                    + 2 * self.kv_channels * self.num_query_groups
-                    + self.num_attention_heads
-                )
-                per_partition = linear_qkv_out_dim // tp
-                if per_partition % align != 0:
-                    fp_name = "fp4" if self.fp4 is not None else "fp8"
-                    raise ValueError(
-                        f"head_wise_attn_gate under {fp_name} requires per-partition "
-                        f"linear_qkv output dim ({per_partition}) to be a multiple of "
-                        f"{align}; got num_attention_heads={self.num_attention_heads}, "
-                        f"num_query_groups={self.num_query_groups}, "
-                        f"kv_channels={self.kv_channels}, tp={tp}."
-                    )
-        if self.gdn_kernel_backend not in {"transformer_engine", "fla", "torch"}:
+        gdn_kernel_backends = ("transformer_engine", "fla", "torch", "cudnn", "internal")
+        if self.gdn_kernel_backend not in gdn_kernel_backends:
             raise ValueError(
-                "gdn_kernel_backend must be one of {'transformer_engine', 'fla', 'torch'}, "
+                f"gdn_kernel_backend must be one of {gdn_kernel_backends}, "
                 f"got {self.gdn_kernel_backend!r}."
             )
-
-        if is_gated_delta_net_variant(self.experimental_attention_variant):
-            if (
-                self.experimental_attention_variant != "kda"
-                and self.deterministic_mode
-                and self.gdn_kernel_backend != "torch"
+        if self.gdn_kernel_backend == "cudnn":
+            if not (
+                self.experimental_attention_variant == "gdn" or self.has_gated_delta_net_layers
             ):
+                # Same predicate as gdn_pre_gated_delta_rule_fusion: the backend is read by the
+                # GatedDeltaNet module itself, so what matters is that GDN layers exist, not the
+                # global variant name (a GDN+QSA hybrid must set that to "qsa").
                 raise ValueError(
-                    "deterministic_mode=True requires gdn_kernel_backend='torch' for "
-                    "Gated DeltaNet."
+                    "gdn_kernel_backend='cudnn' requires a model with GatedDeltaNet layers "
+                    "(experimental_attention_variant='gdn', or a hybrid layer pattern "
+                    "containing 'G')."
                 )
-
-            # gdn2 may also be enabled for GDN layers built via the hybrid layer pattern
-            # symbol 'G', where linear_attention_freq is unused; the GPT experimental
-            # attention route raises a clear error downstream if it is missing.
-            if self.experimental_attention_variant == "gdn" and not self.is_hybrid_model:
-                assert (
-                    self.linear_attention_freq is not None
-                ), "linear_attention_freq must be set for linear gdn."
-
-        if self.experimental_attention_variant is not None:
-            self.experimental_attention_variant = normalize_experimental_attention_variant(
-                self.experimental_attention_variant
-            )
-
-        if self.use_transformer_engine_op_fuser and self.moe_grouped_gemm:
-            self.moe_use_grouped_tensor = True
-
-        if self.moe_use_grouped_tensor and not self.moe_grouped_gemm:
-            raise ValueError("moe_use_grouped_tensor=True requires moe_grouped_gemm=True.")
-
-        if self.cp_partition_mode not in ("zigzag", "contiguous"):
-            raise ValueError(f"Unsupported cp_partition_mode: {self.cp_partition_mode}")
-
-        if self.cp_partition_mode == "contiguous" and (
-            self.context_parallel_size > 1 or self.dynamic_context_parallel
-        ):
-            if self.sequence_packing_scheduler is None and not (
-                self.experimental_attention_variant == "dsv4_hybrid"
-                and not self.dynamic_context_parallel
-            ):
+            if self.context_parallel_size > 1 and self.linear_cp_mode != "headwise":
                 raise ValueError(
-                    "cp_partition_mode='contiguous' with context parallelism requires THD "
-                    "inputs from a sequence_packing_scheduler; BSHD inputs are not supported. "
-                    "The legacy non-scheduler CP batch slicing path only supports zigzag layout."
+                    "gdn_kernel_backend='cudnn' only supports "
+                    "linear_cp_mode='headwise' when context_parallel_size > 1."
                 )
-            # Static DSv4 callers may supply THD metadata directly (main #7469).
-            # CSA validates the actual input format at runtime and still rejects SBHD CP.
-            if (
-                (self.mtp_num_layers or 0) > 0
-                and self.tensor_model_parallel_size > 1
-                and self.sequence_parallel
-            ):
-                raise ValueError(
-                    "MTP with tensor_model_parallel_size > 1, sequence_parallel=True, and "
-                    "cp_partition_mode='contiguous' has a known token-side padding-mask layout "
-                    "bug. This combination is temporarily unsupported and will be fixed in a "
-                    "follow-up change."
-                )
-
-        if has_context_parallelism:
-            if self.cp_partition_mode == "contiguous":
-                if (
-                    self.multi_latent_attention
-                    and self.experimental_attention_variant != "dsv4_hybrid"
-                ):
-                    raise ValueError(
-                        "cp_partition_mode='contiguous' is not supported with "
-                        "multi_latent_attention outside dsv4_hybrid."
-                    )
-                if self.experimental_attention_variant != "dsv4_hybrid" and not (
-                    is_gated_delta_net_variant(self.experimental_attention_variant)
-                ):
-                    raise ValueError(
-                        "cp_partition_mode='contiguous' with context parallelism currently "
-                        "requires experimental_attention_variant to be 'dsv4_hybrid', 'gdn', "
-                        "or 'kda'."
-                    )
-                if (
-                    is_gated_delta_net_variant(self.experimental_attention_variant)
-                    and self.linear_cp_mode == "headwise"
-                ):
-                    raise ValueError(
-                        "cp_partition_mode='contiguous' is incompatible with "
-                        "GDN-family linear_cp_mode='headwise'."
-                    )
-                if self.experimental_attention_variant == "gdn2":
-                    # GDN2 always runs headwise CP; see linear_cp_mode.
-                    raise ValueError(
-                        "cp_partition_mode='contiguous' is incompatible with "
-                        "experimental_attention_variant='gdn2', which supports only headwise CP."
-                    )
-            elif self.cp_partition_mode == "zigzag":
-                if self.experimental_attention_variant == "dsv4_hybrid":
-                    raise ValueError(
-                        "DSv4 Hybrid with context parallelism requires "
-                        "cp_partition_mode='contiguous'."
-                    )
-
-        if self.dsa_cp_balance_indexer and self.experimental_attention_variant != "dsv4_hybrid":
-            # The flag is consumed only by the CSA indexer; on any other model the
-            # data-step prebuild would burn per-microbatch host syncs for nothing.
+        if self.gdn_gdr_recompute_h and self.gdn_kernel_backend != "internal":
             raise ValueError(
-                "dsa_cp_balance_indexer requires " "experimental_attention_variant='dsv4_hybrid'."
+                "gdn_gdr_recompute_h only applies to gdn_kernel_backend='internal', "
+                f"got gdn_kernel_backend={self.gdn_kernel_backend!r}."
             )
-
-        # Normalize the deprecated DSv4 kernel switch only after all deprecated attention
-        # selectors have been folded into experimental_attention_variant, and immediately
-        # before the centralized attention-variant validation consumes dsa_kernel_backend.
-        if self.apply_dsa_kernel_fusion is not None:
-            if self.experimental_attention_variant != "dsv4_hybrid":
-                log_single_rank(
-                    logger,
-                    logging.WARNING,
-                    "apply_dsa_kernel_fusion is deprecated and ignored outside "
-                    "experimental_attention_variant='dsv4_hybrid'; use dsa_kernel_backend "
-                    "instead.",
-                )
-            else:
-                legacy_backend = "cudnn" if self.apply_dsa_kernel_fusion else "none"
-                if self.dsa_kernel_backend not in ("none", legacy_backend):
-                    raise ValueError(
-                        "Conflicting DSA kernel controls: "
-                        f"apply_dsa_kernel_fusion={self.apply_dsa_kernel_fusion} maps to "
-                        f"dsa_kernel_backend={legacy_backend!r}, but "
-                        f"dsa_kernel_backend={self.dsa_kernel_backend!r} was also selected. "
-                        "Remove apply_dsa_kernel_fusion and use dsa_kernel_backend only."
-                    )
-                log_single_rank(
-                    logger,
-                    logging.WARNING,
-                    "apply_dsa_kernel_fusion is deprecated and will be removed in a future "
-                    f"release; use dsa_kernel_backend={legacy_backend!r} instead.",
-                )
-                self.dsa_kernel_backend = legacy_backend
 
         if self.dsa_indexer_weights_proj_output_dtype not in ("bf16", "fp32"):
             raise ValueError(
@@ -3083,146 +2340,80 @@ class TransformerConfig(ModelParallelConfig):
                 "dsa_kernel_backend='tilelang'/'none'."
             )
 
-        if self.dsa_cp_balance_indexer:
-            # Startup preconditions for the flag to be meaningful. The per-pack verdict in
-            # cp_balanced_indexer does the actual routing; ineligible packs take the
-            # contiguous reference path. The alignment setting is intentionally absent
-            # here because it is only a capacity-rounding policy, not proof that the
-            # current pack's sequence boundaries are zigzag-representable.
-            # Evaluated after the deprecated apply_dsa_kernel_fusion switch is folded
-            # into dsa_kernel_backend above, so the predicate sees the final backend.
-            from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
-                use_fused_dsa_kernels,
-            )
+        # qsa_attn_backend is the QSA attention switch; qsa_use_sparse_attention stays its
+        # backward-compatible alias ("sparse path"), derived from it whenever it is set. None
+        # keeps the alias in charge (dense when False, cute when True).
+        if self.qsa_attn_backend is not None:
+            if self.qsa_attn_backend not in ("dense", "cute", "cudnn"):
+                raise ValueError(
+                    "qsa_attn_backend must be one of 'dense', 'cute', 'cudnn', got "
+                    f"{self.qsa_attn_backend!r}."
+                )
+            if self.qsa_attn_backend == "dense" and self.qsa_use_sparse_attention:
+                raise ValueError(
+                    "qsa_attn_backend='dense' contradicts qsa_use_sparse_attention=True; set "
+                    "only qsa_attn_backend."
+                )
+            self.qsa_use_sparse_attention = self.qsa_attn_backend != "dense"
 
-            if not use_fused_dsa_kernels(self):
-                raise ValueError(
-                    "dsa_cp_balance_indexer requires the fused DSA indexer backend "
-                    "(dsa_kernel_backend != 'none' and attention_backend != unfused): "
-                    "the balanced zigzag scorer is fused-only."
-                )
-            if not (self.context_parallel_size > 1 or self.dynamic_context_parallel):
-                raise ValueError(
-                    "dsa_cp_balance_indexer requires active context parallelism "
-                    "(context_parallel_size > 1 or dynamic_context_parallel=True)."
-                )
-            ratios = self.csa_compress_ratios or []
-            if self.csa_dense_mode or 4 not in ratios:
-                raise ValueError(
-                    "dsa_cp_balance_indexer requires a DSA indexer to exist: "
-                    "CompressedSparseAttention builds one only for compress-ratio-4 "
-                    "layers with csa_dense_mode=False "
-                    f"(csa_dense_mode={self.csa_dense_mode}, "
-                    f"csa_compress_ratios={self.csa_compress_ratios}). Without one the "
-                    "flag would only add per-microbatch prebuild work."
-                )
         if is_gated_delta_net_variant(self.experimental_attention_variant):
-            if not self.is_hybrid_model:
+            if self.deterministic_mode and self.gdn_kernel_backend != "torch":
+                raise ValueError(
+                    "deterministic_mode=True requires gdn_kernel_backend='torch' for "
+                    "Gated DeltaNet."
+                )
+
+            # gdn2 may also be enabled for GDN layers built via the hybrid layer pattern
+            # symbol 'G', where linear_attention_freq is unused; the GPT experimental
+            # attention route raises a clear error downstream if it is missing. The same
+            # holds for plain gdn in a hybrid model: the pattern places the GDN layers.
+            if self.experimental_attention_variant == "gdn" and not self.is_hybrid_model:
                 assert (
                     self.linear_attention_freq is not None
-                ), "linear_attention_freq must be set for linear attention."
-                if self.pad_packed_seq_alignment is not None:
-                    tail_policy = self.thd_tail_padding_policy or 'append_dummy_seq'
-                    assert tail_policy == 'append_dummy_seq', (
-                        "GDN-family attention with pad_packed_seq_alignment requires "
-                        "thd_tail_padding_policy='append_dummy_seq'."
-                    )
+                ), "linear_attention_freq must be set for linear gdn."
 
-            # Required by both standalone GDN and hybrid KDA layers.
+            # Check required parameters
             assert (
                 self.linear_conv_kernel_dim is not None
-            ), "linear_conv_kernel_dim must be set for a GDN-family layer."
+            ), "linear_conv_kernel_dim must be set for gated delta net."
             assert (
                 self.linear_key_head_dim is not None
-            ), "linear_key_head_dim must be set for a GDN-family layer."
+            ), "linear_key_head_dim must be set for gated delta net."
             assert (
                 self.linear_value_head_dim is not None
-            ), "linear_value_head_dim must be set for a GDN-family layer."
+            ), "linear_value_head_dim must be set for gated delta net."
             assert (
                 self.linear_num_key_heads is not None
-            ), "linear_num_key_heads must be set for a GDN-family layer."
+            ), "linear_num_key_heads must be set for gated delta net."
             assert (
                 self.linear_num_value_heads is not None
-            ), "linear_num_value_heads must be set for a GDN-family layer."
-
-            if self.experimental_attention_variant == "kda":
-                if self.linear_num_key_heads != self.linear_num_value_heads:
-                    raise ValueError("KDA requires equal key and value head counts.")
-                if self.linear_key_head_dim != self.linear_value_head_dim:
-                    raise ValueError("KDA requires equal key and value head dimensions.")
-                if self.kda_f_lora_rank is not None and self.kda_f_lora_rank <= 0:
-                    raise ValueError(
-                        f"KDA requires kda_f_lora_rank > 0, got {self.kda_f_lora_rank}."
-                    )
-                if self.kda_gate_lora_rank is not None and self.kda_gate_lora_rank <= 0:
-                    raise ValueError(
-                        "KDA requires kda_gate_lora_rank > 0, " f"got {self.kda_gate_lora_rank}."
-                    )
-                if self.kda_safe_gate:
-                    if self.kda_lower_bound is None:
-                        raise ValueError("KDA requires kda_lower_bound when kda_safe_gate=True.")
-                    if not (-5.0 <= self.kda_lower_bound < 0.0):
-                        raise ValueError(
-                            "KDA requires kda_lower_bound to be in [-5, 0) "
-                            "when kda_safe_gate=True."
-                        )
-
-            if (
-                self.experimental_attention_variant == "gdn2"
-                and has_context_parallelism
-                and self.linear_cp_mode != "headwise"
-            ):
-                raise ValueError("GDN2 context parallelism requires linear_cp_mode='headwise'.")
+            ), "linear_num_value_heads must be set for gated delta net."
             assert self.linear_num_value_heads % self.linear_num_key_heads == 0, (
                 f"linear_num_value_heads ({self.linear_num_value_heads}) must be a multiple of "
                 f"linear_num_key_heads ({self.linear_num_key_heads})."
             )
-            if (
-                self.experimental_attention_variant == "kda" or has_context_parallelism
-            ) and self.linear_cp_mode not in ("headwise", "chunkwise"):
+
+            chunkwise_cp = self.linear_cp_mode == "chunkwise" and self.context_parallel_size > 1
+            if chunkwise_cp and self.experimental_attention_variant == "gdn2":
                 raise ValueError(
-                    f"linear_cp_mode must be either 'headwise' or 'chunkwise', "
-                    f"got {self.linear_cp_mode!r}."
-                )
-            if self.gdn_conv_pad_alignment is not None:
-                assert self.gdn_conv_pad_alignment > 0, (
-                    f"gdn_conv_pad_alignment must be positive when set, "
-                    f"got {self.gdn_conv_pad_alignment}."
+                    "experimental_attention_variant='gdn2' supports only headwise context "
+                    "parallelism; linear_cp_mode='chunkwise' is not supported."
                 )
 
-            if has_context_parallelism:
-                if self.experimental_attention_variant == "gdn2" and self.dynamic_context_parallel:
-                    raise ValueError(
-                        "experimental_attention_variant='gdn2' does not support "
-                        "dynamic_context_parallel=True: GDN2 shards heads over the static CP "
-                        "group and does not follow the per-microbatch CP group."
-                    )
-                if self.gdn_conv_pad_alignment is not None:
-                    assert self.linear_cp_mode != "chunkwise", (
-                        "gdn_conv_pad_alignment is incompatible with "
-                        "linear_cp_mode='chunkwise' with context parallelism. "
-                        "Padding chunk-local GDN causal-conv inputs can change later "
-                        "chunk numerics."
-                    )
             # Check tensor parallelism compatibility. Headwise CP splits linear-attention heads
-            # across CP ranks; chunkwise CP keeps all TP-local heads on each CP rank. GDN2 has no
-            # chunkwise path and always splits its heads across CP ranks.
+            # across CP ranks; chunkwise CP keeps all TP-local heads on each CP rank.
             linear_head_parallel_size = self.tensor_model_parallel_size
-            if self.context_parallel_size > 1 and (
-                self.linear_cp_mode == "headwise" or self.experimental_attention_variant == "gdn2"
-            ):
+            if not chunkwise_cp:
                 linear_head_parallel_size *= self.context_parallel_size
             assert self.linear_num_key_heads % linear_head_parallel_size == 0, (
                 f"{self.linear_num_key_heads=} must be a multiple of "
-                f"{linear_head_parallel_size=} for {self.linear_cp_mode=} "
-                f"and {self.experimental_attention_variant=}."
+                f"{linear_head_parallel_size=} for {self.linear_cp_mode=}."
             )
             assert self.linear_num_value_heads % linear_head_parallel_size == 0, (
                 f"{self.linear_num_value_heads=} must be a multiple of "
-                f"{linear_head_parallel_size=} for {self.linear_cp_mode=} "
-                f"and {self.experimental_attention_variant=}."
+                f"{linear_head_parallel_size=} for {self.linear_cp_mode=}."
             )
-        if self.experimental_attention_variant == "dsa":
+        elif self.experimental_attention_variant == "dsa":
             _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
             if self.add_bias_linear:
                 raise ValueError(
@@ -3237,20 +2428,6 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "dsa_indexer_skip_topk_offset must be non-negative, got "
                     f"{self.dsa_indexer_skip_topk_offset}."
-                )
-            if has_context_parallelism:
-                cp_comm_types = (
-                    self.cp_comm_type
-                    if isinstance(self.cp_comm_type, list)
-                    else [self.cp_comm_type]
-                )
-                assert all(
-                    cp_comm_type is not None
-                    and cp_comm_type.replace("_", "").lower() == "allgather"
-                    for cp_comm_type in cp_comm_types
-                ), (
-                    "DSAttention context parallelism currently supports "
-                    "cp_comm_type=allgather only."
                 )
             if self.dsa_indexer_kpool < 1:
                 raise ValueError(
@@ -3272,38 +2449,20 @@ class TransformerConfig(ModelParallelConfig):
                         " by dsa_indexer_kpool for pool selection; "
                         f"got topk={self.dsa_indexer_topk}, kpool={self.dsa_indexer_kpool}."
                     )
-            if self.dsa_indexer_kpool > 1 and self.dsa_indexer_mode == "simplified":
-                # The simplified (GQA) indexer has no pool code; without this rule a KPool
-                # config would be accepted and KPool silently ignored.
-                raise ValueError(
-                    "dsa_indexer_mode='simplified' does not support KPool selection "
-                    "(dsa_indexer_kpool > 1): the simplified indexer has no pool compression, "
-                    "so the pools would be silently ignored; got "
-                    f"dsa_indexer_kpool={self.dsa_indexer_kpool}."
-                )
             if self.dsa_indexer_kpool > 1 and (self.dsa_indexer_loss_coeff or 0.0) > 0:
                 raise ValueError(
                     "DSA indexer loss is not supported with kpool selection; set "
                     "dsa_indexer_loss_coeff=0 or dsa_indexer_kpool=1."
                 )
         elif self.experimental_attention_variant == "dsv4_hybrid":
-            if self.dsa_indexer_precision not in ("bf16", "mxfp8"):
-                raise ValueError(
-                    "dsa_indexer_precision must be 'bf16' or 'mxfp8', "
-                    f"got {self.dsa_indexer_precision!r}"
-                )
             assert self.multi_latent_attention, "DSv4 Hybrid requires multi_latent_attention."
             assert self.csa_compress_ratios is not None, "csa_compress_ratios must be set"
             mtp_layers = self.mtp_num_layers or 0
-            # Minimum length is num_layers + mtp_num_layers (the GPT path uses exactly this,
-            # where mtp_num_layers == #MTP transformer layers). On HybridModel an MTP "depth"
-            # can expand to MULTIPLE hybrid layers, so mtp_num_layers (= depth count) undercounts
-            # the real MTP layers and csa_compress_ratios must be at least long enough to index
-            # every MTP attention layer (num_layers + layer_number - 1). Hence ">=", not "==".
-            expected_len = self.num_layers + mtp_layers
-            assert len(self.csa_compress_ratios) >= expected_len, (
+            minimum_len = self.num_layers + mtp_layers
+            assert len(self.csa_compress_ratios) >= minimum_len, (
                 f"csa_compress_ratios length ({len(self.csa_compress_ratios)}) must be at least "
-                f"num_layers + mtp_num_layers ({self.num_layers} + {mtp_layers} = {expected_len})"
+                f"num_layers + mtp_num_layers "
+                f"({self.num_layers} + {mtp_layers} = {minimum_len})"
             )
             assert all(
                 ratio in [0, 4, 128] for ratio in self.csa_compress_ratios
@@ -3315,54 +2474,23 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "DSv4 context parallelism requires attention_cp_layout='contiguous'."
                 )
-            if self.dynamic_context_parallel and not self.dsa_cp_balance_indexer:
-                # NOTE(nightly-sync 26_10_2026): main rejects DSv4 + dynamic CP outright
-                # ("not supported yet"), but dev has since implemented it for the balanced
-                # zigzag indexer: the dsa_cp_balance_indexer precondition above accepts
-                # ``dynamic_context_parallel=True`` as a valid CP activation. Scoping the
-                # rejection to the unbalanced path keeps main's guard for the configurations
-                # it was written for while preserving dev's support, so both sides' tests
-                # hold -- test_dsv4_hybrid_attention.py::
-                # test_config_rejects_dynamic_context_parallel (main, no balanced indexer)
-                # and test_cp_balanced_indexer_layout.py::
-                # test_balanced_config_accepts_dynamic_context_parallelism (dev).
+            if self.dynamic_context_parallel:
                 raise ValueError("DSv4 dynamic context parallelism is not supported yet.")
             assert not self.qk_clip, "QK clipping is not supported with DSv4 Hybrid Attention."
-            self.hetereogenous_dist_checkpoint = True
-
-            uses_ratio4_indexer = 4 in self.csa_compress_ratios and not self.csa_dense_mode
-            indexer_loss_enabled = (self.dsa_indexer_loss_coeff or 0.0) > 0
-            uses_mxfp8_indexer = uses_ratio4_indexer and self.dsa_indexer_precision == "mxfp8"
-            if uses_mxfp8_indexer and self.dsa_kernel_backend != "cudnn":
-                raise ValueError("MXFP8 DSA indexer precision requires dsa_kernel_backend='cudnn'")
-
             if self.dsa_kernel_backend == "tilelang":
                 raise ValueError(
                     "dsv4_hybrid does not support dsa_kernel_backend='tilelang'; use 'cudnn' "
                     "for fused CSA kernels or 'none' for the PyTorch fallback."
                 )
             _validate_dsa_kernel_backend_dependencies(self.dsa_kernel_backend)
-
             if self.dsa_kernel_backend == "cudnn":
                 sm = torch.cuda.get_device_capability()
                 assert sm[0] >= 9, (
-                    f"dsa_kernel_backend='cudnn' requires SM90+ (Hopper or later), "
+                    "dsa_kernel_backend='cudnn' requires SM90+ (Hopper or later), "
                     f"but current device has compute capability {sm[0]}.{sm[1]}."
                 )
-                if uses_mxfp8_indexer:
-                    if sm[0] < 10:
-                        raise ValueError("MXFP8 compact DSA indexer requires SM100 or later")
-                    if self.dsa_indexer_n_heads != 64 or self.dsa_indexer_head_dim != 128:
-                        raise ValueError(
-                            "MXFP8 compact DSA indexer requires dsa_indexer_n_heads=64 and "
-                            "dsa_indexer_head_dim=128"
-                        )
-                    if indexer_loss_enabled and not self.dsa_indexer_use_sparse_loss:
-                        raise ValueError(
-                            "MXFP8 DSA indexer loss supports only sparse loss; set "
-                            "dsa_indexer_use_sparse_loss=True"
-                        )
-
+                uses_ratio4_indexer = 4 in self.csa_compress_ratios and not self.csa_dense_mode
+                indexer_loss_enabled = (self.dsa_indexer_loss_coeff or 0.0) > 0
                 if (
                     sm[0] == 9
                     and uses_ratio4_indexer
@@ -3374,80 +2502,126 @@ class TransformerConfig(ModelParallelConfig):
                         "because the cuDNN Frontend SM90 dense DSA kernels are not reliable for "
                         "this path. Use sparse indexer loss or set dsa_kernel_backend='none'."
                     )
+            self.hetereogenous_dist_checkpoint = True
 
-                from cudnn import DSA
-
-                if sm[0] >= 10 and uses_ratio4_indexer:
-                    compact_wrapper = getattr(DSA, "indexer_forward_top_k_wrapper", None)
-                    required_parameters = {"deterministic"}
-                    if uses_mxfp8_indexer:
-                        required_parameters.update(
-                            {
-                                "precision",
-                                "q_scale",
-                                "k_scale",
-                                "cu_seqlens_q_scale_padded",
-                                "cu_seqlens_k_scale_padded",
-                                "sf_vec_size",
-                            }
-                        )
-                    wrapper_parameters = (
-                        set(inspect.signature(compact_wrapper).parameters)
-                        if callable(compact_wrapper)
-                        else set()
+        elif self.experimental_attention_variant == "qsa":
+            if self.multi_latent_attention:
+                raise ValueError(
+                    "QSA is GQA-based and is incompatible with multi_latent_attention."
+                )
+            if self.qsa_indexer_compress_ratio < 1:
+                raise ValueError(
+                    "qsa_indexer_compress_ratio must be positive, got "
+                    f"{self.qsa_indexer_compress_ratio}."
+                )
+            if (
+                self.qsa_indexer_budget < 1
+                or self.qsa_indexer_budget % self.qsa_indexer_compress_ratio != 0
+            ):
+                raise ValueError(
+                    f"qsa_indexer_budget ({self.qsa_indexer_budget}) must be a positive "
+                    f"multiple of qsa_indexer_compress_ratio ({self.qsa_indexer_compress_ratio})."
+                )
+            if self.qsa_indexer_n_heads < 1 or self.qsa_indexer_head_dim < 1:
+                raise ValueError(
+                    "qsa_indexer_n_heads and qsa_indexer_head_dim must be positive, got "
+                    f"{self.qsa_indexer_n_heads} and {self.qsa_indexer_head_dim}."
+                )
+            if self.qsa_indexer_loss_chunk < 1:
+                raise ValueError(
+                    f"qsa_indexer_loss_chunk must be positive, got {self.qsa_indexer_loss_chunk}."
+                )
+            if self.qsa_indexer_loss_impl not in ("reference", "layout", "fused"):
+                raise ValueError(
+                    "qsa_indexer_loss_impl must be one of 'reference', 'layout', 'fused', "
+                    f"got {self.qsa_indexer_loss_impl!r}."
+                )
+            if self.qsa_indexer_loss_coeff is not None and self.qsa_indexer_loss_coeff < 0:
+                raise ValueError(
+                    f"qsa_indexer_loss_coeff must be non-negative, got "
+                    f"{self.qsa_indexer_loss_coeff}."
+                )
+            # Note: the indexer reuses the main attention's rotary frequencies. Their dim
+            # (kv_channels * rotary_percent, a model-level arg) must fit the indexer head
+            # dim; this is asserted at runtime in QSAIndexer._project.
+            if self.qsa_dense_when_fits:
+                if self.qsa_indexer_loss_coeff:
+                    raise ValueError(
+                        "qsa_dense_when_fits skips the QSA indexer, so its distillation loss "
+                        "cannot be computed; set qsa_indexer_loss_coeff to 0 (got "
+                        f"{self.qsa_indexer_loss_coeff})."
                     )
-                    missing_parameters = required_parameters - wrapper_parameters
-                    if missing_parameters:
-                        raise ValueError(
-                            "Fused DSA indexer requires a compatible cuDNN Frontend compact "
-                            "wrapper; "
-                            f"missing parameters: {', '.join(sorted(missing_parameters))}"
-                        )
+                if self.context_parallel_size > 1:
+                    raise ValueError(
+                        "qsa_dense_when_fits runs single-rank dense attention; it does not "
+                        "support context parallelism."
+                    )
+            if self.qsa_cudnn_bwd_impl not in ("qsa_api", "sparse_gqa"):
+                raise ValueError(
+                    "qsa_cudnn_bwd_impl must be 'qsa_api' or 'sparse_gqa', got "
+                    f"{self.qsa_cudnn_bwd_impl!r}."
+                )
+            if self.qsa_attn_backend == "cudnn":
+                if self.context_parallel_size > 1:
+                    raise ValueError(
+                        "qsa_attn_backend='cudnn' does not support context parallelism: "
+                        "cudnn.ops.qsa_forward takes queries and keys in one token space, while "
+                        "QSA CP runs local queries against all-gathered keys. Use "
+                        "qsa_attn_backend='cute'."
+                    )
+            if self.qsa_cp_packing_layout not in ("per_document", "per_sequence"):
+                raise ValueError(
+                    "qsa_cp_packing_layout must be 'per_document' or 'per_sequence', got "
+                    f"{self.qsa_cp_packing_layout!r}."
+                )
+            if self.context_parallel_size > 1:
+                # QSA CP is allgather-only: the indexer all-gathers the shared raw index
+                # key head and the sparse path all-gathers K/V; queries stay local at
+                # their zigzag positions. Ring (p2p) attention is not implemented.
+                if not self.qsa_use_sparse_attention:
+                    raise ValueError(
+                        "QSA with context parallelism requires qsa_use_sparse_attention=True "
+                        "(the dense-mask bridge is single-rank only)."
+                    )
+                cp_comm_types = (
+                    self.cp_comm_type
+                    if isinstance(self.cp_comm_type, list)
+                    else [self.cp_comm_type]
+                )
+                if any(c not in (None, "all_gather", "allgather") for c in cp_comm_types):
+                    raise ValueError(
+                        "QSA context parallelism supports cp_comm_type='all_gather' only, "
+                        f"got {self.cp_comm_type!r}."
+                    )
 
-                if (
-                    self.context_parallel_size > 1 or self.dynamic_context_parallel
-                ) and uses_ratio4_indexer:
-                    required_wrappers = [DSA.indexer_forward_wrapper]
-                    if indexer_loss_enabled and not self.dsa_indexer_use_sparse_loss:
-                        required_wrappers.extend(
-                            [
-                                DSA.dense_indexer_score_recompute_wrapper,
-                                DSA.dense_attn_score_recompute_wrapper,
-                                DSA.dense_indexer_backward_wrapper,
-                            ]
-                        )
-                    missing_offsets = [
-                        wrapper.__name__
-                        for wrapper in required_wrappers
-                        if "q_causal_offsets" not in inspect.signature(wrapper).parameters
-                    ]
-                    if missing_offsets:
-                        raise ValueError(
-                            "DSv4 CP with ratio-4 fused DSA requires cuDNN Frontend wrappers "
-                            "with q_causal_offsets support; missing from: "
-                            f"{', '.join(missing_offsets)}. Install a compatible cuDNN Frontend "
-                            "build or set dsa_kernel_backend='none'."
-                        )
-
-        if self.gdn_pre_gated_delta_rule_fusion and self.experimental_attention_variant not in (
-            "gdn",
-            "kda",
+        if self.gdn_pre_gated_delta_rule_fusion and not (
+            self.experimental_attention_variant == "gdn" or self.has_gated_delta_net_layers
         ):
+            # The fusion is a property of the GatedDeltaNet module, which reads
+            # gdn_pre_gated_delta_rule_fusion directly and never looks at
+            # experimental_attention_variant. What it needs is that GDN layers exist at all,
+            # so gate on that: either a pure-GDN model (variant 'gdn') or a hybrid stack whose
+            # layer pattern contains 'G' (has_gated_delta_net_layers).
             raise ValueError(
-                "gdn_pre_gated_delta_rule_fusion is only supported with "
-                "experimental_attention_variant='gdn' or 'kda'."
+                "gdn_pre_gated_delta_rule_fusion requires a model with GatedDeltaNet layers: "
+                "experimental_attention_variant='gdn' "
+                "or deprecated alias experimental_attention_variant='gated_delta_net', "
+                "or a hybrid layer pattern containing 'G'."
             )
-        # Explicit allow-list: GDN_ATTENTION_VARIANTS also contains "gdn2", which has no
-        # fused gated output norm. The deprecated "gated_delta_net" alias is already
-        # normalized to "gdn" above.
-        if self.gdn_gated_output_norm_fusion and self.experimental_attention_variant not in (
-            "gdn",
-            "kda",
-        ):
+
+        if self.gdn_gated_output_norm_fusion and self.experimental_attention_variant != "gdn":
             raise ValueError(
                 "gdn_gated_output_norm_fusion is only supported with "
-                "experimental_attention_variant='gdn' or 'kda' "
+                "experimental_attention_variant='gdn' "
                 "or deprecated alias experimental_attention_variant='gated_delta_net'."
+            )
+        if self.gdn_gated_output_norm_fusion and self.gdn_output_gate_activation not in (
+            None,
+            "silu",
+        ):
+            raise ValueError(
+                "gdn_gated_output_norm_fusion fuses a SiLU output gate; it does not support "
+                f"gdn_output_gate_activation={self.gdn_output_gate_activation!r}."
             )
 
         if self.fp8:
@@ -3519,8 +2693,14 @@ class TransformerConfig(ModelParallelConfig):
         if self.apply_query_key_layer_scaling:
             self.attention_softmax_in_fp32 = True
 
-        if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
-            raise ValueError("num_moe_experts must be non None to use expert-parallel.")
+        if (
+            self.expert_model_parallel_size > 1
+            and self.num_moe_experts is None
+            and not self.engram_enabled
+        ):
+            raise ValueError(
+                "num_moe_experts must be non None to use expert-parallel unless Engram is enabled."
+            )
 
         if self.inference_moe_nvfp4_recipe is not None and (
             self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
@@ -3810,9 +2990,6 @@ class TransformerConfig(ModelParallelConfig):
         if self.num_moe_experts is not None and self.num_moe_experts <= 0:
             raise ValueError("num_moe_experts must be non-negative.")
 
-        if self.moe_latent_up_projection_rmsnorm and self.moe_latent_size is None:
-            raise ValueError("moe_latent_up_projection_rmsnorm requires moe_latent_size to be set.")
-
         if self.num_moe_experts is not None and self.moe_ffn_hidden_size is None:
             self.moe_ffn_hidden_size = self.ffn_hidden_size
             warnings.warn("moe_ffn_hidden_size is not set, using ffn_hidden_size instead.")
@@ -3887,7 +3064,7 @@ class TransformerConfig(ModelParallelConfig):
                 self.moe_enable_deepep or self.moe_flex_dispatcher_backend in ("deepep", "deepepv2")
             ):
                 raise ValueError(
-                    "Flex token dispatcher with deepep/deepepv2 backend does not support "
+                    "Flex token dispatcher with deepep backend does not support "
                     "moe_pad_expert_input_to_capacity"
                 )
 
@@ -4012,7 +3189,7 @@ class TransformerConfig(ModelParallelConfig):
             ), "moe_shortcut_parallel requires MoE to be enabled (num_moe_experts > 0)"
 
         if self.moe_virtual_expert_load_balance:
-            if self.moe_megakernel_backend in ("mok", "cutemok"):
+            if self.moe_megakernel_backend == "mok":
                 raise ValueError("MOK does not support MoonEP (moe_virtual_expert_load_balance)")
             MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 
@@ -4112,26 +3289,15 @@ class TransformerConfig(ModelParallelConfig):
                     f"moe_shared_expert_overlap only works with alltoall or flex token dispatcher."
                 )
 
-        if self.moe_router_load_balancing_type == ["quantile_balancing"]:
-            assert (
-                isinstance(self.moe_aux_loss_coeff, list) and len(self.moe_aux_loss_coeff) == 1
-            ), (
-                "moe_aux_loss_coeff must be a list of the same length as "
-                "moe_router_load_balancing_type"
-            )
-            self.moe_router_load_balancing_type = "quantile_balancing"
-            self.moe_aux_loss_coeff = self.moe_aux_loss_coeff[0]
-
-        if self.moe_megakernel_backend not in (None, "mok", "cutemok", "te_ppu_rtc"):
+        if self.moe_megakernel_backend not in (None, "mok", "te_ppu_rtc"):
             raise ValueError(
-                "moe_megakernel_backend must be None, 'mok', 'cutemok', or 'te_ppu_rtc', got "
+                "moe_megakernel_backend must be None, 'mok', or 'te_ppu_rtc', got "
                 f"{self.moe_megakernel_backend!r}"
             )
         if self.moe_megakernel_backend is None and self.moe_megakernel_backend_config:
             raise ValueError(
                 "moe_megakernel_backend_config requires moe_megakernel_backend to be set"
             )
-
         if self.moe_megakernel_backend == "te_ppu_rtc":
             if (
                 not self.bf16
@@ -4182,15 +3348,14 @@ class TransformerConfig(ModelParallelConfig):
                 if options:
                     raise ValueError("te_ppu_rtc does not take kernel tuning options")
 
-        if self.moe_megakernel_backend in ("mok", "cutemok"):
+        if self.moe_megakernel_backend == "mok":
             from megatron.core.transformer.moe.megakernel import megakernel_fuses_shared_expert
 
-            fuse_shared = megakernel_fuses_shared_expert(self)
             if self.moe_router_dtype == "fp64":
                 raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
             if self.use_transformer_engine_op_fuser:
                 raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
-            # TODO: Add a materialized-wgrad adapter for non-fused accumulation.
+            fuse_shared = megakernel_fuses_shared_expert(self)
             if not self.gradient_accumulation_fusion:
                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
             if not self.moe_grouped_gemm:
@@ -4201,8 +3366,11 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("MOK does not support moe_apply_probs_on_input")
             if self.glu_linear_offset != 0.0:
                 raise ValueError("MOK requires glu_linear_offset=0.0")
-            if self.activation_func_tanh_clamp_scale is not None:
-                raise ValueError("MOK does not support activation_func_tanh_clamp_scale")
+            if (
+                self.activation_func_tanh_clamp_scale is not None
+                and self.activation_func_tanh_clamp_scale_linear is None
+            ):
+                raise ValueError("MOK SiTU-GLU requires activation_func_tanh_clamp_scale_linear")
             mok_bf16 = (
                 self.bf16
                 and not self.fp16
@@ -4235,17 +3403,17 @@ class TransformerConfig(ModelParallelConfig):
                     "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
                     "the megakernel never runs the native dispatch path"
                 )
-            if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
-                raise ValueError(
-                    "MOK does not support GTP weight rematerialization; the megakernel "
-                    "bypasses native expert weight-gather hooks"
-                )
             if self.expert_tensor_parallel_size != 1:
                 raise ValueError("MOK currently requires expert TP=1")
             # ETP=1 routed weights are unsharded; MOK consumes each rank's SP tokens.
             # TP-sharded shared experts and duplicated latent projections stay native.
             if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
                 raise ValueError("MOK with TP>1 requires sequence_parallel=True")
+            if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
+                raise ValueError(
+                    "MOK does not support GTP weight rematerialization; the megakernel "
+                    "bypasses native expert weight-gather hooks"
+                )
             if self.expert_model_parallel_size not in (1, 4, 8, 16, 32, 64):
                 raise ValueError("MOK requires EP in {1, 4, 8, 16, 32, 64}")
             if self.moe_shared_expert_overlap:
@@ -4260,13 +3428,18 @@ class TransformerConfig(ModelParallelConfig):
                     "computation is fused into the megakernel. Use whole-MoE recompute "
                     "instead."
                 )
-            if self.log_moe_overload_factor:
-                raise ValueError(
-                    "MOK does not support log_moe_overload_factor because it bypasses the "
-                    "native token-dispatcher accounting path"
-                )
-            if not self.gated_linear_unit or self.activation_func not in (F.silu, situlu):
+            if not self.gated_linear_unit or self.activation_func != F.silu:
                 raise ValueError("MOK requires SwiGLU or SiTU-GLU")
+
+        if self.moe_router_load_balancing_type == ["quantile_balancing"]:
+            assert (
+                isinstance(self.moe_aux_loss_coeff, list) and len(self.moe_aux_loss_coeff) == 1
+            ), (
+                "moe_aux_loss_coeff must be a list of the same length as "
+                "moe_router_load_balancing_type"
+            )
+            self.moe_router_load_balancing_type = "quantile_balancing"
+            self.moe_aux_loss_coeff = self.moe_aux_loss_coeff[0]
 
         if isinstance(self.moe_router_load_balancing_type, list):
             assert isinstance(self.moe_aux_loss_coeff, list) and len(
@@ -4292,57 +3465,59 @@ class TransformerConfig(ModelParallelConfig):
                     "quantile_balancing requires moe_aux_loss_coeff=0 because it replaces "
                     "the auxiliary load-balancing loss."
                 )
-            if self.moe_router_quantile_balancing_estimation_scope not in (
-                "global_batch",
-                "micro_batch",
+            scope = self.moe_router_quantile_balancing_estimation_scope
+            if scope not in ("micro_batch", "global_batch"):
+                raise ValueError(
+                    "moe_router_quantile_balancing_estimation_scope must be "
+                    "'micro_batch' or 'global_batch'."
+                )
+            if self.num_moe_experts is None or not (
+                0 < self.moe_router_topk < self.num_moe_experts
             ):
-                raise ValueError(
-                    "quantile balancing estimation scope must be global_batch or micro_batch."
-                )
-            if not 0.0 <= self.moe_router_quantile_balancing_ema <= 1.0:
-                raise ValueError("moe_router_quantile_balancing_ema must be between zero and one.")
-            if self.moe_router_quantile_balancing_estimation_scope == "micro_batch":
-                if self.moe_router_fusion:
-                    raise ValueError("micro_batch quantile balancing requires native routing.")
-                if self.dynamic_context_parallel:
-                    raise ValueError("micro_batch quantile balancing requires static TP/CP groups.")
-            elif self.moe_router_quantile_balancing_ema != 0.0:
-                raise ValueError(
-                    "quantile balancing EMA is supported only with micro_batch estimation."
-                )
-            if self.moe_router_quantile_balancing_estimation_scope == "global_batch":
-                if self.moe_router_score_function != "sigmoid":
-                    raise ValueError(
-                        "quantile_balancing requires moe_router_score_function='sigmoid'."
-                    )
-                if self.moe_router_pre_softmax:
-                    raise ValueError("quantile_balancing does not use pre-softmax routing.")
-            if self.moe_router_enable_expert_bias:
-                raise ValueError(
-                    "quantile_balancing selects the expert-bias update rule; do not also enable "
-                    "the DeepSeek-style moe_router_enable_expert_bias."
-                )
-            if self.moe_router_num_groups is not None or self.moe_router_group_topk is not None:
-                raise ValueError("quantile_balancing does not support group-limited routing.")
-            if self.moe_enable_routing_replay:
-                raise ValueError("quantile_balancing does not support routing replay.")
-            if (
-                self.moe_router_quantile_balancing_estimation_scope == "global_batch"
-                and self.moe_expert_capacity_factor is not None
-                and self.moe_expert_capacity_factor >= 0
-            ):
-                raise ValueError("quantile_balancing does not support per-expert token dropping.")
-            if self.moe_expert_rank_capacity_factor is not None and not self.moe_paged_stash:
-                raise ValueError(
-                    "quantile_balancing with expert-rank capacity requires moe_paged_stash "
-                    "so an over-budget attempt can be retried without token dropping."
-                )
-            if self.num_moe_experts is None or not 0 < self.moe_router_topk < self.num_moe_experts:
                 raise ValueError(
                     "quantile_balancing requires 0 < moe_router_topk < num_moe_experts."
                 )
-            if self.moe_router_qb_num_bins <= 1:
-                raise ValueError("moe_router_qb_num_bins must be greater than one.")
+            if scope == "global_batch":
+                if self.moe_router_quantile_balancing_ema != 0.0:
+                    raise ValueError(
+                        "global_batch quantile_balancing derives the K3 bias directly and "
+                        "requires moe_router_quantile_balancing_ema=0."
+                    )
+                if self.moe_router_score_function != "sigmoid":
+                    raise ValueError(
+                        "global_batch quantile_balancing requires "
+                        "moe_router_score_function='sigmoid'."
+                    )
+                if self.moe_router_pre_softmax:
+                    raise ValueError(
+                        "global_batch quantile_balancing does not use pre-softmax routing."
+                    )
+                if self.moe_router_enable_expert_bias:
+                    raise ValueError(
+                        "global_batch quantile_balancing selects the expert-bias update rule; "
+                        "do not also enable the DeepSeek-style moe_router_enable_expert_bias."
+                    )
+                if self.moe_router_num_groups is not None or self.moe_router_group_topk is not None:
+                    raise ValueError("global_batch quantile_balancing does not support groups.")
+                if self.moe_enable_routing_replay:
+                    raise ValueError(
+                        "global_batch quantile_balancing does not support routing replay."
+                    )
+                if (
+                    self.moe_expert_capacity_factor is not None
+                    and self.moe_expert_capacity_factor >= 0
+                ):
+                    raise ValueError(
+                        "global_batch quantile_balancing does not support "
+                        "per-expert token dropping."
+                    )
+                if self.moe_expert_rank_capacity_factor is not None and not self.moe_paged_stash:
+                    raise ValueError(
+                        "global_batch quantile_balancing with expert-rank capacity requires "
+                        "moe_paged_stash for the dropless retry."
+                    )
+                if self.moe_router_qb_num_bins <= 1:
+                    raise ValueError("moe_router_qb_num_bins must be greater than one.")
 
         if self.moe_expert_capacity_factor is not None:
             if self.moe_expert_capacity_factor < 0:
@@ -4479,7 +3654,6 @@ class TransformerConfig(ModelParallelConfig):
                     "dsa_simple_routing",
                     "dsa_indexer_k",
                     "dsa_selected_scores",
-                    "attn_res",
                 }
                 invalid_modules = set(self.recompute_modules) - allowed_modules
                 assert not invalid_modules, (
@@ -4525,6 +3699,7 @@ class TransformerConfig(ModelParallelConfig):
                     "'gdn' and 'gdn_norm_out' in recompute_modules cannot be used together. "
                     "'gdn' recomputes the full GDN-family layer, including gated norm."
                 )
+
             if "core_attn" in self.recompute_modules:
                 warnings.warn(
                     "If you are using transformer_engine as the transformer implementation, "
@@ -4577,10 +3752,8 @@ class TransformerConfig(ModelParallelConfig):
 
         # Validation for "mhc" in recompute_modules
         if self.recompute_granularity == "selective" and "mhc" in self.recompute_modules:
-            if not self.enable_hyper_connections:
-                raise ValueError(
-                    "'mhc' in recompute_modules requires enable_hyper_connections=True."
-                )
+            if not self.enable_mhc_connections:
+                raise ValueError("'mhc' in recompute_modules requires enable_mhc_connections=True.")
             if "mlp" in self.recompute_modules:
                 raise ValueError(
                     "'mhc' and 'mlp' in recompute_modules cannot be used together. "
@@ -4595,29 +3768,13 @@ class TransformerConfig(ModelParallelConfig):
                     "mhc_recompute_layer_num must be a positive integer when "
                     "'mhc' is in recompute_modules."
                 )
-            if self.fine_grained_activation_offloading and self.offload_modules:
-                # mHC checkpoints wrap input_layernorm (inside attn_norm offload context)
-                # and pre_mlp_layernorm (inside mlp_norm offload context). The unified
-                # recompute trigger runs before GroupCommitFunction.backward() initializes
-                # the backward chunk, so tensor_pop hits a None chunk for these modules.
-                # Other offload modules (qkv_linear, core_attn, attn_proj, expert_fc1,
-                # moe_act) live inside self_attention/MLP which are NOT wrapped by mHC
-                # checkpoints, so they are safe to use with mHC recompute -- except
-                # under the attention-only CUDA Graph split, which narrows the three
-                # attention-scope modules further down in __post_init__ (the split
-                # predicate needs normalized cuda_graph_modules, which are not
-                # available yet here).
-                _MHC_CONFLICTING_OFFLOAD_MODULES = {"attn_norm", "mlp_norm"}
-                conflicting = _MHC_CONFLICTING_OFFLOAD_MODULES & set(self.offload_modules)
-                if conflicting:
-                    raise ValueError(
-                        f"'mhc' in recompute_modules is incompatible with "
-                        f"offload_modules {conflicting}. The mHC recompute replay starts "
-                        f"before the offloading backward chunk is initialized for these "
-                        f"modules, causing tensor_pop on a None chunk. Remove "
-                        f"{conflicting} from offload_modules or remove 'mhc' from "
-                        f"recompute_modules."
-                    )
+            if self.fine_grained_activation_offloading:
+                raise NotImplementedError(
+                    "'mhc' in recompute_modules + fine_grained_activation_offloading is "
+                    "not yet supported. The mHC recompute hook currently fires before "
+                    "the offloading backward chunk is initialized, causing tensor_pop "
+                    "on a None chunk. Disable one of them."
+                )
 
         use_residual_stream_recompute = (
             self.recompute_granularity == "selective"
@@ -4660,41 +3817,22 @@ class TransformerConfig(ModelParallelConfig):
                 "'residual_stream' in recompute_modules."
             )
 
-        use_mhc_recompute = (
+        if self.enable_mhc_connections and not (
             self.recompute_granularity == "selective" and "mhc" in self.recompute_modules
-        )
-        # NOTE: the mHC-recompute/CUDA-graph capability gate lives further down in
-        # __post_init__, after cuda_graph_modules normalization and the deprecated
-        # enable_cuda_graph/external_cuda_graph migration, so that string module
-        # forms and legacy flags reach the same gate.
-
-        # There is deliberately no mHC-recompute/EP-overlap/CUDA-graph gate here.
-        # #5841 inherited one asserting that "explicit group replay is eager-only",
-        # then exempted the shapes it had validated. Measured on 4xGB200 against the
-        # pre-#5841 tree with that check patched out, EP overlap plus an attn-scope
-        # TE graph plus mHC recompute trains cleanly over 15 iterations, with and
-        # without VPP (grad norms 4.5-6.7; loss 11.962 -> 11.850 on the PP1 run and
-        # 11.964 -> 11.838 on the PP2/VPP2 run). The assertion
-        # was false, so the exemptions it needed are gone with it. What the split
-        # itself requires is checked further down, under
-        # mhc_recompute_attn_cuda_graph_split.
-
-        if self.enable_hyper_connections and not use_mhc_recompute:
+        ):
             warnings.warn(
                 "HyperConnections are enabled but 'mhc' is not in "
                 "recompute_modules with selective recompute. Consider adding 'mhc' to "
                 "recompute_modules with selective recompute to reduce activation memory."
             )
 
-        # Validation for use_fused_mhc
-        if self.use_fused_mhc:
-            if not self.enable_hyper_connections:
-                raise ValueError("use_fused_mhc requires enable_hyper_connections=True.")
-            if self.mhc_norm_eps_inside_sqrt or self.mhc_keep_mappings_in_fp32:
-                raise ValueError(
-                    "use_fused_mhc does not support mhc_norm_eps_inside_sqrt or "
-                    "mhc_keep_mappings_in_fp32; use the unfused mHC path."
-                )
+        if self.use_fused_mhc and not self.enable_mhc_connections:
+            raise ValueError("use_fused_mhc requires enable_mhc_connections=True.")
+        if self.use_fused_mhc and (self.mhc_norm_eps_inside_sqrt or self.mhc_keep_mappings_in_fp32):
+            raise ValueError(
+                "use_fused_mhc does not support mhc_norm_eps_inside_sqrt or "
+                "mhc_keep_mappings_in_fp32; use the unfused mHC path."
+            )
 
         valid_mhc_fused_backends = ("auto", "native", "triton", "cutile")
         if self.mhc_fused_backend not in valid_mhc_fused_backends:
@@ -4707,28 +3845,35 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.enable_mhc_connections and self.inference_fuse_tp_communication:
             raise NotImplementedError(
-                "mHC is not compatible with inference_fuse_tp_communication; "
-                "that path expects a single residual stream."
+                "enable_mhc_connections is not compatible with inference_fuse_tp_communication. "
+                "The fused inference TP path assumes single-stream residual tensors."
             )
+
+        # Note: mHC + MoE is supported, so it is not rejected here. HyperConnectionTransformerLayer
+        # accepts MoE MLPs and rejects only MoE CUDA-graph scopes, at build time once the MLP type
+        # is known. HybridStack can also wrap MoE layers via HyperConnectionHybridLayer.
+
         if self.enable_mhc_connections:
-            # Dev's GPT combined-1F1B schedule carries mHC streams through VPP
-            # and runs mHC post-processing on the compute stream. Main's HybridModel
-            # has no equivalent overlap schedule, so keep its restriction scoped.
-            if (
-                self.is_hybrid_model
-                and self.pipeline_model_parallel_size > 1
-                and self.overlap_moe_expert_parallel_comm
-            ):
+            if self.pipeline_model_parallel_size > 1 and self.overlap_moe_expert_parallel_comm:
                 raise NotImplementedError(
-                    "mHC HybridModel pipeline parallelism does not support "
-                    "overlap_moe_expert_parallel_comm. "
+                    "mHC pipeline parallelism does not support overlap_moe_expert_parallel_comm. "
                     "Use the ordinary pipeline schedule for multi-stream residuals."
                 )
+
+            # The residual carried across an mHC layer is the n-stream tensor consumed by
+            # `fused_h_res_h_post_bda` (a bmm against h_res), not the single-stream residual
+            # the base layer casts. Upcasting it alone would mismatch the h_res dtype.
             if self.fp32_residual_connection:
                 raise NotImplementedError(
-                    "enable_mhc_connections is not compatible with fp32_residual_connection: "
-                    "the multi-stream residual and H_res batched matmul require the same dtype."
+                    "enable_mhc_connections is not compatible with fp32_residual_connection. "
+                    "The mHC residual is the n-stream tensor consumed by the H_res batched "
+                    "matmul, which must share the activation dtype."
                 )
+
+            # SinkhornKnopp.backward's analytic chain rule (grad = grad_M_init * M_init)
+            # is exact only because the per-row max shift is annihilated by the first
+            # row-normalization T_r. With zero iterations that invariance does not hold
+            # and the dropped argmax term makes the gradient silently wrong.
             if self.mhc_sinkhorn_iterations < 1:
                 raise ValueError(
                     "mhc_sinkhorn_iterations must be >= 1; the Sinkhorn-Knopp backward "
@@ -4740,6 +3885,107 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "mhc_init_gating_factor must be non-negative, got "
                     f"{self.mhc_init_gating_factor}."
+                )
+
+        # Validation for mhc_connection_variant
+        if self.mhc_connection_variant not in ("mhc", "gated_residual"):
+            raise ValueError(
+                f"mhc_connection_variant must be 'mhc' or 'gated_residual', got "
+                f"{self.mhc_connection_variant!r}."
+            )
+        if self.mhc_connection_variant != "mhc" and not self.enable_mhc_connections:
+            warnings.warn(
+                f"mhc_connection_variant={self.mhc_connection_variant!r} has no "
+                "effect without enable_mhc_connections=True.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if self.enable_mhc_connections and self.mhc_connection_variant == "gated_residual":
+            if not self.is_hybrid_model:
+                raise ValueError(
+                    "mhc_connection_variant='gated_residual' is only implemented for the "
+                    "HybridModel architecture (set is_hybrid_model=True / pass "
+                    "--hybrid-layer-pattern). The GPT decoder path builds its own static "
+                    "output contract and per-sublayer norms, which the gated-residual "
+                    "variant replaces; wiring it there would silently take the wrong branch."
+                )
+            if (
+                not isinstance(self.hc_lowrank, int)
+                or isinstance(self.hc_lowrank, bool)
+                or (self.hc_lowrank < 1)
+            ):
+                raise ValueError("hc_lowrank must be a positive integer for gated_residual.")
+            if self.transformer_impl != "transformer_engine":
+                raise ValueError(
+                    "mhc_connection_variant='gated_residual' requires "
+                    "transformer_impl='transformer_engine': the norm-free layer specs are "
+                    "only built for the TE backend."
+                )
+            if self.use_fused_mhc:
+                raise ValueError(
+                    "use_fused_mhc applies only to mhc_connection_variant='mhc'; the "
+                    "gated-residual variant uses its own native kernels."
+                )
+            # The variant's h_res slot is None (GatedResidualModule.produces_h_res). The
+            # hybrid hyper-connection wrapper's TE per-layer capture keys on produces_h_res
+            # and omits the slot from its partial-MoE graph outputs, so that capture is
+            # supported. Full-iteration capture records the whole step and packs no per-layer
+            # graph outputs, so the 4-tuple contract does not arise there. The `local`
+            # implementation captures the whole layer through per-layer graph outputs and has
+            # not been validated against that contract.
+            if (
+                self.cuda_graph_impl not in ("none", "transformer_engine", "full_iteration")
+                or self.enable_cuda_graph
+                or self.external_cuda_graph
+            ):
+                raise ValueError(
+                    "CUDA graphs with mhc_connection_variant='gated_residual' are "
+                    "supported only as cuda_graph_impl='transformer_engine' partial "
+                    "capture or cuda_graph_impl='full_iteration', got "
+                    f"cuda_graph_impl={self.cuda_graph_impl!r}"
+                    f"{', enable_cuda_graph' if self.enable_cuda_graph else ''}"
+                    f"{', external_cuda_graph' if self.external_cuda_graph else ''}. "
+                    "Whole-layer local capture has not been validated against the 4-tuple "
+                    "contract."
+                )
+            if self.cuda_graph_impl == "transformer_engine":
+                # ``attn`` captures each attention-type hybrid layer as one whole-wrapper
+                # graph (aggregate + inner attention + n-stream BDA). The output is the
+                # n-stream hidden state only, so the 4-tuple's None h_res slot never becomes
+                # a graph output there.
+                _gr_graphable_scopes = {
+                    CudaGraphModule.attn,
+                    CudaGraphModule.moe,
+                    CudaGraphModule.moe_router,
+                    CudaGraphModule.moe_preprocess,
+                }
+                # cuda_graph_modules entries may still be plain strings here: this guard runs
+                # before the generic CUDA-graph normalization, and only arguments.py converts
+                # the CLI values to enum members. Compare on names so both forms work.
+                _gr_graphable_names = {m.name for m in _gr_graphable_scopes}
+                _gr_modules = self.cuda_graph_modules
+                if isinstance(_gr_modules, str):
+                    # "full" (the default) is the deprecated spelling of whole-layer capture.
+                    _gr_modules = [] if _gr_modules == "full" else _gr_modules.split(",")
+                elif isinstance(_gr_modules, CudaGraphModule):
+                    _gr_modules = [_gr_modules]
+                _gr_scopes = {getattr(m, "name", m) for m in (_gr_modules or [])}
+                if not _gr_scopes or not _gr_scopes <= _gr_graphable_names:
+                    raise ValueError(
+                        "CUDA graphs with mhc_connection_variant='gated_residual' are "
+                        "validated only for cuda_graph_modules restricted to attn and the "
+                        "MoE scopes (moe / moe_router / moe_preprocess); "
+                        f"got {sorted(_gr_scopes) or 'all layers'}. Whole-layer capture "
+                        "and the mlp / mamba scopes are untested for this variant."
+                    )
+            if self.tensor_model_parallel_size > 1 and not self.sequence_parallel:
+                warnings.warn(
+                    "mhc_connection_variant='gated_residual' with tensor parallelism "
+                    "but without sequence_parallel duplicates the gated-residual "
+                    "computation (~10% of forward FLOPs) on every TP rank. Enable "
+                    "sequence_parallel so each rank processes s/TP of the sequence.",
+                    UserWarning,
+                    stacklevel=2,
                 )
 
         buffer_size = self.fine_grained_offloading_buffer_size_gib
@@ -4759,8 +4005,6 @@ class TransformerConfig(ModelParallelConfig):
                     f"152.5); got fine_grained_offloading_buffer_size_gib={buffer_size} "
                     f"({buffer_bytes} bytes)"
                 )
-
-        self._validate_attention_residuals()
 
         if self.fine_grained_activation_offloading:
             assert (
@@ -4821,10 +4065,7 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.delta_offload_bytes_across_pp_ranks >= 0
             ), "delta_offload_bytes_across_pp_ranks must be non-negative."
-            if self.fine_grained_offloading_max_inflight_offloads is not None:
-                assert (
-                    self.fine_grained_offloading_max_inflight_offloads >= 0
-                ), "fine_grained_offloading_max_inflight_offloads must be non-negative when set."
+
             if "fused_group_mlp" in self.offload_modules:
                 if not self.use_transformer_engine_op_fuser:
                     raise ValueError("fused_group_mlp requires use_transformer_engine_op_fuser.")
@@ -4853,11 +4094,13 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.moe_paged_stash:
-            assert not self.cpu_offloading, "moe_paged_stash cannot be enabled with cpu_offloading."
-            assert self.moe_expert_rank_capacity_factor is not None, (
-                "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
-                "there is no need to use paged stashing without it."
-            )
+            if self.cpu_offloading:
+                raise ValueError("moe_paged_stash cannot be enabled with cpu_offloading.")
+            if self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "moe_paged_stash requires moe_expert_rank_capacity_factor to be set; "
+                    "there is no need to use paged stashing without it."
+                )
             moe_offload_conflict = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
                 self.offload_modules
             )
@@ -4948,21 +4191,9 @@ class TransformerConfig(ModelParallelConfig):
                 self.virtual_pipeline_model_parallel_size = detected_vpp_size
 
             # Check whether the layout is valid.
-            mtp_was_standalone = self.mtp_standalone
             self.mtp_standalone = self.pipeline_model_parallel_layout.validate_layer_layout(
                 num_layers=self.num_layers, mtp_num_layers=self.mtp_num_layers
             )
-            if self.mtp_standalone and not mtp_was_standalone:
-                # The base config cannot see layout-derived standalone MTP. Warn once when this
-                # post-layout transition makes the fixed-shape flag a no-op.
-                self._warn_if_pipeline_p2p_fixed_shape_has_no_effect()
-            if self.experimental_attention_variant == "dsa" and self.dsa_indexer_topk_freq > 1:
-                _validate_dsa_index_share_pipeline_layout(
-                    self.pipeline_model_parallel_layout,
-                    num_layers=self.num_layers,
-                    topk_freq=self.dsa_indexer_topk_freq,
-                    skip_topk_offset=self.dsa_indexer_skip_topk_offset,
-                )
 
         # Uneven PP
         elif (
@@ -5153,25 +4384,12 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.use_te_activation_func:
-            if self.activation_func not in (F.gelu, F.silu, F.relu, situlu):
+            if self.activation_func not in (F.gelu, F.silu, F.relu):
                 raise ValueError(
-                    "TransformerEngine only supports gelu, geglu, silu, swiglu, relu, reglu, "
-                    "and situ-glu. "
+                    "TransformerEngine only support gelu, geglu, silu, swiglu, relu, reglu. "
                     "If you don't want to use TransformerEngine activation function, set "
                     "use_te_activation_func to False"
                 )
-
-        if self.activation_func == situlu:
-            if not self.gated_linear_unit:
-                raise ValueError("SiTU-GLU requires gated_linear_unit=True.")
-            if self.activation_func_clamp_value is not None:
-                raise ValueError("SiTU-GLU does not use activation_func_clamp_value.")
-            if self.glu_linear_offset != 0.0:
-                raise ValueError("SiTU-GLU requires glu_linear_offset=0.0.")
-            if not math.isfinite(self.situ_glu_beta1) or self.situ_glu_beta1 <= 0:
-                raise ValueError("situ_glu_beta1 must be finite and positive.")
-            if not math.isfinite(self.situ_glu_beta2) or self.situ_glu_beta2 <= 0:
-                raise ValueError("situ_glu_beta2 must be finite and positive.")
 
         if self.activation_func_tanh_clamp_scale is not None:
             if self.activation_func_tanh_clamp_scale <= 0.0:
@@ -5258,18 +4476,7 @@ class TransformerConfig(ModelParallelConfig):
                     "It is experimental and may change in future versions."
                 )
             else:
-                fused_mrope_available = False
-                # Triton fused mRoPE supports split-half RoPE only. Keep rotary_interleaved
-                # configs on the TE validation path so the TE >= 2.3 check still applies.
-                if self.mrope_section is not None and not self.rotary_interleaved:
-                    try:
-                        from megatron.core.fusions.fused_mrope import is_fused_mrope_available
-
-                        fused_mrope_available = is_fused_mrope_available()
-                    except ImportError:
-                        fused_mrope_available = False
-
-                if self.rotary_interleaved and not fused_mrope_available:
+                if self.rotary_interleaved:
                     if not is_te_min_version("2.3.0"):
                         raise ValueError(
                             "rotary_interleaved does not work with apply_rope_fusion for "
@@ -5281,14 +4488,9 @@ class TransformerConfig(ModelParallelConfig):
                     fused_apply_rotary_pos_emb_thd,
                 )
 
-                if (
-                    fused_apply_rotary_pos_emb is None
-                    and fused_apply_rotary_pos_emb_thd is None
-                    and not fused_mrope_available
-                ):
+                if fused_apply_rotary_pos_emb is None and fused_apply_rotary_pos_emb_thd is None:
                     raise ValueError(
-                        "apply_rope_fusion is not available. Please install TE >= 1.4 "
-                        "or Triton for fused mRoPE."
+                        "apply_rope_fusion is not available. Please install TE >= 1.4."
                     )
 
         if self.fused_single_qkv_rope:
@@ -5397,6 +4599,10 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.moe_num_hash_layers > 0:
+            if self.moe_shortcut_connection:
+                raise ValueError(
+                    "ShortcutMoE does not yet forward the token IDs required for hash MoE routing."
+                )
             assert (
                 self.hash_moe_vocab_size is not None and self.hash_moe_vocab_size > 0
             ), "hash_moe_vocab_size must be positive when moe_num_hash_layers > 0."
@@ -5514,30 +4720,8 @@ class TransformerConfig(ModelParallelConfig):
         if self.dynamic_context_parallel:
             # Captured graphs bake in static communicators, so they cannot follow the
             # per-microbatch CP group that dynamic context parallelism selects at runtime.
-            # NOTE(nightly-sync 26_10_2026): dev has since implemented packed-DSA
-            # dynamic CP under CUDA graphs as an experimental-but-supported path --
-            # is_packed_dsa_cp_cuda_graph_experimental() takes dynamic_context_parallel
-            # as an explicit input and only warns (see the warnings.warn call later in
-            # this method, plus PACKED_DSA_CP_CUDA_GRAPH_WARNING's "set
-            # cuda_graph_impl='none' to use the supported eager path"). Main's blanket
-            # rejection would make that whole path unreachable, so scope it to the
-            # configurations main wrote it for. Main's guard tests set neither
-            # experimental_attention_variant="dsa" nor the dynamic-pack scheduler, so
-            # the predicate is False for them and they still raise --
-            # test_transformer_config.py::test_dynamic_context_parallel_validation and
-            # test_hybrid_context_parallel_args.py::
-            # test_hybrid_context_parallel_rejects_cuda_graph_impl hold, as does dev's
-            # test_attention_variant_dsa.py::
-            # test_packed_dsa_cp_cuda_graph_warning_boundary[dynamic_te_mlp].
-            packed_dsa_cp_cuda_graphs = is_packed_dsa_cp_cuda_graph_experimental(
-                experimental_attention_variant=self.experimental_attention_variant,
-                sequence_packing_scheduler=self.sequence_packing_scheduler,
-                dynamic_context_parallel=self.dynamic_context_parallel,
-                context_parallel_size=self.context_parallel_size,
-                cuda_graph_impl=self.cuda_graph_impl,
-            )
             assert (
-                self.cuda_graph_impl == "none" or packed_dsa_cp_cuda_graphs
+                self.cuda_graph_impl == "none"
             ), "Dynamic context parallelism not supported with CUDA Graph"
             assert (
                 self.calculate_per_token_loss
@@ -5616,27 +4800,61 @@ class TransformerConfig(ModelParallelConfig):
             "full_iteration",
         ], f"Invalid cuda graph implementation: {self.cuda_graph_impl}"
 
-        if self.cuda_graph_thd_max_packed_sequences is not None:
-            # Dev's --thd-max-packed-sequences already provides a static THD capacity with its own
-            # padding and graph path, so the two capacity settings must not be combined.
-            assert self.thd_max_packed_sequences is None, (
-                "cuda_graph_thd_max_packed_sequences and thd_max_packed_sequences both set the "
-                "static THD capacity; set only one of them."
+        # Needs the normalized cuda_graph_modules, so it lives here rather than with the other
+        # QSA checks. Packed (THD) inputs reach the captured layers through the sequence-packing
+        # scheduler or through the static THD capacity (cuda_graph_thd_max_packed_sequences).
+        if (
+            self.qsa_attn_backend == "cudnn"
+            and self.qsa_cudnn_bwd_impl == "sparse_gqa"
+            and cuda_graph_uses_static_thd_inputs(self)
+            and cuda_graph_captures_attention(self)
+        ):
+            raise ValueError(
+                "qsa_cudnn_bwd_impl='sparse_gqa' runs one backward per packed document from "
+                "host-side boundaries and cannot be captured into a CUDA graph with packed (THD) "
+                "inputs. Use qsa_cudnn_bwd_impl='qsa_api', or drop attn from --cuda-graph-modules."
             )
-            assert self.sequence_packing_scheduler == "dp_balanced"
+
+        if self.cuda_graph_thd_max_packed_sequences is not None:
+            # Either the dp_balanced scheduler bounds packing with this capacity, or the caller
+            # pads already-packed THD batches to it with pad_sequence_for_thd.
+            assert self.sequence_packing_scheduler in (None, "dp_balanced")
             assert not self.dynamic_context_parallel
             pad_enabled = self.pad_packed_seq_alignment is not None or (
                 self.fp8 is not None and self.fp8_recipe == Fp8Recipe.mxfp8
             )
+            # The scheduler always reserves the dummy slot when padding is enabled. Post-pack
+            # padding appends a dummy only when the pack falls short of the padding target,
+            # so a capacity of one fits packs that already fill it.
             assert self.cuda_graph_thd_max_packed_sequences >= (
-                2 if pad_enabled else 1
+                2 if pad_enabled and self.sequence_packing_scheduler is not None else 1
             ), "THD metadata capacity must leave room for the dummy padding document."
-        # These constraints belong to the cuda_graph_thd_max_packed_sequences path. THD CUDA
-        # graphs configured with thd_max_packed_sequences keep the checks below.
+            if self.sequence_packing_scheduler is None and self.cuda_graph_impl != "none":
+                # The SFT packed path opts into static THD graph inputs with
+                # cuda_graph_thd_max_packed_sequences (see cuda_graph_uses_static_thd_inputs); its token
+                # dimension is a graph input too, so it must be padded to the static capacity.
+                assert self.pad_packed_seq_alignment in ("max", self.max_seqlen_per_dp_cp_rank), (
+                    "THD CUDA Graph requires --pad-packed-seq-alignment='max' "
+                    "or --pad-packed-seq-alignment equal to max_seqlen_per_dp_cp_rank "
+                    f"({self.max_seqlen_per_dp_cp_rank}), got {self.pad_packed_seq_alignment}."
+                )
+        # 'extend_last' THD tail padding with context parallelism requires the
+        # global metadata to be extended before CP slicing, which only the
+        # sequence-packing scheduler path performs. Restrict this combination.
+        if (
+            self.sequence_packing_scheduler is None
+            and self.pad_packed_seq_alignment is not None
+            and (self.thd_tail_padding_policy or 'append_dummy_seq') == 'extend_last'
+            and (self.context_parallel_size > 1 or self.dynamic_context_parallel)
+        ):
+            raise ValueError(
+                "thd_tail_padding_policy='extend_last' with context parallelism is only "
+                "supported together with a sequence_packing_scheduler. Either enable a "
+                "sequence_packing_scheduler, or use thd_tail_padding_policy='append_dummy_seq'."
+            )
         scheduler_te_graphs = (
             self.sequence_packing_scheduler is not None
             and self.cuda_graph_impl == "transformer_engine"
-            and self.cuda_graph_thd_max_packed_sequences is not None
         )
         if scheduler_te_graphs and self.pipeline_model_parallel_size > 1:
             assert not self.overlap_moe_expert_parallel_comm and not self.delay_wgrad_compute
@@ -5662,22 +4880,7 @@ class TransformerConfig(ModelParallelConfig):
             self.cuda_graph_impl == "full_iteration" and self.cuda_graph_modules
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
 
-        if (
-            self.mlp_chunks_for_training > 1
-            and (self.num_moe_experts or 0) > 0
-            and self.cuda_graph_impl != "none"
-            and (
-                is_whole_moe_cuda_graph_scope(self.cuda_graph_modules)
-                or CudaGraphModule.moe_router in self.cuda_graph_modules
-                or CudaGraphModule.moe_preprocess in self.cuda_graph_modules
-            )
-        ):
-            raise ValueError(
-                "Chunked MoE training does not support CUDA graphs that capture MoE routing "
-                "or dispatch. Use attention-only capture or unchunked MoE execution."
-            )
-
-        if self.moe_megakernel_backend in ("mok", "cutemok"):
+        if self.moe_megakernel_backend == "mok":
             if self.cuda_graph_impl in ("local", "transformer_engine"):
                 # Empty modules mean whole-layer capture here, not full_iteration.
                 # Per-layer replay needs per-microbatch ownership or recomputation
@@ -5686,312 +4889,87 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "MOK does not support per-layer whole-layer CUDA Graph capture"
                     )
-                if any(
-                    scope in self.cuda_graph_modules
-                    for scope in (
-                        CudaGraphModule.moe,
-                        CudaGraphModule.moe_router,
-                        CudaGraphModule.moe_preprocess,
-                    )
-                ):
+                # The megakernel (dispatch, routed and shared experts, combine) has
+                # data-dependent work and is never captured, so 'moe' stays rejected.
+                # 'moe_preprocess' captures the native dispatcher's preprocessing, which MOK
+                # replaces. 'moe_router' is accepted for the Transformer Engine
+                # implementation only: the graph then ends after the router and the
+                # static-shape route compaction ([tokens, topk], no host synchronization),
+                # and the megakernel runs eagerly on the graph outputs
+                # (MoELayer._megakernel_capture_outputs). The local implementation drives
+                # MoE partial capture through MoETransformerLayer's intermediate-tensor
+                # protocol, which the megakernel path does not implement.
+                rejected_scopes = [CudaGraphModule.moe, CudaGraphModule.moe_preprocess]
+                if self.cuda_graph_impl == "local":
+                    rejected_scopes.append(CudaGraphModule.moe_router)
+                if any(scope in self.cuda_graph_modules for scope in rejected_scopes):
                     raise ValueError(
-                        "MOK does not support per-layer CUDA Graph scopes containing "
-                        "moe/moe_router/moe_preprocess"
+                        "MOK supports only the moe_router MoE scope, and only with "
+                        "cuda_graph_impl='transformer_engine'; per-layer CUDA Graph scopes "
+                        "containing moe/moe_preprocess (or moe_router with "
+                        "cuda_graph_impl='local') are not supported"
+                    )
+                if (
+                    CudaGraphModule.moe_router in self.cuda_graph_modules
+                    and self.recompute_granularity == "selective"
+                    and {"moe", "layernorm"} & set(self.recompute_modules or [])
+                ):
+                    # Neither combination has been validated with the megakernel graph
+                    # outputs: 'moe' would put the captured router inside the MoE
+                    # checkpoint, and the 'layernorm' recompute registers its hook on every
+                    # graph output, including the integer expert indices.
+                    raise ValueError(
+                        "MOK with the moe_router CUDA Graph scope does not support "
+                        "recompute_modules 'moe' or 'layernorm'"
                     )
             elif self.cuda_graph_impl not in ("none", "full_iteration"):
                 raise ValueError(f"MOK does not support cuda_graph_impl={self.cuda_graph_impl!r}")
+        if self.cuda_graph_capture_engram_host:
+            if not self.engram_enabled:
+                raise ValueError("cuda_graph_capture_engram_host requires Engram to be enabled")
+            if (
+                self.cuda_graph_impl != "transformer_engine"
+                or CudaGraphModule.attn not in self.cuda_graph_modules
+            ):
+                raise ValueError(
+                    "cuda_graph_capture_engram_host requires cuda_graph_impl="
+                    "'transformer_engine' with the 'attn' scope in cuda_graph_modules"
+                )
+            if not self.enable_mhc_connections:
+                # Only HyperConnectionHybridLayer moves the Engram lookup in front of the
+                # graph; plain TransformerLayer hosts would silently stay eager.
+                raise ValueError(
+                    "cuda_graph_capture_engram_host is implemented by the hybrid "
+                    "hyper-connection wrapper and requires enable_mhc_connections=True"
+                )
+            if self.recompute_granularity == "full" or (
+                self.recompute_granularity == "selective"
+                and "mhc" in (self.recompute_modules or [])
+            ):
+                # Not validated: these recompute modes re-run layers through their own
+                # schedule, and must replay the eager Engram lookup consistently.
+                raise ValueError(
+                    "cuda_graph_capture_engram_host does not support full recompute or the "
+                    "mhc selective recompute"
+                )
+        # local per-layer capture: CheckpointWithoutOutput.checkpoint() bypasses only under
+        # is_graph_warmup(), not is_graph_capturing(), so the local implementation records the
+        # mHC checkpoint bodies and their registration into the layer graph. Replays run no
+        # Python, so nothing re-registers while the group-end discard still runs eagerly --
+        # and the local backward graph captures torch.autograd.grad, so a recompute hook
+        # recorded there fires under stream capture, where the RNG rewind either raises or
+        # silently replays a different dropout mask. A captured checkpoint recovers no memory
+        # either way, so this combination has no upside to preserve.
         if (
-            self.fine_grained_activation_offloading
-            and self.offload_modules
-            and self.cuda_graph_impl == "transformer_engine"
-            and not self.cuda_graph_modules
-        ):
-            warnings.warn(
-                "Fine-grained activation offloading with Transformer Engine whole-layer "
-                "CUDA Graph capture (empty cuda_graph_modules) does not currently install "
-                "the per-module offload event boundary. This pre-existing limitation is "
-                "shared by GPTModel and HybridModel and may cause CUDA capture dependency "
-                "errors. Use explicit partial scopes containing the relevant region ('attn' "
-                "for attention-side offload or 'moe_router' for partial MoE expert offload) "
-                "until whole-layer offload integration is fixed.",
-                UserWarning,
-                stacklevel=2,
-            )
-
-        delayed_expert_modules = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
-            self.offload_modules or []
-        )
-        delayed_partial_expert_offload = (
-            self.fine_grained_activation_offloading
-            and self.delay_offload_until_cuda_graph
-            and self.cuda_graph_impl == "transformer_engine"
-            and CudaGraphModule.moe_router in self.cuda_graph_modules
-            and bool(delayed_expert_modules)
-        )
-        if (
-            delayed_partial_expert_offload
-            and self.is_hybrid_model
-            and self.enable_hyper_connections
-        ):
-            warnings.warn(
-                "HybridModel mHC wrappers do not currently support "
-                "delay_offload_until_cuda_graph for expert offloads "
-                f"{sorted(delayed_expert_modules)}. Their eager expert continuation "
-                "commits offloads immediately; captured attention offloads are unaffected. "
-                "Disable delay_offload_until_cuda_graph until the Hybrid delayed queue has "
-                "an explicit end-of-iteration drain.",
-                UserWarning,
-                stacklevel=2,
-            )
-        elif delayed_partial_expert_offload:
-            # TODO: replace this compatibility warning with a supported explicit
-            # end-of-iteration drain for the final delayed expert group.
-            log_single_rank(
-                logger,
-                logging.WARNING,
-                "Delayed expert offload currently flushes only at a later Transformer Engine "
-                "CUDA Graph replay. The final eager expert group can remain queued and be "
-                "discarded by the pipeline reset without a D2H copy, reducing the intended "
-                "memory saving. Disable delay_offload_until_cuda_graph to commit every expert "
-                "group immediately until an explicit end-of-iteration drain is implemented.",
-            )
-        # mHC selective recompute composes with CUDA graphs on two paths: the
-        # opt-in attention-only split, and whole-range capture for everything
-        # else. This gate must stay below the cuda_graph_modules normalization
-        # and the deprecated flag migration above:
-        # earlier placement would compare unnormalized string module forms and let
-        # enable_cuda_graph/external_cuda_graph bypass the gate entirely.
-        # Two things about mHC recompute depend on CUDA graphs regardless of the
-        # split, and both are wrong-result mechanisms rather than lost savings, so
-        # they fail closed whether or not the split is on.
-        #
-        # full_iteration with dropout: RNG state cannot be rewound inside stream
-        # capture, so a captured recompute replays a different dropout mask than
-        # its forward.
-        if (
-            use_mhc_recompute
-            and self.cuda_graph_impl == "full_iteration"
-            and (self.hidden_dropout != 0.0 or self.attention_dropout != 0.0)
+            self.recompute_granularity == "selective"
+            and "mhc" in (self.recompute_modules or [])
+            and self.cuda_graph_impl == "local"
         ):
             raise ValueError(
-                "mHC recompute with cuda_graph_impl='full_iteration' requires "
-                "hidden_dropout=0 and attention_dropout=0: RNG state cannot be "
-                "rewound inside CUDA graph capture, so a captured recompute "
-                "would replay a different dropout mask than its forward pass."
-            )
-
-        # local per-layer capture: CheckpointWithoutOutput.checkpoint() bypasses
-        # only under is_graph_warmup(), not is_graph_capturing(), so the local
-        # implementation records the checkpoint bodies and their registration into
-        # the layer graph. Replays run no Python, so nothing re-registers while the
-        # group-end discard still runs eagerly -- and the local backward graph
-        # captures torch.autograd.grad, so a recompute hook recorded there fires
-        # under stream capture, where the RNG rewind either raises (cloned
-        # snapshot) or silently replays a different dropout mask (live snapshot).
-        # That is the same failure full_iteration fails closed on above. Nothing is
-        # forfeited by rejecting: a captured checkpoint recovers no memory either
-        # way, so this combination has no upside to preserve.
-        if use_mhc_recompute and self.cuda_graph_impl == "local":
-            raise ValueError(
-                "mHC recompute is not supported with cuda_graph_impl='local': the "
-                "local per-layer capture records the mHC checkpoints and their "
-                "recompute hooks into the layer graphs, where the backward-time "
-                "RNG rewind cannot run. Use cuda_graph_impl='transformer_engine', "
-                "cuda_graph_impl='full_iteration' with dropout disabled, or "
-                "disable CUDA graphs."
-            )
-
-        # Everything else #5841 gated is a property of the attention-only split, so
-        # it is checked only when the split is asked for. With the switch off an mHC
-        # layer captures the same range as any other layer and behaves as it did
-        # before the split existed -- the configurations that reaches were running
-        # then, and rejecting them was the regression this PR undoes.
-        if (
-            use_mhc_recompute
-            and not self.mhc_recompute_attn_cuda_graph_split
-            and not self.is_hybrid_model  # hybrid_block emits its own capture-scope warning
-            and self.cuda_graph_impl == "transformer_engine"
-            and list(self.cuda_graph_modules or []) == [CudaGraphModule.attn]
-            and set(self.recompute_modules) <= {"mhc", "mla_up_proj"}
-        ):
-            # Exactly the shape that ran the #5841 split implicitly: such configs
-            # hit this branch when they omit the new switch, and whole-attention
-            # capture -- while correct -- is not equivalent: the mHC producer is
-            # captured (its checkpoint no longer pays) and the static hidden input
-            # grows from [s, b, C] to [s, b, n*C]. Say so once at config time,
-            # since the alternative is a silent memory regression relative to the
-            # split. Only recommend the switch for supported recompute modules.
-            warnings.warn(
-                "mHC recompute with an attn-scope Transformer Engine CUDA Graph is "
-                "capturing the whole attention range: the captured mHC producer's "
-                "checkpoint is not recovered and the static graph input is "
-                "[s, b, n*C]. Set mhc_recompute_attn_cuda_graph_split=True for the "
-                "attention-only split, which keeps the producer eager and shrinks "
-                "the captured input to [s, b, C].",
-                UserWarning,
-                stacklevel=2,
-            )
-
-        if self.mhc_recompute_attn_cuda_graph_split and not use_mhc_recompute:
-            # The split exists to keep the eager mHC recompute producer outside the
-            # captured consumer; without mHC recompute there is nothing to split
-            # and the flag changes nothing. Warn rather than reject so a config
-            # that toggles recompute off for an ablation does not have to also
-            # remember this flag.
-            warnings.warn(
-                "mhc_recompute_attn_cuda_graph_split has no effect without mHC "
-                "selective recompute (recompute_granularity='selective' with 'mhc' "
-                "in recompute_modules).",
-                UserWarning,
-                stacklevel=2,
-            )
-
-        if use_mhc_recompute and self.mhc_recompute_attn_cuda_graph_split:
-            if self.cuda_graph_impl != "transformer_engine":
-                raise ValueError(
-                    "mhc_recompute_attn_cuda_graph_split requires "
-                    f"cuda_graph_impl='transformer_engine', got "
-                    f"{self.cuda_graph_impl!r}: the split is a Transformer Engine "
-                    "per-layer capture."
-                )
-            if list(self.cuda_graph_modules or []) != [CudaGraphModule.attn] or set(
-                self.recompute_modules
-            ) - {"mhc", "mla_up_proj"}:
-                raise ValueError(
-                    "mhc_recompute_attn_cuda_graph_split requires "
-                    "cuda_graph_modules=[attn] with recompute_modules=[mhc] or "
-                    "[mhc, mla_up_proj]: the split "
-                    "captures input-layernorm plus self-attention only, so the eager mHC "
-                    "producer stays outside the captured consumer. Clear "
-                    "mhc_recompute_attn_cuda_graph_split to capture the whole attention "
-                    "range instead."
-                )
-            if self.fine_grained_activation_offloading:
-                # HyperConnectionTransformerLayer._te_cuda_graph_capture replaces
-                # TransformerLayer's implementation for the split rather than extending
-                # it, so it never plants the offload synchronization edges the full-layer
-                # capture plants -- backward_record() on the graph input and
-                # forward_record() after capture. _set_offload_modules turns on
-                # offload_module_in_cuda_graph for exactly these modules without
-                # consulting the split predicate, so replay still hands TE the offload
-                # stream and event while capture planted no edges, and the copies race
-                # the captured attention. The failure is silent activation corruption,
-                # so fail closed. Without the split the override falls through to the
-                # parent, which does plant them -- hence this lives under the switch.
-                # (The replay half of the same gap is fixed rather than rejected: see
-                # _replay_mhc_attention_consumer.)
-                attn_scope_offload = {"qkv_linear", "core_attn", "attn_proj"} & set(
-                    self.offload_modules or []
-                )
-                if attn_scope_offload:
-                    raise ValueError(
-                        f"mhc_recompute_attn_cuda_graph_split is incompatible with "
-                        f"offload_modules {sorted(attn_scope_offload)}: the split capture "
-                        f"path omits the offload stream synchronization the full-layer "
-                        f"capture path performs, so the offload copies can race the "
-                        f"captured attention. Drop {sorted(attn_scope_offload)} from "
-                        f"offload_modules, or clear mhc_recompute_attn_cuda_graph_split."
-                    )
-
-        graph_captures_attention = cuda_graph_captures_attention(self)
-
-        if self.dsa_cp_balance_indexer_graph_dynamic_packs:
-            if self.dynamic_context_parallel or self.context_parallel_size <= 1:
-                raise ValueError(
-                    "CUDA-graphed balanced DSA dynamic-pack routing requires fixed context "
-                    "parallelism with context_parallel_size > 1 and dynamic_context_parallel=False."
-                )
-            if self.max_seqlen_per_dp_cp_rank is None:
-                raise ValueError(
-                    "CUDA-graphed balanced DSA dynamic-pack routing requires "
-                    "max_seqlen_per_dp_cp_rank to define the fixed per-rank graph capacity."
-                )
-            if self.max_seqlen_per_dp_cp_rank <= 0:
-                raise ValueError(
-                    "CUDA-graphed balanced DSA dynamic-pack routing requires a positive "
-                    "max_seqlen_per_dp_cp_rank."
-                )
-            if self.max_seqlen_per_dp_cp_rank % 2 != 0:
-                raise ValueError(
-                    "CUDA-graphed balanced DSA dynamic-pack routing requires an even "
-                    "max_seqlen_per_dp_cp_rank because every rank scores two fixed-size halves."
-                )
-            from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety import (
-                FUSED_INDEXER_MAX_SAFE_ROWS,
-            )
-
-            if self.max_seqlen_per_dp_cp_rank // 2 > FUSED_INDEXER_MAX_SAFE_ROWS:
-                raise ValueError(
-                    "CUDA-graphed balanced DSA dynamic-pack routing would issue fused "
-                    "indexer calls "
-                    f"with {self.max_seqlen_per_dp_cp_rank // 2} rows, above the verified-safe "
-                    f"limit of {FUSED_INDEXER_MAX_SAFE_ROWS}. Increase CP or reduce "
-                    "max_seqlen_per_dp_cp_rank."
-                )
-            graph_dynamic_pp_vpp = (
-                self.pipeline_model_parallel_size > 1
-                or (self.virtual_pipeline_model_parallel_size or 1) > 1
-            )
-            if graph_dynamic_pp_vpp and not self.cuda_graph_dynamic_microbatches:
-                raise ValueError(
-                    "CUDA-graphed balanced DSA dynamic-pack routing with PP/VPP requires "
-                    "cuda_graph_dynamic_microbatches=True so each in-flight forward owns a "
-                    "distinct CUDA graph input slot until its backward completes."
-                )
-            if self.overlap_moe_expert_parallel_comm or self.delay_wgrad_compute:
-                raise ValueError(
-                    "CUDA-graphed balanced DSA dynamic-pack routing does not yet support "
-                    "overlap_moe_expert_parallel_comm or delay_wgrad_compute: those modes force "
-                    "CUDA graph capture back to the runtime microbatch count instead of the THD "
-                    "packing upper bound, so a still-live graph input slot could be reused."
-                )
-        if (
-            self.dsa_cp_balance_indexer
-            and not self.dsa_cp_balance_indexer_graph_dynamic_packs
-            and graph_captures_attention
-            and (
-                self.pipeline_model_parallel_size > 1
-                or (self.virtual_pipeline_model_parallel_size or 1) > 1
-            )
-        ):
-            # The legacy graph path pins one static pack composition and cannot
-            # disambiguate the different PackedSeqParams views hosted by PP/VPP.
-            raise ValueError(
-                "dsa_cp_balance_indexer with attention-capturing CUDA graphs currently "
-                "supports PP/VPP only when dynamic-pack routing is inferred from "
-                "cuda_graph_impl='transformer_engine' and "
-                "sequence_packing_scheduler='dp_balanced'. Use those settings, disable "
-                "attention capture, or disable pipeline parallelism."
-            )
-
-        if is_packed_dsa_cp_cuda_graph_experimental(
-            experimental_attention_variant=self.experimental_attention_variant,
-            sequence_packing_scheduler=self.sequence_packing_scheduler,
-            dynamic_context_parallel=self.dynamic_context_parallel,
-            context_parallel_size=self.context_parallel_size,
-            cuda_graph_impl=self.cuda_graph_impl,
-        ):
-            warnings.warn(PACKED_DSA_CP_CUDA_GRAPH_WARNING, stacklevel=2)
-
-        cp_layout_conversion_required = is_gated_delta_net_variant(
-            self.experimental_attention_variant
-        )
-        # (dsa_cp_balance_indexer does NOT belong in this predicate: the balanced DSA
-        # indexer operates natively on the contiguous layout and performs no
-        # module-local THD CP layout conversion.)
-        if (
-            (self.context_parallel_size > 1 or self.dynamic_context_parallel)
-            and self.sequence_packing_scheduler is not None
-            and graph_captures_attention
-            and cp_layout_conversion_required
-        ):
-            raise ValueError(
-                "THD context parallel layout conversion is required for this model "
-                "configuration, but it is not supported by CUDA graph capture that includes "
-                "attention "
-                f"(experimental_attention_variant={self.experimental_attention_variant!r}, "
-                f"cuda_graph_impl={self.cuda_graph_impl!r}, "
-                f"cuda_graph_modules={self.cuda_graph_modules!r})."
+                "mHC recompute is not supported with cuda_graph_impl='local': the local "
+                "per-layer capture records the mHC checkpoints and their recompute hooks into "
+                "the layer graphs, where the backward-time RNG rewind cannot run. Use "
+                "cuda_graph_impl='transformer_engine', or disable CUDA graphs."
             )
 
         assert not (
@@ -6024,12 +5002,6 @@ class TransformerConfig(ModelParallelConfig):
                             self.cuda_graph_modules.append(CudaGraphModule.moe_router)
                         if CudaGraphModule.moe_preprocess not in self.cuda_graph_modules:
                             self.cuda_graph_modules.append(CudaGraphModule.moe_preprocess)
-
-                if self.cuda_graph_impl != "transformer_engine":
-                    assert not self.cuda_graph_dynamic_microbatches, (
-                        "cuda_graph_dynamic_microbatches is only supported with "
-                        "cuda_graph_impl=transformer_engine."
-                    )
 
                 assert (
                     CudaGraphModule.moe not in self.cuda_graph_modules
@@ -6066,8 +5038,9 @@ class TransformerConfig(ModelParallelConfig):
                         self.moe_expert_capacity_factor is None
                         or not self.moe_pad_expert_input_to_capacity
                     ):
-                        if CudaGraphModule.moe in self.cuda_graph_modules:
-                            validate_moe_cuda_graph_support(self)
+                        assert (
+                            CudaGraphModule.moe not in self.cuda_graph_modules
+                        ), 'moe cuda graph is only supported with drop-padding MoE.'
                         if self.moe_token_dispatcher_type == 'alltoall' and (
                             self.moe_expert_capacity_factor is not None
                             or self.moe_router_padding_for_fp8
@@ -6076,34 +5049,6 @@ class TransformerConfig(ModelParallelConfig):
                                 'moe_preprocess cuda graph is not supported when there are '
                                 'DtoH copies and synchronizations in the preprocess step.'
                             )
-
-            te_whole_moe_paged_stash = (
-                self.cuda_graph_impl == "transformer_engine"
-                and is_whole_moe_cuda_graph_scope(self.cuda_graph_modules)
-                and self.moe_paged_stash
-            )
-            if te_whole_moe_paged_stash:
-                if not is_te_min_version("2.19.0"):
-                    raise ValueError(
-                        "Transformer Engine whole-MoE CUDA graphs with paged stash require "
-                        f"Transformer Engine >= 2.19.0, but found {get_te_version()}."
-                    )
-                assert not self.cuda_graph_dynamic_microbatches, (
-                    "Transformer Engine whole-MoE CUDA graphs with paged stash require a fixed "
-                    "runtime microbatch schedule; cuda_graph_dynamic_microbatches is not "
-                    "supported."
-                )
-                assert self.cuda_graph_warmup_steps >= 2, (
-                    "Transformer Engine whole-MoE CUDA graphs with paged stash require at least "
-                    "2 cuda_graph_warmup_steps to record the pipeline schedule before capture."
-                )
-
-            if self.cuda_graph_impl == "full_iteration" and self.moe_paged_stash:
-                assert self.cuda_graph_warmup_steps >= 2, (
-                    "Full-iteration CUDA graphs with paged stash require at least two eager "
-                    "warmup steps to discover the stash schedule and allocate its buffers "
-                    "before capture."
-                )
 
             if self.recompute_granularity:
                 if self.recompute_granularity != "selective":
@@ -6219,9 +5164,13 @@ class TransformerConfig(ModelParallelConfig):
                     "fine-grained activation offloading."
                 )
                 if self.cuda_graph_impl == "full_iteration":
-                    assert self.fine_grained_offloading_max_inflight_offloads is not None, (
-                        "fine_grained_offloading_max_inflight_offloads must be set when using "
-                        "fine-grained activation offloading with full-iteration CUDA graphs "
+                    assert (
+                        self.fine_grained_offloading_max_inflight_offloads is not None
+                        and self.fine_grained_offloading_max_inflight_offloads >= 0
+                    ), (
+                        "fine_grained_offloading_max_inflight_offloads must be a non-negative "
+                        "integer when using fine-grained activation offloading with "
+                        "full-iteration CUDA graphs"
                     )
 
         # Only meaningful for MoE models; dense models never dispatch tokens,
@@ -6270,11 +5219,10 @@ class TransformerConfig(ModelParallelConfig):
                 'flex',
             ], 'overlap_moe_expert_parallel_comm is supported with alltoall/flex token dispatcher'
 
-            if self.recompute_granularity == 'full':
+            if self.recompute_granularity == "full":
                 # Full recompute runs per layer segment; recompute_method /
-                # recompute_num_layers control the decoder grouping and are validated by
-                # the shared checks above. MTP under 'block' and the FP8/FP4 block window
-                # intentionally differ from the non-overlap checkpoint path. See
+                # recompute_num_layers keep their non-overlap meaning and are validated
+                # by the shared checks in __post_init__. See
                 # megatron/core/models/common/model_chunk_schedule_plan.py.
                 # Segment replay is currently supported only in eager execution,
                 # including when the generic full-iteration graph checks allow recompute.
@@ -6285,42 +5233,42 @@ class TransformerConfig(ModelParallelConfig):
                 # The replay is hand-rolled rather than a checkpoint primitive, so it
                 # cannot shard the retained segment input across TP ranks.
                 assert not self.distribute_saved_activations, (
-                    'overlap_moe_expert_parallel_comm full recompute does not support '
-                    'distribute_saved_activations: the segment replay does not go through '
-                    'a checkpoint primitive, so the retained input is not sharded.'
+                    "overlap_moe_expert_parallel_comm full recompute does not support "
+                    "distribute_saved_activations: the segment replay does not go through "
+                    "a checkpoint primitive, so the retained input is not sharded."
                 )
                 # MTP is segmented under both methods here, so unlike
                 # MultiTokenPredictionLayer._checkpointed_forward there is no 'block'
                 # exemption. The 'uniform' restriction below is config parity with that
                 # function's own assert, not a constraint of this schedule - multi-layer
-                # decoder segments hand the mHC bridge over correctly.
-                if self.mtp_num_layers and self.recompute_method == 'uniform':
+                # decoder segments hand the MTP bridge over correctly.
+                if self.mtp_num_layers and self.recompute_method == "uniform":
                     assert (
                         self.recompute_num_layers == 1
-                    ), 'recompute_num_layers must be 1 for MTP recompute'
+                    ), "recompute_num_layers must be 1 for MTP recompute"
                 # With dropout the forward RNG stream is interleaved across microbatches
                 # in the 1F1B schedule and cannot yet be faithfully replayed.
                 assert self.attention_dropout == 0.0 and self.hidden_dropout == 0.0, (
-                    'overlap_moe_expert_parallel_comm full recompute currently requires '
-                    'attention_dropout==0 and hidden_dropout==0 (RNG replay across the '
-                    'interleaved 1F1B schedule is not yet supported for nonzero dropout)'
+                    "overlap_moe_expert_parallel_comm full recompute currently requires "
+                    "attention_dropout==0 and hidden_dropout==0 (RNG replay across the "
+                    "interleaved 1F1B schedule is not yet supported for nonzero dropout)"
                 )
-                # Delayed-scaling FP8 accumulates amax into a persistent
-                # amax_history across microbatches. Both the initial no_grad forward
-                # and the backward-time recompute run under the delayed FP8 autocast,
-                # and this path does not enter TE's activation-recompute
-                # (recompute_phase) machinery that te_checkpoint uses to snapshot and
-                # restore FP8 metadata, so the recompute would update amax_history a
-                # second time and silently diverge. Current-scaling recipes
-                # (tensorwise / mxfp8 / blockwise) derive scales from the current
-                # tensor each pass, so the replayed forward re-derives identical
-                # scales (validated bitwise-identical to recompute-off); only delayed
-                # scaling is rejected here.
+                # Delayed-scaling FP8 accumulates amax into a persistent amax_history
+                # across microbatches. Both the initial no_grad forward and the
+                # backward-time recompute run under the delayed FP8 autocast, and this
+                # path does not enter TE's activation-recompute (recompute_phase)
+                # machinery that te_checkpoint uses to snapshot and restore FP8 metadata,
+                # so the recompute would update amax_history a second time and silently
+                # diverge. Current-scaling recipes (tensorwise / mxfp8 / blockwise) derive
+                # scales from the current tensor each pass, so the replayed forward
+                # re-derives identical scales; only delayed scaling is rejected here.
+                # self.fp8 is checked because fp8_recipe defaults to 'delayed' in BF16
+                # configs, where no FP8 autocast runs at all.
                 assert not (self.fp8 and self.fp8_recipe == Fp8Recipe.delayed), (
-                    'overlap_moe_expert_parallel_comm full recompute is not yet supported '
-                    'with delayed-scaling FP8 (fp8_recipe="delayed"): the backward-time '
-                    'recompute would double-update the persistent amax_history. Use a '
-                    'current-scaling recipe (tensorwise / mxfp8 / blockwise) instead.'
+                    "overlap_moe_expert_parallel_comm full recompute is not yet supported "
+                    "with delayed-scaling FP8 (fp8_recipe=\"delayed\"): the backward-time "
+                    "recompute would double-update the persistent amax_history. Use a "
+                    "current-scaling recipe (tensorwise / mxfp8 / blockwise) instead."
                 )
                 # The offload manager pairs a forward-pushed group with the backward that
                 # pops it. Under full recompute the initial forward saves nothing and the
@@ -6342,11 +5290,11 @@ class TransformerConfig(ModelParallelConfig):
                 )
             else:
                 assert self.recompute_method is None, (
-                    'disable recomputation method when enabling ' 'overlap_moe_expert_parallel_comm'
+                    "disable recomputation method when enabling " "overlap_moe_expert_parallel_comm"
                 )
                 assert self.recompute_num_layers is None, (
-                    'recompute_num_layers must be None when enabling '
-                    'overlap_moe_expert_parallel_comm'
+                    "recompute_num_layers must be None when enabling "
+                    "overlap_moe_expert_parallel_comm"
                 )
             assert (
                 "moe" not in self.recompute_modules
@@ -6409,19 +5357,12 @@ class TransformerConfig(ModelParallelConfig):
 
             if self.cuda_graph_impl != "none":
                 if self.cuda_graph_impl == "transformer_engine":
-                    # Empty cuda_graph_modules means whole-layer capture, which
-                    # covers the MoE/MLP part just like an explicit moe/mlp
-                    # scope does, so it must be rejected here too — the replay
-                    # asserts the same condition at runtime.
                     assert (
-                        self.cuda_graph_modules
-                        and CudaGraphModule.moe not in self.cuda_graph_modules
+                        CudaGraphModule.moe not in self.cuda_graph_modules
                         and CudaGraphModule.mlp not in self.cuda_graph_modules
                     ), (
-                        'CUDA graph capture covering the MoE/MLP part (scope moe '
-                        'or mlp, or empty cuda_graph_modules meaning whole-layer '
-                        'capture) is not supported with '
-                        'overlap_moe_expert_parallel_comm'
+                        'CUDA graph scope on moe and mlp is not '
+                        'supported with overlap_moe_expert_parallel_comm'
                     )
 
         # Check delay_wgrad_compute compatibility
@@ -6454,21 +5395,7 @@ class TransformerConfig(ModelParallelConfig):
                 'ep_overlap_early_attn_memory_release'
             )
 
-        if self.ep_overlap_use_scheduled_tensor_release:
-            if self.moe_ncclep_zero_copy:
-                # NCCL-EP zero-copy routes persistent symmetric-memory buffers through the 1F1B
-                # schedule nodes. Scheduled release would take ownership of those shared buffers
-                # and empty their storage, bypassing ScheduleNode's symmetric-memory exemption.
-                raise ValueError(
-                    'moe_ncclep_zero_copy is not supported with '
-                    'ep_overlap_use_scheduled_tensor_release'
-                )
-            assert self.overlap_moe_expert_parallel_comm, (
-                'overlap_moe_expert_parallel_comm must be enabled when enabling '
-                'ep_overlap_use_scheduled_tensor_release'
-            )
-
-        if has_context_parallelism and self.cp_comm_type is not None:
+        if self.context_parallel_size > 1 and self.cp_comm_type is not None:
             if isinstance(self.cp_comm_type, list):
                 assert len(self.cp_comm_type) == self.num_layers, (
                     f"Length of cp_comm_type ({len(self.cp_comm_type)}) should equal to "
@@ -6503,16 +5430,6 @@ class TransformerConfig(ModelParallelConfig):
                 "2.3.0.dev0+39c0e70"
             ), "Must have at least TE version 2.3 or higher to use symmetric memory all reduce"
 
-        if self.rotary_base_per_layer is not None:
-            if self.mtp_num_layers is not None:
-                total_num_layers = self.num_layers + self.mtp_num_layers
-            else:
-                total_num_layers = self.num_layers
-            assert len(self.rotary_base_per_layer) == total_num_layers, (
-                f"rotary_base_per_layer length ({len(self.rotary_base_per_layer)}) "
-                f"must equal num_layers ({total_num_layers})"
-            )
-
         if self.no_rope_freq:
             assert not self.flash_decode, "flash_decode cannot be used with no_rope."
             if isinstance(self.no_rope_freq, int):
@@ -6529,25 +5446,6 @@ class TransformerConfig(ModelParallelConfig):
                     f"Length of no_rope list ({len(self.no_rope_freq)}) must match "
                     f"the number of layers ({self.num_layers})"
                 )
-
-        if self.fallback_to_eager_attn:
-            assert self.transformer_impl == "transformer_engine", (
-                f"fallback_to_eager_attn is only available with transformer_engine implementation,"
-                f" but got {self.transformer_impl=}."
-            )
-
-        if self.fallback_to_eager_attn or self.transformer_impl == "local":
-            if has_context_parallelism and self.cp_comm_type is not None:
-                all_cp_comm_types_are_all_gather = (
-                    all(item == "all_gather" for item in self.cp_comm_type)
-                    if isinstance(self.cp_comm_type, list)
-                    else self.cp_comm_type == "all_gather"
-                )
-                if not all_cp_comm_types_are_all_gather:
-                    raise ValueError(
-                        f"fallback_to_eager_attn only supports all_gather communication type "
-                        f"for context parallelism, but got {self.cp_comm_type=} instead."
-                    )
 
         if self.transformer_impl == "inference_optimized":
             assert self.normalization == "RMSNorm"
@@ -6660,8 +5558,7 @@ class TransformerConfig(ModelParallelConfig):
                 assert (
                     not self.sequence_parallel
                 ), "Sequence parallelism is not supported by DSA over GQA."
-                # Fused RoPE packing covers DSA over MLA only; it is untested on the GQA path.
-                assert not self.apply_rope_fusion, "RoPE fusion is not supported by DSA over GQA."
+            assert not self.apply_rope_fusion, "RoPE fusion is not supported for DSAttention"
             if min_memory_dsa_backend:
                 if dense_dsa_warmup:
                     assert not self.dsa_indexer_use_sparse_loss, (
@@ -6678,6 +5575,20 @@ class TransformerConfig(ModelParallelConfig):
                 assert simplified_indexer or self.dsa_indexer_rotate_activation, (
                     "min-memory dsa_kernel_backend requires dsa_indexer_rotate_activation for "
                     "the standard DeepSeek indexer."
+                )
+            if self.context_parallel_size > 1:
+                cp_comm_types = (
+                    self.cp_comm_type
+                    if isinstance(self.cp_comm_type, list)
+                    else [self.cp_comm_type]
+                )
+                assert all(
+                    cp_comm_type is not None
+                    and cp_comm_type.replace("_", "").lower() == "allgather"
+                    for cp_comm_type in cp_comm_types
+                ), (
+                    "DSAttention context parallelism currently supports "
+                    "cp_comm_type=allgather only."
                 )
 
         if self.inference_fuse_tp_communication:
@@ -6853,6 +5764,27 @@ class TransformerConfig(ModelParallelConfig):
                     "Disable MoE capacity/expert padding."
                 )
 
+        # cudnn-frontend caches one execution graph (and its buffers) per input shape for
+        # the whole process, and that state does not reliably survive a released CUDA graph:
+        # after a captured GDN layer is freed, the next GDR call with the same shapes can
+        # fault with an illegal memory access. It reproduces deterministically when the
+        # first call for a shape happens inside graph construction (Transformer Engine's
+        # capture warmup or the capture itself), and intermittently even after an eager
+        # call. Training is safe as long as the cache entries are built in eager iterations
+        # before capture (cuda_graph_warmup_steps > 0) and the graphs live for the whole run;
+        # releasing and re-capturing graphs in one process is not supported with cuDNN GDR.
+        # Needs the normalized cuda_graph_modules, so it lives here.
+        if (
+            self.gdn_kernel_backend == "cudnn"
+            and cuda_graph_captures_attention(self)
+            and self.cuda_graph_warmup_steps <= 0
+        ):
+            raise ValueError(
+                "gdn_kernel_backend='cudnn' with attention CUDA-graph capture requires "
+                "cuda_graph_warmup_steps > 0, so cuDNN's per-shape GDR graphs are built in "
+                "eager iterations rather than during capture."
+            )
+
         # Scheduler-value, max-seqlen, and variable_seq_lengths handling live in
         # ModelParallelConfig.__post_init__ next to the field definitions; only the
         # transformer-stack requirements are validated here.
@@ -6882,99 +5814,20 @@ class TransformerConfig(ModelParallelConfig):
                     "('alltoall', 'flex'), "
                     f"got '{self.moe_token_dispatcher_type}'"
                 )
-                # pad_packed_seq_alignment='max', or an integer alignment equal to
-                # max_seqlen_per_dp_cp_rank, pads every pack to max_seqlen_per_dp_cp_rank tokens
-                # per CP rank before the CP slice (pad_packed_batch_before_cp_slice), so every
-                # dispatcher rank holds the same token count, the upstream padding the field's
-                # contract asks for; the per-layer all-reduce of the group maximum (a host
-                # synchronization) is then not needed.
                 if (
                     self.moe_megakernel_backend is None
                     and self.moe_token_dispatcher_type == "flex"
                     and self.moe_flex_dispatcher_backend == "hybridep"
-                    and not self.moe_hybridep_pad_variable_tokens
-                    and self.pad_packed_seq_alignment not in ("max", self.max_seqlen_per_dp_cp_rank)
+                    and not self.moe_hybridep_pad_uneven_dispatch_inputs
                 ):
                     raise ValueError(
                         "sequence_packing with HybridEP requires "
-                        "moe_hybridep_pad_variable_tokens=True because packed token "
-                        "counts can differ across dispatcher ranks, unless "
-                        "pad_packed_seq_alignment ('max' or max_seqlen_per_dp_cp_rank) pads "
-                        "every pack to max_seqlen_per_dp_cp_rank"
+                        "moe_hybridep_pad_uneven_dispatch_inputs=True because packed token "
+                        "counts can differ across dispatcher ranks"
                     )
-
-        if self.cuda_graph_impl != "none" and (
-            self.sequence_packing_scheduler is not None or self.dynamic_context_parallel
-        ):
-            if (
-                self.thd_max_packed_sequences is None
-                and self.cuda_graph_thd_max_packed_sequences is None
-            ):
-                raise ValueError("THD CUDA Graph requires --thd-max-packed-sequences to be set.")
-            assert (
-                self.pad_packed_seq_alignment is not None
-            ), "THD CUDA Graph requires --pad-packed-seq-alignment to be set."
-            assert (
-                self.pad_packed_seq_alignment == "max"
-                or self.pad_packed_seq_alignment == self.max_seqlen_per_dp_cp_rank
-            ), (
-                "THD CUDA Graph requires --pad-packed-seq-alignment='max' "
-                "or --pad-packed-seq-alignment equal to max_seqlen_per_dp_cp_rank "
-                f"({self.max_seqlen_per_dp_cp_rank}), got {self.pad_packed_seq_alignment}."
-            )
-
-        # 'extend_last' THD tail padding with context parallelism requires the
-        # global metadata to be extended before CP slicing, which only the
-        # sequence-packing scheduler path performs. Restrict this combination.
-        if (
-            self.sequence_packing_scheduler is None
-            and self.pad_packed_seq_alignment is not None
-            and (self.thd_tail_padding_policy or 'append_dummy_seq') == 'extend_last'
-            and (self.context_parallel_size > 1 or self.dynamic_context_parallel)
-        ):
-            raise ValueError(
-                "thd_tail_padding_policy='extend_last' with context parallelism is only "
-                "supported together with a sequence_packing_scheduler. Either enable a "
-                "sequence_packing_scheduler, or use thd_tail_padding_policy='append_dummy_seq'."
-            )
-
-        if self.sequence_packing_scheduler is not None:
-            # Check TE version.
-            if not HAVE_PACKAGING:
-                raise ImportError(
-                    "packaging is not installed. Please install it with `pip install packaging`."
-                )
-            # TODO: remove this after we fix the convergence issue with TE < 2.9.
-            if not (
-                is_te_min_version("2.9.0") or get_te_version() == PkgVersion("2.9.0.dev0+5b3092a")
-            ):
-                raise ValueError(
-                    "SFT sequence packing requires Transformer Engine >= 2.9.0 "
-                    f"but got {get_te_version()} (TE < 2.9.0 may have convergence issues)."
-                )
-
-            # Needed for passing variable sequences between pp stages.
-            self.variable_seq_lengths = True
-
-            if self.num_moe_experts is not None:
-                assert self.moe_token_dispatcher_type in ("alltoall", "flex"), (
-                    f"sequence_packing only supports moe_token_dispatcher_type in "
-                    f"('alltoall', 'flex'), got '{self.moe_token_dispatcher_type}'"
-                )
-
-            supported_schedulers = ['dp_balanced', 'default_dynamic_cp']
-            if (
-                self.sequence_packing_scheduler is not None
-                and self.sequence_packing_scheduler not in supported_schedulers
-            ):
-                raise ValueError(
-                    f"Unsupported scheduler: {self.sequence_packing_scheduler}. "
-                    f"Available schedulers: {supported_schedulers}"
-                )
 
 
 @dataclass
-@experimental_api
 class MLATransformerConfig(TransformerConfig):
     """Configuration object for megatron-core Multi-Latent Attention (MLA) transformers.
 
@@ -7058,12 +5911,6 @@ class MLATransformerConfig(TransformerConfig):
     mscale_all_dim: float = 0.0
     """Mscale all dimensions for YaRN RoPE in Multi-Latent Attention, used by yarn."""
 
-    o_groups: Optional[int] = None
-    """Deprecated alias for output_projection_groups."""
-
-    o_lora_rank: Optional[int] = None
-    """Deprecated alias for output_projection_lora_rank."""
-
     output_projection_groups: int = 8
     """Number of groups for the grouped low-rank output projection (wo_a)."""
 
@@ -7088,10 +5935,10 @@ class MLATransformerConfig(TransformerConfig):
         if (
             self.multi_latent_attention
             and self.apply_rope_fusion
-            and self.rope_type not in ("rope", "yarn")
+            and self.rope_type != "yarn"
             and self.experimental_attention_variant != "dsv4_hybrid"
         ):
-            raise ValueError("apply_rope_fusion for MLA requires standard or YARN RoPE.")
+            raise ValueError("apply_rope_fusion for MLA only works with YARN RoPE.")
 
         if self.use_fused_mla_q_uproj and (
             self.fp8 is None
@@ -7122,11 +5969,8 @@ class MLATransformerConfig(TransformerConfig):
                 "dropout."
             )
 
-        if self.attention_output_gate and self.mla_down_proj_fusion:
-            raise ValueError(
-                "MLA output gating does not support fused down projections; "
-                "disable mla_down_proj_fusion to use the unfused path."
-            )
+        if self.attention_output_gate:
+            raise NotImplementedError("Output gate is not supported for MLA yet.")
 
         # DSv4 hybrid: derive qk_head_dim and kv_lora_rank from v_head_dim and qk_pos_emb_head_dim.
         if self.experimental_attention_variant == "dsv4_hybrid":

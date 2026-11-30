@@ -1,8 +1,7 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from __future__ import annotations
 
-import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional, Protocol
@@ -32,11 +31,7 @@ from megatron.core.transformer.moe.moe_layer_mixins import (
     TEPartialCaptureMoEMixin,
     maybe_skip_or_early_return_by_te_cuda_graph,
 )
-from megatron.core.transformer.moe.moe_logging import get_moe_overload_factor_tracker
-from megatron.core.transformer.moe.moe_utils import (
-    get_default_pg_collection,
-    record_dispatch_token_counts,
-)
+from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
@@ -57,7 +52,13 @@ from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualEx
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.typed_torch import apply_module, not_none
-from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import (
+    ensure_params_ready,
+    internal_api,
+    nvtx_decorator,
+    nvtx_range_pop,
+    nvtx_range_push,
+)
 
 try:
     import flashinfer  # pylint: disable=unused-import
@@ -83,13 +84,9 @@ except ImportError:
     HAVE_TRITON = False
 
 if HAVE_TE:
-    from megatron.core.extensions.transformer_engine import (
-        TELinear,
-        TENorm,
-        TERMSNormDuplicatedLinear,
-    )
+    from megatron.core.extensions.transformer_engine import TELinear, TENorm
 else:
-    TELinear, TENorm, TERMSNormDuplicatedLinear = None, None, None
+    TELinear, TENorm = None, None
 
 
 class ExpertsInterface(Protocol):
@@ -185,7 +182,6 @@ class RouterBuilder(Protocol):
         config: TransformerConfig,
         pg_collection: ProcessGroupCollection | None,
         is_mtp_layer: bool = False,
-        layer_number: int | None = None,
         hash_moe_layer_threshold: int | None = None,
     ) -> RouterInterface: ...
 
@@ -301,8 +297,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     ):
         """
         Args:
-            hash_moe_layer_threshold (int, optional): Explicit layer-number threshold for
-                selecting hash-routed MoE layers.
             name (str | None): module instance name passed top-down from its paranet module
         """
         self.submodules = not_none(submodules)
@@ -328,7 +322,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         )
 
         self.tp_group = pg_collection.tp
-        self.tp_ep_group = pg_collection.tp_ep
 
         # Initialize router.
         self.router = self.submodules.router(
@@ -345,11 +338,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         if self.config.moe_latent_size:
             assert HAVE_TE, "TransformerEngine is required for MoE latent projections."
             if self.config.transformer_impl == "inference_optimized":
-                if self.config.moe_latent_up_projection_rmsnorm:
-                    raise NotImplementedError(
-                        "The inference-optimized latent projection does not support "
-                        "RMSNorm followed by Linear."
-                    )
                 from megatron.core.tensor_parallel.inference_layers import InferenceLinear
 
                 linear_cls = InferenceLinear
@@ -360,15 +348,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 if "moe_latent_proj" in self.config.gtp_remat_opt_in_modules
                 else None
             )
-            if (
-                self.config.moe_latent_up_projection_rmsnorm
-                and gtp_remat_group is not None
-                and gtp_remat_group.size() > 1
-            ):
-                raise ValueError(
-                    "GTP rematerialization of latent projections does not yet support "
-                    "moe_latent_up_projection_rmsnorm."
-                )
             linear_gtp_kwargs = {}
             if linear_cls is TELinear:
                 linear_gtp_kwargs = {
@@ -394,20 +373,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     hidden_size=self.config.moe_latent_size,
                     eps=self.config.layernorm_epsilon,
                 )
-            fc2_linear_cls = (
-                TERMSNormDuplicatedLinear
-                if self.config.moe_latent_up_projection_rmsnorm
-                else linear_cls
-            )
-            fc2_extra_kwargs = (
-                {"tp_group": pg_collection.tp}
-                if fc2_linear_cls is TERMSNormDuplicatedLinear
-                else linear_gtp_kwargs
-            )
-            # TODO: When TERMSNormDuplicatedLinear accepts `gtp_remat_group`, carry it into this
-            # wrapper together with its owning TP group; TE tensor-parallel execution remains
-            # local with `tp_size=1`.
-            self.fc2_latent_proj = fc2_linear_cls(
+            self.fc2_latent_proj = linear_cls(
                 self.config.moe_latent_size,
                 self.config.hidden_size,
                 parallel_mode="duplicated",
@@ -418,7 +384,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 skip_weight_param_allocation=False,
                 is_expert=False,
                 name=(name + ".fc2_latent_proj") if name is not None else None,
-                **fc2_extra_kwargs,
+                **linear_gtp_kwargs,
             )
             if linear_cls is TELinear:
                 # The duplicated operation has no TP execution group. TELinear uses
@@ -550,11 +516,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         self.fwd_execution_map = ["route", "expert_compute", "postprocess"]
 
-        if self.config.log_moe_overload_factor:
-            get_moe_overload_factor_tracker().set_process_groups(
-                tp_ep_group=self.tp_ep_group, expt_dp_group=pg_collection.expt_dp
-            )
-
         # Setup events and streams for delayed wgrad computation.
         self.setup_delayed_wgrad_for_dispatch_backward_overlap()
 
@@ -621,23 +582,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             self._delayed_wgrad_event = torch.cuda.Event()
             self._delayed_wgrad_stream = torch.cuda.Stream(device="cuda")
 
-    def _align_batch_first_to_sequence_parallel(self, value, hidden_states):
-        """Align batch-first token metadata with the local sequence-parallel activations."""
-        if (
-            value is not None
-            and self.config.sequence_parallel
-            and value.shape[1] != hidden_states.shape[0]
-        ):
-            value = (
-                tensor_parallel.scatter_to_sequence_parallel_region(
-                    value.transpose(0, 1).contiguous(), group=self.tp_group
-                )
-                .transpose(0, 1)
-                .contiguous()
-            )
-        return value
-
     @maybe_skip_or_early_return_by_te_cuda_graph("route")
+    @nvtx_decorator(message="MoE::route")
     def route(
         self,
         hidden_states: torch.Tensor,
@@ -653,8 +599,19 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         routing consumes it sequence-first to align with ``hidden_states``. With routing replay,
         ``replay_topk_idx`` ([num_tokens, topk]) replaces the micro-batch's indices for this call.
         """
-        padding_mask = self._align_batch_first_to_sequence_parallel(padding_mask, hidden_states)
-        input_ids = self._align_batch_first_to_sequence_parallel(input_ids, hidden_states)
+        if self.config.moe_megakernel_backend is not None and self.config.sequence_parallel:
+            # MOK consumes local SP tokens directly. Batch-first routing metadata
+            # may still describe the full sequence, so shard it with the owning TP group.
+            def align_metadata(value):
+                if value is not None and value.shape[1] != hidden_states.shape[0]:
+                    value = tensor_parallel.scatter_to_sequence_parallel_region(
+                        value.transpose(0, 1).contiguous(), group=self.tp_group
+                    )
+                    value = value.transpose(0, 1).contiguous()
+                return value
+
+            padding_mask = align_metadata(padding_mask)
+            input_ids = align_metadata(input_ids)
         if padding_mask is not None:
             padding_mask = padding_mask.transpose(0, 1).bool()
         if self.config.moe_megakernel_backend is None:
@@ -683,9 +640,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         This method preprocesses the hidden states and routing probabilities for the token
         dispatcher. The optional padding mask is the batch-first mask given to ``route``; it is
-        aligned with the local sequence-parallel activations before the dispatcher decides
-        whether its backend excludes padded rows. ``packed_seq_params`` tells the dispatcher
-        whether the input is packed (THD).
+        passed through untouched and the dispatcher decides whether its backend excludes padded
+        rows. ``packed_seq_params`` tells the dispatcher whether the input is packed (THD).
         """
         # Latent-MoE + NVLS-inference shared-expert overlap: launch the shared
         # expert on its side stream BEFORE fc1_latent_proj so it sees the full
@@ -717,11 +673,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             hidden_states, _ = self.fc1_latent_proj(hidden_states)
         if self.config.moe_megakernel_backend is None:
             if isinstance(self.token_dispatcher, MoEFlexTokenDispatcher):
-                # Only flex takes the mask (dropless HybridEP and NCCL EP exclude
+                # Only the flex dispatcher takes the mask (dropless HybridEP and NCCL EP exclude
                 # padded rows) and the packed-sequence metadata.
-                padding_mask = self._align_batch_first_to_sequence_parallel(
-                    padding_mask, hidden_states
-                )
                 hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
                     hidden_states,
                     routing_map,
@@ -735,16 +688,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
         return hidden_states, probs
 
-    @staticmethod
-    def _num_token_rows_from_moe_hidden_states(hidden_states: torch.Tensor) -> int:
-        """Product of all dims except the hidden/last (same as view(-1, H) row count)."""
-        if hidden_states.dim() < 2:
-            raise ValueError(
-                "MoE hidden_states must be at least 2D [..., hidden_size], "
-                f"got shape {tuple(hidden_states.shape)}"
-            )
-        return int(math.prod(hidden_states.shape[:-1]))
-
     def dispatch(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         """Dispatches tokens to assigned expert ranks via communication.
 
@@ -753,19 +696,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         experts.
         """
         if self.config.overlap_dispatch_backward_with_experts_wgrad:
-            wgrad = _DelayedExpertWgrad(self)
-            hidden_states = _RegisterDelayedWgradForExperts.apply(wgrad, hidden_states)
-            # Flex creates the shared/routed fork inside token_dispatch for every backend.
-            # All-to-all forks in dispatch_preprocess, before the wgrad node above.
-            if self.shared_expert_overlap and isinstance(
-                self.token_dispatcher, MoEFlexTokenDispatcher
-            ):
-                return self.token_dispatcher.token_dispatch(
-                    hidden_states, probs, dispatch_backward_callback=wgrad.launch
-                )
+            hidden_states = _RegisterDelayedWgradForExperts.apply(self, hidden_states)
         return self.token_dispatcher.token_dispatch(hidden_states, probs)
 
     @maybe_skip_or_early_return_by_te_cuda_graph("shared_experts_compute")
+    @nvtx_decorator(message="MoE::shared_experts_compute")
     def shared_experts_compute(self, hidden_states: torch.Tensor):
         """Computes the output of the shared experts.
 
@@ -784,40 +719,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         return shared_expert_output
 
-    def _maybe_record_overload_factor(
-        self, dispatched_input: torch.Tensor, tokens_per_expert: torch.Tensor
-    ) -> torch.Tensor:
-        """Wrap dispatched_input with overload logging when log_moe_overload_factor is set.
-
-        Uses _overload_log_num_local_tokens captured from forward hidden_states and
-        applies AllGather fair-share scaling so report()'s SUM over TP×EP matches one
-        global balanced count when the map is replicated on every rank.
-
-        Recording is skipped when not in training mode (e.g. Megatron validation uses
-        model.eval()) so eval forwards do not pollute train-only overload stats.
-        """
-        if not self.config.log_moe_overload_factor or not self.training:
-            return dispatched_input
-        num_local_tokens = getattr(self, "_overload_log_num_local_tokens", None)
-        if num_local_tokens is None:
-            return dispatched_input
-        tp_ep_world_size = float(self.tp_ep_group.size())
-        local_balanced_count = float(num_local_tokens) * float(self.config.moe_router_topk)
-        token_dispatcher = self.token_dispatcher
-        if isinstance(token_dispatcher, MoEAllGatherTokenDispatcher) and (
-            token_dispatcher.tp_size > 1 or token_dispatcher.ep_size > 1
-        ):
-            local_balanced_count = local_balanced_count / tp_ep_world_size
-        local_balanced = torch.empty((), device=dispatched_input.device, dtype=torch.float32)
-        local_balanced.fill_(local_balanced_count)
-        return record_dispatch_token_counts(
-            tensor=dispatched_input,
-            tokens_per_expert=tokens_per_expert,
-            local_balanced_token_count=local_balanced,
-            layer_number=self.layer_number,
-        )
-
     @internal_api
+    @nvtx_decorator(message="MoE::routed_experts_compute")
     def routed_experts_compute(self, hidden_states: torch.Tensor, probs: torch.Tensor):
         """Computes the output of the routed experts on the dispatched tokens.
 
@@ -829,16 +732,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             hidden_states = _RecordExpertDgradCompletion.apply(
                 self._delayed_wgrad_event, hidden_states
             )
-
         dispatched_input, tokens_per_expert, permuted_probs = (
             self.token_dispatcher.dispatch_postprocess(hidden_states, probs)
         )
-        dispatched_input = self._maybe_record_overload_factor(dispatched_input, tokens_per_expert)
-        if (
-            hasattr(self, "_inference_token_dispatcher")
-            and getattr(self, "is_inference_cuda_graphed_iteration", True)
-            and InferenceMode.is_active()
-        ):
+        if hasattr(self, "_inference_token_dispatcher") and InferenceMode.is_active():
             routing_map = self.token_dispatcher.routing_map
             expert_output, mlp_bias = apply_module(self.experts)(
                 dispatched_input, tokens_per_expert, permuted_probs, routing_map=routing_map
@@ -907,6 +804,35 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
 
+    def _megakernel_capture_outputs(
+        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> list[torch.Tensor]:
+        """CUDA-graph outputs of the ``moe_router`` scope for a megakernel MoE layer.
+
+        Returns ``[hidden_states, router_weights, top_experts]``. Backends that expose
+        ``compact_routes`` (MOK) convert the dense route set inside the graph, so replay
+        resumes directly at the megakernel; the conversion has static shapes ([tokens, topk])
+        and no host synchronization. There is no shared-expert output: the shared expert is
+        fused into the megakernel. On replay _te_cuda_graph_resume stores these three tensors in
+        ``te_cuda_graph_tensor_store`` as (hidden_states, probs, routing_map).
+        """
+        if not self.megakernel_fuses_shared_expert:
+            # A natively run shared expert (and the latent projection in front of the routed
+            # experts) would have to be captured or resumed as well; only the fused form is.
+            raise RuntimeError(
+                "moe_router CUDA-graph capture of a megakernel MoE layer requires the megakernel "
+                "to fuse the shared expert (shared_expert_mode 'fused', no TP > 1, no latent MoE)"
+            )
+        compact = getattr(self.megakernel_experts, "compact_routes", None)
+        if compact is None:
+            raise RuntimeError(
+                "moe_router CUDA-graph capture of a megakernel MoE layer requires a backend "
+                "that implements compact_routes()"
+            )
+        num_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        router_weights, top_experts = compact(num_tokens, probs, routing_map)
+        return [hidden_states, router_weights, top_experts]
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -953,16 +879,37 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
 
             def megakernel_forward(hidden_states, padding_mask):
+                # The megakernel reads the routed and shared experts' weights without calling
+                # those modules, whose forward pre-hooks would publish an overlapped all-gather.
+                ensure_params_ready(self.parameters())
+                # The store exists only under per-layer Transformer Engine CUDA graphs.
+                store = getattr(self, "te_cuda_graph_tensor_store", None)
+                if store is not None and not store.is_empty():
+                    # Replay of a ``moe_router`` partial CUDA graph: the graph ran the router
+                    # and the route compaction, and _te_cuda_graph_resume placed its outputs
+                    # in the store (see _megakernel_capture_outputs). Only the megakernel
+                    # itself runs eagerly.
+                    return apply_module(self.megakernel_experts)(
+                        hidden_states, store.probs, store.routing_map, routes_are_compact=True
+                    )
                 shared_output = None
                 if not self.megakernel_fuses_shared_expert:
                     shared_output = self.shared_experts_compute(hidden_states)
-                probs, routing_map = self.route(
-                    hidden_states,
-                    padding_mask,
-                    input_ids,
-                    packed_seq_params=packed_seq_params,
-                    replay_topk_idx=replay_topk_idx,
-                )
+                try:
+                    probs, routing_map = self.route(
+                        hidden_states,
+                        padding_mask,
+                        input_ids,
+                        packed_seq_params=packed_seq_params,
+                        replay_topk_idx=replay_topk_idx,
+                    )
+                except TEMoECudaGraphPartialCaptureSignal as signal:
+                    # ``moe_router`` capture: end the graph after the router and the
+                    # static-shape route compaction. The megakernel (dispatch, experts,
+                    # combine) has data-dependent work and stays outside the graph.
+                    return self._megakernel_capture_outputs(
+                        hidden_states, signal.kwargs['probs'], signal.kwargs['routing_map']
+                    )
                 if self.megakernel_fuses_shared_expert:
                     return apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
                 hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
@@ -975,6 +922,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
             else:
                 output = megakernel_forward(hidden_states, padding_mask)
+            if isinstance(output, list):
+                # CUDA-graph capture outputs of the moe_router scope (see above).
+                return output
             return output, None
 
         # MoE forward: route -> dispatch -> compute -> combine
@@ -987,10 +937,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     layer_input = hidden_states
                     if not self.run_shared_experts_after_router:
                         shared_expert_output = self.shared_experts_compute(layer_input)
-                    if self.config.log_moe_overload_factor and self.training:
-                        self._overload_log_num_local_tokens = (
-                            self._num_token_rows_from_moe_hidden_states(layer_input)
-                        )
 
                     probs, routing_map = self.route(
                         layer_input,
@@ -1101,8 +1047,8 @@ class _RecordExpertDgradCompletion(torch.autograd.Function):
 
     Placed in the forward graph just before the expert computation so that during
     the backward pass, when the expert dgrad completes, we record an event. The
-    deferred wgrad stream waits on this event before launching weight-gradient
-    computation, independently of dispatch backward completion.
+    subsequent ``_RegisterDelayedWgradForExperts`` waits on this event before
+    launching the delayed wgrad computation on a separate CUDA stream.
     """
 
     @staticmethod
@@ -1119,56 +1065,42 @@ class _RecordExpertDgradCompletion(torch.autograd.Function):
         return (None,) + grad_outputs
 
 
-class _DelayedExpertWgrad:
-    """Per-forward launch and completion state for deferred expert weight gradients."""
-
-    def __init__(self, module: MoELayer):
-        self.module = module
-        self.completion = torch.cuda.Event()
-        self.launched = False
-
-    def launch(self):
-        """Submit wgrad after expert dgrad, without waiting for dispatch communication."""
-        if self.launched:
-            return
-        module = self.module
-        wgrad_stream = module._delayed_wgrad_stream
-        wgrad_stream.wait_event(module._delayed_wgrad_event)
-        with torch.cuda.stream(wgrad_stream):
-            nvtx_range_push("delayed_expert_wgrad")
-            module.backward_dw(routed_experts=True, shared_experts=False)
-            nvtx_range_pop("delayed_expert_wgrad")
-            self.completion.record(wgrad_stream)
-        self.launched = True
-
-    def finish(self):
-        """Join wgrad and run deferred gradient hooks at the original graph boundary."""
-        # Dispatchers without an earlier launch retain the original scheduling.
-        self.launch()
-        torch.cuda.current_stream().wait_event(self.completion)
-        for param in self.module.parameters():
-            if getattr(param, "post_wgrad_grad_acc_hook", None) is not None:
-                param.post_wgrad_grad_acc_hook()
-        self.module = None
-
-
 class _RegisterDelayedWgradForExperts(torch.autograd.Function):
-    """Join expert wgrad at the original dispatch boundary.
+    """Autograd function that orchestrates delayed wgrad computation for MoE experts.
 
-    Keep completion and deferred gradient hooks here even when the dispatcher
-    launches wgrad earlier on its routed branch. With Flex shared overlap, this
-    boundary follows the shared/routed input-gradient merge in backward.
+    Placed in the forward graph at the dispatch boundary. During the backward pass,
+    this function:
+      1. Records an event on the current (backward) stream to signal the dgrad is done.
+      2. Executes the delayed wgrad computation on a dedicated CUDA stream.
+      3. Waits for the wgrad computation to complete.
+      4. Invokes the registered gradient processing callback (e.g., FSDP reduce-scatter).
     """
 
     @staticmethod
-    def forward(ctx, wgrad: _DelayedExpertWgrad, *inputs):
-        """Store the state for this forward and pass through inputs unchanged."""
-        ctx.wgrad = wgrad
+    def forward(ctx, module: MoELayer, *inputs):
+        """Forward pass that stores the MoE module and passes through inputs unchanged."""
+        ctx.module = module
         return inputs[0] if len(inputs) == 1 else inputs
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        """Wait for this forward's wgrad before processing its gradients."""
-        ctx.wgrad.finish()
-        ctx.wgrad = None
+        """Backward pass that executes delayed wgrad computation on a separate stream."""
+        module = ctx.module
+        event = module._delayed_wgrad_event
+        wgrad_stream = module._delayed_wgrad_stream
+
+        wgrad_stream.wait_event(event)
+        with torch.cuda.stream(wgrad_stream):
+            nvtx_range_push("delayed_expert_wgrad")
+            module.backward_dw(routed_experts=True, shared_experts=False)
+            nvtx_range_pop("delayed_expert_wgrad")
+            event.record(wgrad_stream)
+
+        torch.cuda.current_stream().wait_event(event)
+
+        for param in module.parameters():
+            if getattr(param, "post_wgrad_grad_acc_hook", None) is not None:
+                param.post_wgrad_grad_acc_hook()
+
+        ctx.module = None
         return (None,) + grad_outputs

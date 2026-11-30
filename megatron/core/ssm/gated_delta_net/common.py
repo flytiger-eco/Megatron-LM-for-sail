@@ -5,6 +5,11 @@
 # This source code is licensed under the Apache license found in the
 # LICENSE file in the root directory of this source tree.
 
+# pylint: disable=unused-import
+
+import copy
+import logging
+import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -29,6 +34,7 @@ from megatron.core.ssm.mamba_context_parallel import (
 from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -37,7 +43,7 @@ from megatron.core.transformer.utils import (
     make_sharded_tensors_for_checkpoint,
     sharded_state_dict_default,
 )
-from megatron.core.utils import nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import get_pg_size, nvtx_range_pop, nvtx_range_push
 
 try:
     from fla.modules.convolution import causal_conv1d
@@ -60,25 +66,117 @@ try:
 except ImportError:
     build_cp_context = None
 
-__all__ = [
-    "HAVE_FLA",
-    "GatedDeltaNetSubmodules",
-    "_GDNBase",
-    "_build_head_perm_for_split_sections",
-    "_build_thd_cp_a2a_perm",
-    "_build_with_kda_fp8_disabled",
-    "_kda_fp8_disabled",
-    "_split_tensor_factory",
-    "a2a_cp_to_hp",
-    "a2a_hp_to_cp",
-    "build_cp_context",
-    "causal_conv1d",
-    "chunk_gated_delta_rule",
-    "get_parameter_local_cp",
-    "l2norm",
-    "tensor_a2a_cp2hp",
-    "tensor_a2a_hp2cp",
-]
+try:
+    from fla.utils import FLA_DISABLE_TENSOR_CACHE
+except ImportError:
+    # Guarded separately from the block above: an fla build without this symbol is
+    # still a usable fla, and folding the import into that try would downgrade it to
+    # "FLA is not installed". Assume the cache is disabled so we never block a capture
+    # we cannot actually verify - but say so, because that assumption is exactly what
+    # _GDNBase._check_fla_tensor_cache_disabled exists to avoid making silently.
+    FLA_DISABLE_TENSOR_CACHE = True
+    warnings.warn(
+        "fla.utils.FLA_DISABLE_TENSOR_CACHE not found; GDN cannot verify that fla's "
+        "tensor cache is disabled before capturing THD CUDA graphs. Set "
+        "FLA_DISABLE_TENSOR_CACHE=1 manually if you intend to capture.",
+        stacklevel=2,
+    )
+
+# Chunk size fla's varlen kernels decompose sequences with. Must track both
+# ``fla.ops.gated_delta_rule.chunk_gated_delta_rule``'s ``chunk_size`` default and
+# ``fla.modules.conv``'s ``BT`` default; the chunk_indices tables we build below are
+# consumed by both.
+_FLA_CHUNK_SIZE = 64
+
+# Instance attribute (deliberately not a dataclass field) under which a layer stack hands
+# GDN layers the varlen chunk metadata it built for the current forward pass; see
+# ``_GDNBase.attach_shared_packed_seq_metadata``.
+_SHARED_CHUNK_METADATA_ATTR = "_gdn_shared_chunk_metadata"
+
+
+@dataclass(frozen=True)
+class GDNSharedChunkMetadata:
+    """Varlen chunk metadata built once per forward pass and shared by GDN layers.
+
+    Attributes:
+        cu_seqlens: The tensor object the table was built from. A consumer only uses the
+            table when it is about to run on this very tensor.
+        chunk_indices: ``_GDNBase._fixed_shape_chunk_indices(cu_seqlens)``.
+    """
+
+    cu_seqlens: torch.Tensor
+    chunk_indices: torch.Tensor
+
+
+def get_shared_chunk_metadata(
+    packed_seq_params: Optional[PackedSeqParams],
+) -> Optional[GDNSharedChunkMetadata]:
+    """Return the chunk metadata a layer stack attached to ``packed_seq_params``, if any."""
+    return getattr(packed_seq_params, _SHARED_CHUNK_METADATA_ATTR, None)
+
+
+@lru_cache(maxsize=1)
+def _get_cudnn_gated_delta_rule():
+    """Enable and return cuDNN Frontend's FLA-compatible GDR implementation.
+
+    ``cudnn.fla.accelerate_fla`` patches FLA's public GDR entry point while preserving
+    its signature and fallback behavior. Resolve it lazily so importing Megatron does
+    not require cudnn-frontend unless this backend is selected.
+    """
+    try:
+        import cudnn.fla as cudnn_fla
+        from fla.ops import gated_delta_rule as fla_gated_delta_rule
+
+        cudnn_fla.accelerate_fla(verbose=False, targets="gdn")
+    except (AttributeError, ImportError) as error:
+        raise ImportError(
+            "gdn_kernel_backend='cudnn' requires a cuDNN Frontend build with "
+            "cudnn.fla GDN support."
+        ) from error
+
+    return fla_gated_delta_rule.chunk_gated_delta_rule
+
+
+def resolve_gdn_kernel_backend(config) -> str:
+    """Return the GDR kernel backend a GDN layer actually runs for ``config``.
+
+    This is ``config.gdn_kernel_backend`` except where the configured backend cannot serve the
+    layer and a supported one exists. The internal CuTe DSL backend builds its
+    packed chunk metadata on the host from the *values* of ``cu_seqlens`` and caches it by
+    tensor version, so it can be neither captured into nor replayed from a CUDA graph with
+    static packed (THD) inputs. Those layers fall back to fla, the same per-shape fallback
+    ``MCORE_GDN_INTERNAL_BACKEND=auto`` applies inside the backend, and say so once.
+    """
+    backend = config.gdn_kernel_backend
+    if backend != "internal":
+        return backend
+    is_thd = (
+        config.sequence_packing_scheduler is not None
+        or config.dynamic_context_parallel
+        or getattr(config, "cuda_graph_thd_max_packed_sequences", None) is not None
+    )
+    captures_attention = config.cuda_graph_impl == "full_iteration" or (
+        config.cuda_graph_impl in ("local", "transformer_engine")
+        and (not config.cuda_graph_modules or CudaGraphModule.attn in config.cuda_graph_modules)
+    )
+    if is_thd and captures_attention:
+        _warn_internal_gdr_thd_cuda_graph_fallback()
+        return "fla"
+    return backend
+
+
+@lru_cache(maxsize=1)
+def _warn_internal_gdr_thd_cuda_graph_fallback() -> None:
+    warnings.warn(
+        "gdn_kernel_backend='internal' cannot be captured into a CUDA graph with packed (THD) "
+        "inputs; GatedDeltaNet layers in captured attention use the fla backend instead. Pass "
+        "--gdn-kernel-backend fla to make this explicit, or drop attn from "
+        "--cuda-graph-modules to keep the internal backend.",
+        stacklevel=3,
+    )
+
+
+logger = logging.getLogger(__name__)
 
 
 class _TorchL2Norm(torch.autograd.Function):
@@ -130,7 +228,9 @@ def _build_with_kda_fp8_disabled(fp8_config, module_spec, *args, **kwargs):
 
 @dataclass
 class GatedDeltaNetSubmodules:
-    """Module specs shared by GDN-family layers."""
+    """
+    Contains the module specs for the input linear, output norm, and output linear layers.
+    """
 
     in_proj: Union[ModuleSpec, type] = IdentityOp
     out_norm: Union[ModuleSpec, type] = IdentityOp
@@ -161,19 +261,38 @@ class GatedDeltaRuleInterface(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor | None]: ...
 
 
-class _GDNBase(MegatronModule, TwoStageAttentionLayer):
-    """Shared implementation for the GDN-family layers.
+def resolve_output_gate_activation(config, act_fn):
+    """Activation of the GDN output gate.
 
-    Provides the projection, Q/K/V causal convolution, gated delta-rule parameters,
-    context-parallel layout handling, gated output normalization, output projection,
-    and sharded-checkpoint plumbing shared by head-wise GatedDeltaNet and channel-wise
-    Kimi Delta Attention.
+    The output gate may use a different activation than the causal conv and the MLP
+    (Qwen3.8-Flash-Next uses sigmoid there while everything else stays on silu).
+    ``config.gdn_output_gate_activation`` selects it: ``None`` keeps the historical behaviour
+    of reusing the model-wide ``act_fn``, ``"silu"`` is the same as the default for a silu
+    model, ``"sigmoid"`` switches the gate alone.
     """
+    choice = getattr(config, "gdn_output_gate_activation", None)
+    if choice is None:
+        return act_fn
+    if choice == "sigmoid":
+        return torch.sigmoid
+    if choice == "silu":
+        return torch.nn.functional.silu
+    raise ValueError(
+        f"Unsupported gdn_output_gate_activation={choice!r}; expected None, 'silu' or 'sigmoid'."
+    )
 
-    supports_strict_runtime_validation = True
+
+class _GDNBase(MegatronModule, TwoStageAttentionLayer):
+    """Common base class for the Gated Delta Net (GDN) family of layers.
+
+    Hosts everything the GDN variants share: the fused input projection, causal
+    convolution on q/k/v, the CP all-to-all plumbing, the kernel-input preparation
+    skeleton, the gated output norm + projection, and sharded checkpointing.
+    """
 
     dt_bias_dim: int
     a_log_dim: int
+    in_proj_qkvg_dim: int
     in_proj_extra_dim: int
     in_proj_dim: int
 
@@ -182,11 +301,9 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
     gated_delta_rule: GatedDeltaRuleInterface
 
-    uses_attention_mask: bool = False
-    """GDN occupies the ``self_attention`` slot but is a linear-attention variant: it
-    accepts ``attention_mask`` only for signature compatibility with
-    ``TransformerLayer`` and never reads it, and it has no ``attn_mask_type``. See
-    ``Attention.uses_attention_mask`` for the contract."""
+    # Whether the variant forwards :meth:`_fla_varlen_kwargs` to its kernels and can
+    # therefore use a table shared through :meth:`attach_shared_packed_seq_metadata`.
+    consumes_shared_chunk_metadata: bool = False
 
     @classmethod
     def _estimate_flops(
@@ -223,16 +340,16 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         A_init_range: tuple[float, float] = (1, 16),
         pg_collection: ProcessGroupCollection = None,
         *,
+        is_mtp_layer: bool = False,
         name: str | None = None,
         cp_comm_type: str | None = None,
-        pp_layer_offset: Optional[int] = None,
-        is_mtp_layer: bool = False,
+        pp_layer_offset: int = 0,
     ):
         """
         Args:
             config: The config of the model.
             submodules: Contains the module specs for the input and output linear layers.
-            layer_number: The layer number of this GDN-family layer.
+            layer_number: The layer number of this GDN layer.
             bias: Whether to use bias in the linear layers.
             conv_bias: Whether to use bias in the causal convolution.
             conv_init: The initialization range for the causal convolution weights.
@@ -240,12 +357,13 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             A_init_range: The initialization range for the attention weights.
             pg_collection: The required process groups to use for tensor model parallel and context
                 parallel.
-            name (str | None): Optional module path prefix used for child module names.
+            is_mtp_layer: Accepted for TransformerLayer compatibility and ignored because GDN
+                does not have MTP-specific construction behavior.
+            name (str | None): module instance name passed top-down from its paranet module
             cp_comm_type (Optional[str]): Accepted for TransformerLayer compatibility and
                 ignored; GDN implements context parallelism with its own all-to-alls rather
                 than the attention CP communication schemes.
-            pp_layer_offset (Optional[int]): Pipeline layer offset forwarded by
-                TransformerLayer. Stored for MTP/TransformerLayer API compatibility.
+            pp_layer_offset: Offset of this pipeline stage's first global layer.
             is_mtp_layer (bool): Whether this module is inside an MTP prediction depth.
         """
         if not HAVE_FLA:
@@ -256,10 +374,20 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
 
         super().__init__(config)
 
+        self._check_fla_tensor_cache_disabled(config)
+
+        # Single-entry ``(cu_seqlens, cpu_mirror)`` cache for static
+        # (CUDA-graph-capturable) cu_seqlens buffers - see _cu_seqlens_cpu_mirror.
+        # The source tensor is kept alive by this reference so ``is`` can never
+        # alias a freed tensor that happens to be reallocated at the same address.
+        self._cu_seqlens_cpu_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        # Config-derived constants for _fixed_shape_chunk_indices, materialized lazily
+        # once the device is known: {(nt_max, device): slot_arange}.
+        self._chunk_slot_cache: dict[tuple, torch.Tensor] = {}
+
         # Attributes from arguments
         self.layer_number = layer_number
-        self._pp_layer_offset = pp_layer_offset
-        self.pp_layer_offset = 0 if pp_layer_offset is None else pp_layer_offset
+        self.pp_layer_offset = pp_layer_offset
         self.is_mtp_layer = is_mtp_layer
         self.bias = bias
         self.conv_bias = conv_bias
@@ -267,21 +395,24 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         assert A_init_range[0] >= 0 and A_init_range[1] >= A_init_range[0]
         self.A_init_range = A_init_range
         self.use_qk_l2norm = use_qk_l2norm
-        assert pg_collection is not None, "pg_collection must be provided for a GDN-family layer"
+        assert pg_collection is not None, "pg_collection must be provided for GatedDeltaNet"
         self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
-        # Static/max CP size from model construction. Runtime dynamic CP paths must resolve
-        # the effective group from packed_seq_params instead of using this value.
         self.cp_size = self.pg_collection.cp.size()
+        # Chunkwise CP keeps every TP-local head on each CP rank and shards the sequence
+        # contiguously; headwise CP all-to-alls heads across the CP group instead. Only
+        # variants that implement chunkwise CP may run with it (see _setup_variant_attrs).
+        self.chunkwise_context_parallel = config.linear_cp_mode == "chunkwise" and self.cp_size > 1
+        self.cp_size_headwise = 1 if self.chunkwise_context_parallel else self.cp_size
         self.tp_size = self.pg_collection.tp.size()
         self.sp_size = self.tp_size if config.sequence_parallel else 1
 
         # Attributes from config
         self.config = config
         self.hidden_size = config.hidden_size
-        # GDN-family convolution and output gates use SiLU independently of the FFN activation.
-        self.act_fn = nn.functional.silu
+        self.act_fn = config.activation_func
         self.activation = self.act_fn.__name__
+        self.output_gate_act_fn = resolve_output_gate_activation(config, self.act_fn)
         self.conv_kernel_dim = config.linear_conv_kernel_dim
         self.key_head_dim = config.linear_key_head_dim
         self.value_head_dim = config.linear_value_head_dim
@@ -292,28 +423,12 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         self.qk_dim_local_tp = self.qk_dim // self.tp_size
         self.v_dim_local_tp = self.v_dim // self.tp_size
 
-        # Headwise CP shards heads over the CP group; chunkwise CP keeps heads local.
-        if self.config.linear_cp_mode == "headwise":
-            num_key_heads_per_tp = self.num_key_heads // self.tp_size
-            num_value_heads_per_tp = self.num_value_heads // self.tp_size
-            assert num_key_heads_per_tp % self.cp_size == 0, (
-                f"GDN-family head-parallel CP requires the static (max) cp_size ({self.cp_size}) "
-                f"to evenly divide num_key_heads per TP rank ({num_key_heads_per_tp}); "
-                f"all runtime dynamic cp_size values divide the static one and so will also divide."
-            )
-            assert num_value_heads_per_tp % self.cp_size == 0, (
-                f"GDN-family head-parallel CP requires the static (max) cp_size ({self.cp_size}) "
-                f"to evenly divide num_value_heads per TP rank ({num_value_heads_per_tp}); "
-                f"all runtime dynamic cp_size values divide the static one and so will also divide."
-            )
-
         self.num_v_heads_local_tp = self.num_value_heads // self.tp_size
         self.num_k_heads_local_tp = self.num_key_heads // self.tp_size
 
-        # Chunkwise KDA and dev's chunkwise GDN partition tokens and keep all TP-local
-        # heads, so only headwise variants require divisibility by the selected CP group
-        # size. GDN2 has no chunkwise path and always shards its heads across CP ranks.
-        if config.linear_cp_mode != "chunkwise" or config.experimental_attention_variant == "gdn2":
+        # Chunkwise KDA partitions tokens and keeps all TP-local heads, so only
+        # headwise variants require divisibility by the selected CP group size.
+        if not (isinstance(config, KDALayerConfig) and config.linear_cp_mode == "chunkwise"):
             _validate_dynamic_cp_head_geometry(
                 config,
                 self.pg_collection,
@@ -334,20 +449,18 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         )
         self._setup_variant_attrs()
         for attr in attrs_to_check:
-            assert hasattr(self, attr), f"Attribute {attr} for the GDN-family variant is not set"
-            assert (
-                getattr(self, attr) is not None
-            ), f"Attribute {attr} for the GDN-family variant is not set"
-        # Shared q, k, v, output-gate width; the full input projection width also carries
-        # variant-specific gate features and is resolved through the variant hook (KDA with
-        # separate F-decay / output-gate projections, e.g. two-stage gates, emits QKV only).
-        self.in_proj_qkvg_dim = self.qk_dim * 2 + self.v_dim * 2
-        self.in_proj_dim = self._get_in_proj_dim()
+            assert getattr(self, attr, None) is not None, f"Attribute {attr} for GDN is not set"
+        # Two-stage gates use separate projections; in_proj emits QKV only.
+        if getattr(self, "two_stage_gates", False):
+            self.in_proj_qkvg_dim = self.qk_dim * 2 + self.v_dim
+        else:
+            self.in_proj_qkvg_dim = self.qk_dim * 2 + self.v_dim * 2
+        self.in_proj_dim = self.in_proj_qkvg_dim + self.in_proj_extra_dim
 
         if self.config.fp8 and not _kda_fp8_disabled(self.config):
             fp8_align_size = get_fp8_align_size(self.config.fp8_recipe)
             assert self.in_proj_dim % fp8_align_size == 0, (
-                "For FP8, the innermost dimension of the GDN-family layer "
+                "For FP8, the innermost dimension of the GDN layer "
                 "input projection output tensor must be a multiple of 16."
             )
         self.in_proj = _build_with_kda_fp8_disabled(
@@ -426,6 +539,10 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             self.recompute_norm_out = "gdn_norm_out" in self.config.recompute_modules
             self.recompute_gdn = "gdn" in self.config.recompute_modules
 
+        # FLA chunkwise CP contexts for unpacked (SBHD) inputs, keyed by (global seq_len,
+        # batch). Packed-sequence cu_seqlens vary per batch, so those contexts are not cached.
+        self._chunkwise_cp_context_cache: dict[tuple[int, int], tuple[torch.Tensor, object]] = {}
+
         self.out_proj = _build_with_kda_fp8_disabled(
             self.config,
             submodules.out_proj,
@@ -446,6 +563,19 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         self._chunkwise_cp_context_cache: dict[tuple[int, int], tuple[torch.Tensor, object]] = {}
 
         self.reset_parameters()
+
+    def is_cuda_graph_capturable(self) -> bool:
+        """Whether per-layer CUDA graph capture may take a layer hosting this module.
+
+        Chunkwise context parallelism swaps the packed THD layout with an all-to-all whose
+        route and split sizes are built on the host from cu_seqlens, so it cannot be captured;
+        the layer then runs eagerly while other layers in the capture scope are still graphed.
+        """
+        return not self.chunkwise_context_parallel
+
+    def supports_two_stage_attention(self) -> bool:
+        """Recomputation requires the original atomic forward path."""
+        return not (self.recompute_norm_out or self.recompute_gdn)
 
     def forward_post_core_attn(
         self, norm_out: torch.Tensor
@@ -472,36 +602,14 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     f"divisible by runtime CP size {cp_size}"
                 )
 
-    def supports_two_stage_attention(self) -> bool:
-        """Use the split path only when the variant exposes a compatible static stage."""
-        return (
-            not self.recompute_norm_out
-            and not self.recompute_gdn
-            and not self.config.dynamic_context_parallel
-            and (self.config.linear_cp_mode == "headwise" or self.cp_size == 1)
-            and type(self).forward_pre_attn_and_core_attn
-            is not TwoStageAttentionLayer.forward_pre_attn_and_core_attn
-        )
-
-    def _get_in_proj_dim(self) -> int:
-        """Return the fused input-projection width for this GDN-family variant.
-
-        The shared GDN layout contains Q, K, V, the output gate, and any
-        variant-specific gate features. Variants with separately parameterized
-        projections can override this hook without encoding a negative
-        ``in_proj_extra_dim``.
-        """
-
-        return self.qk_dim * 2 + self.v_dim * 2 + self.in_proj_extra_dim
-
     def _setup_variant_attrs(self):
-        """Set variant projection sections, gate parameter sizes, and kernel callable.
+        """Set variant specifics on the module. Called once from ``__init__``.
 
         Must set:
-        - ``in_proj_extra_dim`` (the in_proj sections beyond q/k/v/z; the default
-          ``_get_in_proj_dim`` implementation derives ``in_proj_dim`` from it)
+        - ``in_proj_dim``
         - ``in_proj_split_names``
         - ``in_proj_split_sections``
+        - ``feat_dim_split``
         - ``dt_bias_dim`` / ``a_log_dim`` (sizes of the gate parameters, which the
           base class creates after the conv1d module to preserve the original
           parameter registration order)
@@ -512,8 +620,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
     def _reset_dt_bias(self):
         """Initialize ``dt_bias``. Called from ``reset_parameters`` under the RNG tracker.
 
-        Defaults to ones; subclasses can override this if their kernel expects a
-        different step-size parametrization.
+        Defaults to ones; variants whose kernel expects a different step-size
+        parametrization override this.
         """
         torch.ones(
             self.dt_bias_dim,
@@ -530,7 +638,9 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                     nn.init.uniform_(self.conv1d.weight, -self.conv_init, self.conv_init)
                 self._reset_dt_bias()
                 A = torch.empty(
-                    self.A_log.shape[0], dtype=self.A_log.dtype, device=self.A_log.device
+                    self.A_log.shape[0],
+                    dtype=self.config.params_dtype,
+                    device=torch.cuda.current_device(),
                 ).uniform_(*self.A_init_range)
                 self.A_log.data.copy_(torch.log(A))
 
@@ -616,7 +726,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         y = self.out_norm(x)
         # Output gate
         gate = gate.reshape(-1, gate.shape[-1])
-        y = y * self.act_fn(gate.float())
+        y = y * self.output_gate_act_fn(gate.float())
         y = y.to(x_dtype)
         return y
 
@@ -644,8 +754,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             ``k``, ``v``, ``g``, plus the variant-specific gates), and the output
             gate (z) tensor under the ``gate`` key, which is not a kernel input.
         """
-        cp_size = self.cp_size if cp_size_headwise is None else cp_size_headwise
-
+        cp_size = self.cp_size_headwise if cp_size_headwise is None else cp_size_headwise
         # Split qkv into query_key and value
         query_key, value = torch.split(
             qkv, [2 * self.qk_dim_local_tp // cp_size, self.v_dim_local_tp // cp_size], dim=-1
@@ -716,15 +825,23 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         total_seq_len,
         name,
         cp_size: int = 1,
-        strict_runtime_validation: bool = True,
+        validate: bool = True,
     ) -> torch.Tensor:
-        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding."""
+        """Resolve cu_seqlens for packed sequence all-to-all, handling alignment padding.
+
+        Args:
+            validate: Whether to run the consistency checks. They read cu_seqlens
+                *values* on the host, so the caller must pass ``False`` while a CUDA
+                graph is being captured. Kept as an explicit argument rather than
+                probing the stream here so the policy lives with the caller and this
+                stays a pure metadata resolver.
+        """
         if cu_seqlens_padded is not None:
             cu_seqlens = cu_seqlens_padded
         else:
             cu_seqlens = cu_seqlens_actual
 
-        if strict_runtime_validation:
+        if validate:
             total_cu = cu_seqlens[-1].cpu().item()
             if total_cu != total_seq_len:
                 raise ValueError(
@@ -736,11 +853,393 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             seq_lengths = cu_seqlens[1:] - cu_seqlens[:-1]
             if (seq_lengths % cp_size != 0).any():
                 raise ValueError(
-                    "All per-sequence lengths in cu_seqlens must be divisible by "
+                    f"All per-sequence lengths in cu_seqlens must be divisible by "
                     f"cp_size={cp_size}, but got lengths: {seq_lengths.tolist()}"
                 )
 
         return cu_seqlens
+
+    def _fla_varlen_kwargs(
+        self,
+        cu_seqlens: Optional[torch.Tensor],
+        cp_context=None,
+        extra_tokens: int = 0,
+        cu_seqlens_unpadded: Optional[torch.Tensor] = None,
+        shared_chunk_metadata: Optional[GDNSharedChunkMetadata] = None,
+    ) -> dict:
+        """Capture-safe varlen metadata to forward to fla's chunked kernels.
+
+        fla's varlen kernels need a ``[NT, 2]`` ``chunk_indices`` table mapping each
+        chunk slot to ``(sequence index, chunk index within that sequence)``. Left to
+        itself fla builds that table on the host from the *contents* of ``cu_seqlens``
+        (``prepare_chunk_indices``), which CUDA graph capture forbids. This returns
+        whichever of fla's two escape hatches applies:
+
+        * ``chunk_indices``: a device-built, fixed-shape table (see
+          :meth:`_fixed_shape_chunk_indices`). This is the capture-safe path.
+        * ``cu_seqlens_cpu``: a cached CPU mirror, which only removes the D2H half of
+          fla's host build. Eager-only fallback, used when the static THD bounds
+          needed to fix the table's shape are not configured.
+
+        The two are mutually exclusive by fla's own contract: ``cu_seqlens_cpu`` is
+        read only when ``chunk_indices is None`` (``fla/ops/gated_delta_rule/chunk.py``
+        and ``fla/modules/conv/triton/ops.py``), so computing the mirror when a static
+        table exists would be dead work that can additionally fail capture.
+
+        Args:
+            cu_seqlens: The cu_seqlens actually passed to the fla call, i.e. after any
+                caller-side padding. ``None`` (SBHD) returns an empty dict.
+            cp_context: The ``FLACPContext`` passed to the same fla call, if any.
+            extra_tokens: Tokens the caller appended to ``cu_seqlens``'s last sequence
+                beyond the configured static buffer size (conv alignment padding).
+            cu_seqlens_unpadded: The tensor ``cu_seqlens`` was derived from, before those
+                ``extra_tokens`` were added. Required whenever ``extra_tokens`` is
+                non-zero. Passing it lets the CPU mirror be taken from the buffer both
+                call sites share, so the padded variant is host-side arithmetic on a cache
+                hit instead of a second D2H sync that evicts the unpadded entry.
+            shared_chunk_metadata: The table a layer stack built for this forward pass
+                (:meth:`attach_shared_packed_seq_metadata`). Used instead of building
+                one when it was derived from this very ``cu_seqlens`` tensor.
+        """
+        assert extra_tokens == 0 or cu_seqlens_unpadded is not None, (
+            "cu_seqlens_unpadded is required when extra_tokens is non-zero, otherwise the "
+            "CPU mirror would double-count the padding."
+        )
+        if cu_seqlens is None:
+            return {}
+
+        # --- CP > 1 is deliberately not handled here. ---------------------------
+        # When a cp_context is supplied, fla overrides cu_seqlens with the *rank-local*
+        # partition (fla/ops/gated_delta_rule/chunk.py: `cu_seqlens = cp_context.cu_seqlens`;
+        # fla/modules/conv/cp/ops.py builds its table from cp_context.cu_seqlens), but it
+        # does *not* override a caller-supplied chunk_indices - it is consumed verbatim.
+        # Any table we build here is derived from the global cu_seqlens and would
+        # therefore describe the wrong tensor. GDN chunkwise CP is out of scope for CUDA
+        # graph capture today, so we simply hand the job back to fla, which derives the
+        # table from the CP-local cu_seqlens correctly (at the cost of a host round trip
+        # that only matters under capture).
+        #
+        # To lift this later: build the table from ``cp_context.cu_seqlens`` and derive
+        # nt_max from the CP-local token count (``max_seqlen_per_dp_cp_rank`` without the
+        # ``context_parallel_size`` factor in :meth:`_fixed_shape_chunk_indices`). The
+        # ``cp_context`` argument exists so that change is local to this method.
+        if cp_context is not None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "GDN: CUDA graph capture is not supported with GDN chunkwise context "
+                    "parallelism. fla ignores a caller-supplied chunk_indices override "
+                    "for the CP-local cu_seqlens, so no capture-safe table can be built."
+                )
+            return {}
+
+        if (
+            shared_chunk_metadata is not None
+            and extra_tokens == 0
+            and shared_chunk_metadata.cu_seqlens is cu_seqlens
+        ):
+            return {"chunk_indices": shared_chunk_metadata.chunk_indices}
+
+        chunk_indices = self._fixed_shape_chunk_indices(cu_seqlens, extra_tokens=extra_tokens)
+        if chunk_indices is not None:
+            return {"chunk_indices": chunk_indices}
+        if cu_seqlens_unpadded is None:
+            return {"cu_seqlens_cpu": self._cu_seqlens_cpu_mirror(cu_seqlens)}
+        return {
+            "cu_seqlens_cpu": self._cu_seqlens_cpu_mirror(
+                cu_seqlens_unpadded, extra_tokens=extra_tokens
+            )
+        }
+
+    def attach_shared_packed_seq_metadata(
+        self, packed_seq_params: Optional[PackedSeqParams], cache: dict
+    ) -> Optional[PackedSeqParams]:
+        """Attach this forward pass's varlen chunk metadata to ``packed_seq_params``.
+
+        The ``chunk_indices`` table of :meth:`_fixed_shape_chunk_indices` depends only on
+        ``cu_seqlens`` and on config constants, so every GDN layer of a stack builds the
+        same one for a microbatch. A layer stack calls this hook right before each layer
+        with a ``cache`` dict that lives for exactly one of its forward passes: the first
+        GDN layer builds the table, the following ones reuse the tensor.
+
+        The table travels on a shallow copy of ``packed_seq_params`` as a plain instance
+        attribute. The caller's object is left alone, because it can outlive the forward
+        pass while its ``cu_seqlens`` buffer is refilled in place for the next microbatch.
+        Anything that rebuilds the dataclass (``dataclasses.replace``, the per-layer CUDA
+        graph input mapping) drops the attribute, and the layer then builds its own table
+        as before.
+
+        Capture safety: the table is only ever read in the forward pass that built it.
+
+        * Eager: nothing is kept across forward passes.
+        * Full-iteration CUDA graph: the build is captured once per microbatch in the
+          stack's forward and every GDN layer of the graph reads that tensor, so a replay
+          recomputes it from the current contents of the static ``cu_seqlens`` buffer.
+        * Per-layer CUDA graphs that capture attention: not shared. Such a graph only
+          takes the ``cu_seqlens`` tensors as inputs and bakes in the address of anything
+          else it reads, so a table built outside of it would be frozen at the capture
+          step's packing. Each graph keeps building its own table.
+        * Chunkwise context parallelism: not shared; fla derives the table from the
+          rank-local ``cu_seqlens`` (see :meth:`_fla_varlen_kwargs`).
+
+        Args:
+            packed_seq_params: The packed-sequence parameters the layer is about to get.
+            cache: Per-forward-pass dict owned by the caller.
+
+        Returns:
+            ``packed_seq_params`` itself when nothing is shared, else a shallow copy
+            carrying the metadata.
+        """
+        if packed_seq_params is None or packed_seq_params.qkv_format != 'thd':
+            return packed_seq_params
+        if not self.consumes_shared_chunk_metadata:
+            return packed_seq_params
+        if self.gdn_backend not in ("fla", "cudnn") or self.chunkwise_context_parallel:
+            return packed_seq_params
+        if self._attention_in_per_layer_cuda_graph(self.config):
+            return packed_seq_params
+        cu_seqlens = (
+            packed_seq_params.cu_seqlens_q_padded
+            if packed_seq_params.cu_seqlens_q_padded is not None
+            else packed_seq_params.cu_seqlens_q
+        )
+        if cu_seqlens is None:
+            return packed_seq_params
+
+        # The cached entry keeps cu_seqlens alive, so its id cannot be reused by another
+        # tensor for as long as the cache lives.
+        key = (_SHARED_CHUNK_METADATA_ATTR, id(cu_seqlens))
+        metadata = cache.get(key)
+        if metadata is None:
+            chunk_indices = self._fixed_shape_chunk_indices(cu_seqlens)
+            if chunk_indices is None:
+                return packed_seq_params
+            metadata = GDNSharedChunkMetadata(cu_seqlens=cu_seqlens, chunk_indices=chunk_indices)
+            cache[key] = metadata
+
+        shared_packed_seq_params = copy.copy(packed_seq_params)
+        setattr(shared_packed_seq_params, _SHARED_CHUNK_METADATA_ATTR, metadata)
+        return shared_packed_seq_params
+
+    @staticmethod
+    def _attention_in_per_layer_cuda_graph(config) -> bool:
+        """Whether a per-layer (``local`` / ``transformer_engine``) graph captures attention."""
+        return config.cuda_graph_impl in ("local", "transformer_engine") and (
+            not config.cuda_graph_modules or CudaGraphModule.attn in config.cuda_graph_modules
+        )
+
+    @staticmethod
+    def _check_fla_tensor_cache_disabled(config) -> None:
+        """Reject CUDA graph capture of GDN while fla's tensor cache is live.
+
+        ``fla.ops.utils.prepare_chunk_offsets`` is ``@tensor_cache``'d on argument
+        identity, and it produces the ``chunk_offsets`` that fla's ``h``/``dh`` writer
+        kernels index with. Static THD packing reuses one ``cu_seqlens`` tensor object
+        across warmup/capture/replay, which is exactly the cache-hit condition: the hit
+        elides those device kernels from the graph and freezes ``chunk_offsets`` at the
+        warmup packing, while the ``chunk_indices`` table supplied by
+        :meth:`_fla_varlen_kwargs` is recomputed from the real packing on every replay.
+        The two then disagree and fla's ``row == chunk_offsets[seq] + intra`` invariant -
+        which the reader kernels rely on to index ``h`` - silently breaks.
+
+        This has to be an error rather than a documentation note: the failure mode is a
+        slowly diverging loss, with no crash and no warning. It is checked at construction
+        rather than at capture time because everything it reads is known before the model
+        is built, and because raising inside a live ``cudaStreamBeginCapture`` region
+        aborts the capture and surfaces as an unrelated downstream error.
+
+        Both predicates mirror ``TransformerConfig.__post_init__``: the THD one guards the
+        sibling ``--cuda-graph-thd-max-packed-sequences`` requirement, and the capture one is its
+        ``cuda_graph_captures_attention``. Reusing them keeps the two checks from drifting.
+        """
+        if FLA_DISABLE_TENSOR_CACHE:
+            return
+
+        # SBHD is unaffected. fla only calls the @tensor_cache'd prepare_chunk_offsets on
+        # the varlen branch (``cu_seqlens is None`` -> ``chunk_offsets = None`` in
+        # fla/ops/common/chunk_delta_h.py), and with cu_seqlens None it never builds a
+        # chunk_indices table for those offsets to desynchronize from. So there is nothing
+        # to freeze, and SBHD capture must keep working without the environment variable.
+        is_thd = (
+            config.sequence_packing_scheduler is not None
+            or config.dynamic_context_parallel
+            # The SFT packed path declares static THD graph inputs this way.
+            or getattr(config, "cuda_graph_thd_max_packed_sequences", None) is not None
+        )
+        if not is_thd:
+            return
+
+        captures_attention = (
+            config.cuda_graph_impl == "full_iteration"
+            or _GDNBase._attention_in_per_layer_cuda_graph(config)
+        )
+        if not captures_attention:
+            return
+
+        raise RuntimeError(
+            "GDN: capturing attention into a THD CUDA graph requires "
+            "FLA_DISABLE_TENSOR_CACHE=1. fla's @tensor_cache on prepare_chunk_offsets would "
+            "freeze chunk_offsets at the warmup packing and silently desynchronize it from "
+            "the chunk_indices recomputed on each replay, diverging the loss with no crash. "
+            "Set the environment variable before starting training, or drop attn from "
+            "--cuda-graph-modules."
+        )
+
+    def _cu_seqlens_cpu_mirror(
+        self, cu_seqlens: torch.Tensor, extra_tokens: int = 0
+    ) -> torch.Tensor:
+        """Return a CPU mirror of ``cu_seqlens``, without syncing during capture.
+
+        Eager-only fallback used by :meth:`_fla_varlen_kwargs` when the static THD
+        bounds are not configured. It removes the D2H half of fla's host-side
+        ``prepare_chunk_indices`` build, but not the H2D copy of the resulting table, so
+        it is *not* sufficient for CUDA graph capture.
+
+        Precondition: never called while capturing. :meth:`_fla_varlen_kwargs` only
+        reaches this fallback when :meth:`_fixed_shape_chunk_indices` returned ``None``,
+        and that raises under capture rather than returning ``None``. The ``.cpu()``
+        below would otherwise be an illegal D2H sync.
+
+        The cache holds a strong reference to the source tensor and compares with ``is``,
+        mirroring the contract of fla's own ``@tensor_cache``. Keying on bare ``id()``
+        would be unsafe: nothing keeps the source alive, so a freed tensor's address can
+        be reused by a new one and return a stale mirror.
+
+        Args:
+            cu_seqlens: Tensor to mirror. Callers pass the *unpadded* buffer so repeated
+                calls within a forward hit the same cache entry.
+            extra_tokens: Tokens the caller appended to the last sequence. Applied to a
+                copy of the cached mirror with host-side arithmetic, so a padded variant
+                costs no extra D2H sync and does not evict the unpadded entry.
+        """
+        cached = self._cu_seqlens_cpu_cache
+        if cached is not None and cached[0] is cu_seqlens:
+            cpu_mirror = cached[1]
+        else:
+            cpu_mirror = cu_seqlens.cpu()
+            self._cu_seqlens_cpu_cache = (cu_seqlens, cpu_mirror)
+        if extra_tokens:
+            cpu_mirror = cpu_mirror.clone()
+            cpu_mirror[-1] += extra_tokens
+        return cpu_mirror
+
+    def _fixed_shape_chunk_indices(
+        self, cu_seqlens: torch.Tensor, extra_tokens: int = 0, chunk_size: int = _FLA_CHUNK_SIZE
+    ) -> Optional[torch.Tensor]:
+        """Device-side, fixed-shape ``chunk_indices`` for fla's varlen kernels.
+
+        fla's chunked varlen kernels need a ``[NT, 2]`` table mapping each chunk slot to
+        ``(sequence index, chunk index within that sequence)``. fla builds it on the host
+        from the *contents* of ``cu_seqlens`` (``prepare_chunk_indices``), which is fatal
+        for CUDA graphs twice over:
+
+        1. the build itself is a host<->device round trip that capture forbids
+           (supplying ``cu_seqlens_cpu`` only removes the D2H half; the result is still
+           H2D-copied back);
+        2. even if it were capture-safe, ``NT`` and the table contents would be frozen at
+           capture time, while the static ``cu_seqlens`` buffer is refilled with a
+           *different* packing on every replay - so the graph would silently compute the
+           wrong chunk decomposition.
+
+        This builds the same table entirely with device ops and at a fixed ``NT_max``
+        upper bound, so the shape (and therefore the Triton grid) is a capture-time
+        constant while the *values* are recomputed by the replayed kernels from whatever
+        ``cu_seqlens`` holds. Note the name: only the *shape* is fixed, not the contents.
+
+        Slots past the real chunk count are pointed at sequence 0 with an intra-chunk
+        index beyond any possible sequence length, so every masked load/store in fla's
+        kernels (all gated on ``o_t < T``) turns them into no-ops. Real rows stay packed
+        contiguously from row 0 in sequence order, preserving fla's
+        ``row == chunk_offsets[seq] + intra`` invariant and keeping the padding rows
+        trailing (which ``chunk_o``'s unmasked ``h``/``dh`` loads rely on to stay in
+        bounds).
+
+        This is only needed for THD/varlen. In SBHD ``cu_seqlens`` is ``None``, fla never
+        builds the table at all, and ``NT`` is ``cdiv(T, BT)`` - a pure function of the
+        static tensor shape - so SBHD capture was always safe. The one exception is SBHD
+        with GDN chunkwise CP, which synthesizes a non-``None`` ``cu_seqlens``; that case
+        is filtered out by the CP guard in :meth:`_fla_varlen_kwargs` before reaching here.
+
+        Args:
+            cu_seqlens: The cu_seqlens the fla call will run on.
+            extra_tokens: Tokens the caller appended beyond the configured static buffer
+                size (conv alignment padding). Folded into the ``NT_max`` bound, since
+                under-sizing it silently drops chunks: ``NT`` is the Triton grid, so
+                surplus chunks are simply never launched.
+            chunk_size: Must match the chunk size the consuming fla kernel uses.
+
+        Returns:
+            The ``[NT_max, 2]`` table, or ``None`` when the static THD bounds are unknown,
+            in which case the caller lets fla build the table itself (eager-only path).
+        """
+        max_num_seqs = getattr(self.config, 'cuda_graph_thd_max_packed_sequences', None)
+        max_seqlen = getattr(self.config, 'max_seqlen_per_dp_cp_rank', None)
+        if max_num_seqs is None or max_seqlen is None:
+            if torch.cuda.is_current_stream_capturing():
+                # TransformerConfig.__post_init__ already refuses this at startup for the
+                # supported launch paths ("THD CUDA Graph requires
+                # --cuda-graph-thd-max-packed-sequences to be set"). This backstop only fires for
+                # callers that capture with cuda_graph_impl="none", e.g. an external or
+                # hand-rolled graph around the module.
+                raise RuntimeError(
+                    "GDN: cannot build a capture-safe chunk_indices table without "
+                    "cuda_graph_thd_max_packed_sequences and max_seqlen_per_dp_cp_rank; see the "
+                    "THD CUDA Graph requirements validated in "
+                    "TransformerConfig.__post_init__."
+                )
+            return None
+
+        # Chunkwise CP never reaches here (see the CP guard in _fla_varlen_kwargs), so
+        # cu_seqlens still spans the full global sequence. Under dynamic CP the runtime
+        # group can be smaller than context_parallel_size, which makes this an
+        # overestimate: NT_max is only an upper bound, so the table stays correct and
+        # merely carries unused trailing slots. Threading the runtime cp size down from
+        # forward() would tighten it; dynamic CP cannot be captured anyway, so this only
+        # costs eager runs. Once chunkwise CP is supported, this becomes the CP-local
+        # token count.
+        total_t = int(max_seqlen) * int(self.config.context_parallel_size) + int(extra_tokens)
+        # Each sequence wastes at most one partial chunk, so the total chunk
+        # count never exceeds ceil(total_t / chunk_size) + num_sequences.
+        nt_max = (total_t + chunk_size - 1) // chunk_size + int(max_num_seqs)
+
+        lens = cu_seqlens[1:] - cu_seqlens[:-1]
+        n_seq = lens.shape[0]
+        n_chunks = (lens + (chunk_size - 1)).div(chunk_size, rounding_mode='floor').to(torch.int64)
+        # offsets[i] = first chunk slot owned by sequence i; offsets[-1] = total.
+        # Bit-identical to fla's prepare_chunk_offsets, which the h/dh writer kernels
+        # index with - this is what keeps `row == chunk_offsets[seq] + intra` true.
+        offsets = torch.nn.functional.pad(n_chunks.cumsum(0), (1, 0))
+        slot = self._chunk_slot_arange(nt_max, cu_seqlens.device)
+        # searchsorted over offsets[1:] maps a slot to its owning sequence; slots
+        # past the last boundary come back as n_seq, which flags them unused.
+        seg_id = torch.searchsorted(offsets[1:].contiguous(), slot, right=True)
+        valid = seg_id < n_seq
+        seg_id = seg_id.clamp(max=n_seq - 1)
+        intra = slot - offsets[seg_id]
+        zero = torch.zeros((), device=cu_seqlens.device, dtype=torch.int64)
+        beyond = torch.full((), nt_max, device=cu_seqlens.device, dtype=torch.int64)
+        seg_id = torch.where(valid, seg_id, zero)
+        intra = torch.where(valid, intra, beyond)
+        return torch.stack([seg_id, intra], 1).to(cu_seqlens)
+
+    def _chunk_slot_arange(self, nt_max: int, device: torch.device) -> torch.Tensor:
+        """Cached ``arange(nt_max)`` used as the chunk-slot axis.
+
+        ``nt_max`` is a config-derived constant, so this tensor is identical on every
+        forward of every microbatch. Only *shape*-invariant state is cached here - the
+        table itself is deliberately never cached, because its values depend on the
+        contents of a ``cu_seqlens`` buffer that is refilled every microbatch.
+        """
+        key = (nt_max, device)
+        slot = self._chunk_slot_cache.get(key)
+        if slot is not None:
+            return slot
+        slot = torch.arange(nt_max, device=device, dtype=torch.int64)
+        if not torch.cuda.is_current_stream_capturing():
+            # Do not cache an allocation made inside a graph's private memory pool:
+            # that storage is not valid for use outside the graph. A cold cache during
+            # capture just means one extra (capturable) arange per replay.
+            self._chunk_slot_cache[key] = slot
+        return slot
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None, tp_group=None):
         """Provide a sharded state dictionary for distributed checkpointing."""
@@ -824,32 +1323,6 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             )
 
         return sharded_state_dict
-
-    def _projections_reading_hidden_states(self) -> list[nn.Module]:
-        """Linear projections whose input is the layer's hidden states.
-
-        These modules consume the input-layernorm output directly; variants with additional
-        projections (KDA) extend the list.
-        """
-        return [self.in_proj]
-
-    def set_for_recompute_input_layernorm(self) -> None:
-        """Prepare the layer for recomputing the input layernorm (needed under FP8/FP4).
-
-        With "layernorm" in ``recompute_modules`` the TransformerLayer discards the
-        input-layernorm output after the forward and recomputes it in the backward. Under
-        FP8/FP4 the Transformer Engine linears would otherwise keep their own quantized copy of
-        that output, so every projection that reads the hidden states is told to save its
-        original input instead (mirrors ``SelfAttention.set_for_recompute_input_layernorm``).
-        Projections that fuse the normalization themselves (a TE LayerNormLinear in_proj, the
-        default for GatedDeltaNet) read the residual stream rather than a separate layernorm
-        output and have no ``save_original_input`` switch; they are left alone.
-        """
-        from megatron.core.extensions.transformer_engine import set_save_original_input
-
-        for module in self._projections_reading_hidden_states():
-            if hasattr(module, "save_original_input"):
-                set_save_original_input(module)
 
     def backward_dw(self):
         """Execute weight gradient computation for all linear layers."""
@@ -937,7 +1410,8 @@ def get_parameter_local_cp(
     Args:
         param (torch.Tensor): The entire parameter to get the local parameter for.
         dim (int): The dimension to split the parameter along. Usually the dimension of head.
-        cp_group (torch.distributed.ProcessGroup): The context parallel group.
+        cp_group (torch.distributed.ProcessGroup | None): The context parallel group, or None
+            when the parameter is not split over CP (e.g. chunkwise CP).
         split_sections (Optional[list[int]]): If not None,
             first split the parameter along the dimension dim into sections,
             then get the local hidden parallel weights separately,
@@ -988,7 +1462,8 @@ def tensor_a2a_cp2hp(
             Currently only support (seq_len, batch, head_dim) shaped tensor.
         seq_dim (int): The dimension of sequence length. Currently only supports seq_dim == 0.
         head_dim (int): The dimension of head. Currently only supports head_dim == -1 or 2.
-        cp_group (torch.distributed.ProcessGroup): The context parallel group.
+        cp_group (torch.distributed.ProcessGroup | None): The context parallel group, or None
+            for no CP all-to-all.
         split_sections (Optional[list[int]]): If not None, split the tensor along the dimension
             head_dim into sections first, then do all-to-all for each section separately,
             finally concatenate the separated tensors along the dimension head_dim.
@@ -1053,7 +1528,8 @@ def tensor_a2a_hp2cp(
             Currently only support (seq_len, batch, head_dim) shaped tensor.
         seq_dim (int): The dimension of sequence length. Currently only supports seq_dim == 0.
         head_dim (int): The dimension of head. Currently only supports head_dim == -1 or 2.
-        cp_group (torch.distributed.ProcessGroup): The context parallel group.
+        cp_group (torch.distributed.ProcessGroup | None): The context parallel group, or None
+            for no CP all-to-all.
         split_sections (Optional[list[int]]): If not None, first split the tensor along the
             dimension head_dim into sections, then do all-to-all for each section separately,
             finally concatenate the separated tensors along the dimension head_dim.
@@ -1119,8 +1595,8 @@ def a2a_cp_to_hp(
         qkvzba: in_proj output in sbhd format, sharded along the sequence dim over CP.
         in_proj_split_sections: per-section sizes of the in_proj output, local to this
             TP rank, used to build the pre-a2a head permutation.
-        cp_size: context-parallel world size.
-        cp_group: context-parallel process group.
+        cp_size: headwise context-parallel size (1 under chunkwise CP).
+        cp_group: headwise context-parallel group (None under chunkwise CP).
         cu_seqlens_q: cumulative sequence lengths, required for the ``thd`` path.
         seq_len: global (unsharded) sequence length.
         packed_seq_params: packed-sequence params; the ``thd`` path is taken when its
@@ -1165,8 +1641,8 @@ def a2a_hp_to_cp(
 
     Args:
         norm_out: gated-norm output in sbhd format, sharded along the head dim over CP.
-        cp_size: context-parallel world size.
-        cp_group: context-parallel process group.
+        cp_size: headwise context-parallel size (1 under chunkwise CP).
+        cp_group: headwise context-parallel group (None under chunkwise CP).
         packed_seq_params: packed-sequence params; the ``thd`` path is taken when its
             ``qkv_format`` is ``'thd'``.
         thd_cp_a2a_inv: sequence-dim inverse permutation returned by

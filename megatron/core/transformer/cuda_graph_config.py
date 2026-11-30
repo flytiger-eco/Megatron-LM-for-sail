@@ -22,81 +22,29 @@ ALLOWED_INFERENCE_SCOPES: dict[str, Set[InferenceCudaGraphScope]] = {
 }
 
 
-def is_whole_moe_cuda_graph_scope(cuda_graph_modules: Sequence[CudaGraphModule]) -> bool:
-    """Whether a per-layer CUDA graph scope captures the complete MoE module.
-
-    An empty normalized scope represents whole-layer capture, while an explicit
-    ``CudaGraphModule.moe`` captures the complete MoE submodule.
-    """
-
-    return not cuda_graph_modules or CudaGraphModule.moe in cuda_graph_modules
-
-
-def validate_moe_cuda_graph_support(config) -> None:
-    """Validate backend support when the capture includes a whole-MoE module."""
-
-    if (
-        config.num_moe_experts is None
-        or config.num_moe_experts <= 1
-        or not is_whole_moe_cuda_graph_scope(config.cuda_graph_modules)
-        or (
-            config.moe_expert_capacity_factor is not None
-            and config.moe_pad_expert_input_to_capacity
-        )
-    ):
-        return
-
-    assert (
-        config.cuda_graph_impl == "transformer_engine"
-        and config.moe_token_dispatcher_type == "flex"
-        and config.moe_flex_dispatcher_backend == "hybridep"
-        and config.moe_expert_rank_capacity_factor is not None
-        and config.moe_paged_stash
-        and config.use_transformer_engine_op_fuser
-    ), (
-        "moe cuda graph is only supported with drop-padding MoE or transformer_engine "
-        "sync-free HybridEP with rank capacity and paged stash."
-    )
-
-
-PACKED_DSA_CP_CUDA_GRAPH_WARNING = (
-    "CUDA graph capture for packed DSA with context parallelism is experimental and not "
-    "fully supported. Some capture paths may fail during warmup or replay; set "
-    "cuda_graph_impl='none' to use the supported eager path."
-)
-
-
-def is_packed_dsa_cp_cuda_graph_experimental(
-    *,
-    experimental_attention_variant: Optional[str],
-    sequence_packing_scheduler: Optional[str],
-    dynamic_context_parallel: bool,
-    context_parallel_size: int,
-    cuda_graph_impl: str,
-) -> bool:
-    """Whether packed DSA context parallelism is combined with CUDA graphs."""
-
-    static_packing = (
-        sequence_packing_scheduler == "dp_balanced"
-        and not dynamic_context_parallel
-        and context_parallel_size > 1
-    )
-    dynamic_packing = (
-        sequence_packing_scheduler == "default_dynamic_cp" and dynamic_context_parallel
-    )
-    return (
-        experimental_attention_variant == "dsa"
-        and cuda_graph_impl != "none"
-        and (static_packing or dynamic_packing)
-    )
-
-
 def cuda_graph_captures_attention(config) -> bool:
     """Return whether the normalized training graph scope includes attention."""
     impl = getattr(config, "cuda_graph_impl", "none")
     modules = getattr(config, "cuda_graph_modules", None)
     return impl == "full_iteration" or (
         impl in ("local", "transformer_engine") and (not modules or CudaGraphModule.attn in modules)
+    )
+
+
+def cuda_graph_uses_static_thd_inputs(config) -> bool:
+    """Return whether training CUDA graphs are captured with static packed (THD) inputs.
+
+    Packed microbatches reach the model on two paths. A sequence-packing scheduler implies
+    THD. The SFT packed path (``--sft``) does not use a scheduler, so it declares a static
+    THD contract by setting ``cuda_graph_thd_max_packed_sequences``: that knob only has meaning for
+    packed inputs, and it is the static ``cu_seqlens`` capacity a THD graph is captured
+    with. Without one of the two, layers are captured with SBHD static inputs.
+    """
+    if getattr(config, "cuda_graph_impl", "none") == "none":
+        return False
+    return (
+        getattr(config, "sequence_packing_scheduler", None) is not None
+        or getattr(config, "cuda_graph_thd_max_packed_sequences", None) is not None
     )
 
 
@@ -212,3 +160,72 @@ def get_deprecated_cuda_graph_modules_migration(
     if scope == "full_iteration_inference" and cuda_graph_impl == "none":
         return None
     return attr, value
+
+
+def is_whole_moe_cuda_graph_scope(cuda_graph_modules: Sequence[CudaGraphModule]) -> bool:
+    """Whether a per-layer CUDA graph scope captures the complete MoE module.
+
+    An empty normalized scope represents whole-layer capture, while an explicit
+    ``CudaGraphModule.moe`` captures the complete MoE submodule.
+    """
+
+    return not cuda_graph_modules or CudaGraphModule.moe in cuda_graph_modules
+
+
+def validate_moe_cuda_graph_support(config) -> None:
+    """Validate backend support when the capture includes a whole-MoE module."""
+
+    if (
+        config.num_moe_experts is None
+        or config.num_moe_experts <= 1
+        or not is_whole_moe_cuda_graph_scope(config.cuda_graph_modules)
+        or (
+            config.moe_expert_capacity_factor is not None
+            and config.moe_pad_expert_input_to_capacity
+        )
+    ):
+        return
+
+    assert (
+        config.cuda_graph_impl == "transformer_engine"
+        and config.moe_token_dispatcher_type == "flex"
+        and config.moe_flex_dispatcher_backend == "hybridep"
+        and config.moe_expert_rank_capacity_factor is not None
+        and config.moe_paged_stash
+        and config.use_transformer_engine_op_fuser
+    ), (
+        "moe cuda graph is only supported with drop-padding MoE or transformer_engine "
+        "sync-free HybridEP with rank capacity and paged stash."
+    )
+
+
+PACKED_DSA_CP_CUDA_GRAPH_WARNING = (
+    "CUDA graph capture for packed DSA with context parallelism is experimental and not "
+    "fully supported. Some capture paths may fail during warmup or replay; set "
+    "cuda_graph_impl='none' to use the supported eager path."
+)
+
+
+def is_packed_dsa_cp_cuda_graph_experimental(
+    *,
+    experimental_attention_variant: Optional[str],
+    sequence_packing_scheduler: Optional[str],
+    dynamic_context_parallel: bool,
+    context_parallel_size: int,
+    cuda_graph_impl: str,
+) -> bool:
+    """Whether packed DSA context parallelism is combined with CUDA graphs."""
+
+    static_packing = (
+        sequence_packing_scheduler == "dp_balanced"
+        and not dynamic_context_parallel
+        and context_parallel_size > 1
+    )
+    dynamic_packing = (
+        sequence_packing_scheduler == "default_dynamic_cp" and dynamic_context_parallel
+    )
+    return (
+        experimental_attention_variant == "dsa"
+        and cuda_graph_impl != "none"
+        and (static_packing or dynamic_packing)
+    )

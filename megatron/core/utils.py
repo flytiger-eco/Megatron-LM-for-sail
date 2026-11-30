@@ -1,8 +1,9 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 """Utility functions used throughout Megatron core"""
 
 import array
+import contextlib
 import asyncio
 import functools
 import hashlib
@@ -24,19 +25,7 @@ from datetime import datetime
 from functools import lru_cache, reduce, wraps
 from importlib.metadata import version
 from types import TracebackType
-from typing import (
-    Any,
-    Callable,
-    Dict,
-    Iterable,
-    List,
-    Mapping,
-    Optional,
-    Tuple,
-    Type,
-    TypeVar,
-    Union,
-)
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Type, TypeVar, Union
 
 import numpy
 import torch
@@ -58,7 +47,6 @@ except ImportError:
 
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedTensor, set_checkpoint_parameter_id
-from megatron.core.packed_seq_params import PackedSeqParams
 
 try:
     from packaging.version import Version as PkgVersion
@@ -340,26 +328,6 @@ def get_te_version():
     return _te_version
 
 
-def with_current_cuda_device(forward_func):
-    """Wrap a checkpointed function so its recompute runs with a current CUDA context.
-
-    The recompute runs on the autograd engine's worker thread. Kernel runtimes that launch through
-    the CUDA driver directly (cuTile in the fused mHC kernels) need a current context on that
-    thread, which torch only establishes lazily by running one of its own ops; the first op of a
-    recomputed layer may be such a kernel ("Failed to launch cuTile kernel: invalid device
-    context"). Setting the device of the first CUDA argument is a no-op elsewhere.
-    """
-
-    def _wrapped(*args, **kwargs):
-        for arg in args:
-            if torch.is_tensor(arg) and arg.is_cuda:
-                torch.cuda.set_device(arg.device)
-                break
-        return forward_func(*args, **kwargs)
-
-    return _wrapped
-
-
 def is_te_min_version(version, check_equality=True):
     """Check if minimum version of `transformer-engine` is installed."""
     if not HAVE_PACKAGING:
@@ -586,7 +554,7 @@ def _missing_cudnn_dsa_kernel_dependencies() -> List[str]:
     try:
         from flash_mla import flash_mla_sparse_fwd  # noqa: F401
     except ImportError:
-        missing.append("flash_mla " "(https://github.com/deepseek-ai/FlashMLA/tree/nv_dev)")
+        missing.append("flash_mla")
     try:
         from cudnn import DSA  # noqa: F401
     except ImportError:
@@ -620,65 +588,6 @@ def _validate_dsa_kernel_backend_dependencies(dsa_kernel_backend: str) -> None:
             f"but the following packages are not available: {', '.join(missing)}. "
             "Install them or set dsa_kernel_backend=none to use the PyTorch fallback."
         )
-
-
-_CALLABLE_KWARG_SIGNATURE_CACHE: Dict[int, Tuple[Callable, Optional[frozenset[str]], bool]] = {}
-
-
-def filter_kwargs_for_callable(
-    func: Callable,
-    candidate_kwargs: Mapping[str, Any],
-    *,
-    signature_unavailable_fallback: Iterable[str] = (),
-) -> Dict[str, Any]:
-    """Return the candidate keyword arguments accepted by a callable.
-
-    Args:
-        func: Callable whose keyword-capable parameters should be inspected.
-        candidate_kwargs: Candidate keyword arguments to filter.
-        signature_unavailable_fallback: Names to forward when ``func`` has no
-            inspectable signature.
-
-    Returns:
-        A dictionary containing only keyword arguments accepted by ``func``.
-    """
-    cache_key = id(func)
-    cached = _CALLABLE_KWARG_SIGNATURE_CACHE.get(cache_key)
-    if cached is not None and cached[0] is func:
-        accepted_names = cached[1]
-        signature_is_unavailable = cached[2]
-    else:
-        try:
-            signature = inspect.signature(func)
-        except (TypeError, ValueError):
-            accepted_names = frozenset()
-            signature_is_unavailable = True
-        else:
-            signature_is_unavailable = False
-            if any(
-                parameter.kind is inspect.Parameter.VAR_KEYWORD
-                for parameter in signature.parameters.values()
-            ):
-                accepted_names = None
-            else:
-                accepted_names = frozenset(
-                    name
-                    for name, parameter in signature.parameters.items()
-                    if parameter.kind
-                    in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-                )
-        # Retain the callable so Python object-id reuse cannot apply a stale signature.
-        _CALLABLE_KWARG_SIGNATURE_CACHE[cache_key] = (
-            func,
-            accepted_names,
-            signature_is_unavailable,
-        )
-
-    if accepted_names is None:
-        return dict(candidate_kwargs)
-    if signature_is_unavailable:
-        accepted_names = frozenset(signature_unavailable_fallback)
-    return {name: value for name, value in candidate_kwargs.items() if name in accepted_names}
 
 
 def accepts_parameter(func: Callable, name: str) -> bool:
@@ -841,51 +750,6 @@ def get_model_xattn(model):
 def get_model_config(model):
     """Returns the config attribute, allowed to return None"""
     return get_attr_wrapped_model(model, "config", allow_none=False)
-
-
-def move_host_tensor_to_device(
-    values: torch.Tensor, device: torch.device, pin_memory: bool = True
-) -> torch.Tensor:
-    """Move a host tensor to ``device``.
-
-    Args:
-        values (torch.Tensor): The host tensor to move.
-        device (torch.device): The destination device.
-        pin_memory (bool): Pin the source before a CUDA transfer. Defaults to True
-            and is ignored for non-CUDA destinations. Pinning an unpinned tensor
-            adds a blocking host copy; already pinned tensors are reused.
-
-    Returns:
-        torch.Tensor: The tensor on the destination device.
-    """
-    if pin_memory and device.type == "cuda":
-        values = values.pin_memory()
-    return values.to(device, non_blocking=device.type == "cuda")
-
-
-def maybe_move_tensor_to_cpu(
-    tensor: torch.Tensor, as_numpy: bool = False, record_stream: bool = False
-) -> torch.Tensor:
-    """Move a tensor to CPU if it is on GPU.
-    Args:
-        tensor (torch.Tensor): The tensor to move to CPU.
-        as_numpy (bool, optional): Whether to convert the tensor to a numpy array.
-                                   Defaults to False.
-        record_stream (bool, optional): Whether to record the stream of the tensor, to prevent
-                                        memory leak when the DtoH data transfer is on a side
-                                        stream. Defaults to False.
-
-    Returns:
-        torch.Tensor: The tensor moved to CPU.
-    """
-    if torch.is_tensor(tensor) and tensor.is_cuda:
-        cpu_tensor = tensor.to(torch.device("cpu"), non_blocking=True)
-        if as_numpy:
-            cpu_tensor = cpu_tensor.numpy()
-        if record_stream:
-            tensor.record_stream(torch.cuda.current_stream())
-        tensor = cpu_tensor
-    return tensor
 
 
 class GlobalMemoryBuffer:
@@ -1217,12 +1081,6 @@ def make_tp_sharded_tensor_for_checkpoint(
     # Pop group parameters from kwargs
     tp_group = kwargs.pop('tp_group', None)
     dp_cp_group = kwargs.pop('dp_cp_group', None)
-    # If there are any additional kwargs left, surface them for visibility
-    # (these will be forwarded to ShardedTensor.from_rank_offsets).
-    if kwargs:
-        logger.warning(
-            "make_tp_sharded_tensor_for_checkpoint received extra kwargs: %s", list(kwargs.keys())
-        )
 
     prepend_axis_num = len(prepend_offsets)
 
@@ -1444,12 +1302,6 @@ def make_sharded_tensor_for_checkpoint(tensor, key, prepend_offsets=(), replica_
     # Pop group parameters from kwargs
     tp_group = kwargs.pop('tp_group', None)
     dp_cp_group = kwargs.pop('dp_cp_group', None)
-    # If there are any additional kwargs left, surface them for visibility
-    # (these will be forwarded to ShardedTensor.from_rank_offsets).
-    if kwargs:
-        logger.warning(
-            "make_sharded_tensor_for_checkpoint received extra kwargs: %s", list(kwargs.keys())
-        )
 
     prepend_axis_num = len(prepend_offsets)
 
@@ -2460,7 +2312,8 @@ def get_batch_on_this_tp_rank(
     pipeline_model_parallel_size: int = 1,
     is_pipeline_first_stage: bool = False,
     is_pipeline_last_stage: bool = False,
-    needs_padding_mask: bool = False,
+    static_cu_seqlens_entries: Optional[int] = None,
+    has_padding_mask: bool = False,
 ):
     """Broadcast batch tensors from TP rank 0 to all other ranks in the TP group.
 
@@ -2501,7 +2354,12 @@ def get_batch_on_this_tp_rank(
         pipeline_model_parallel_size (int): Number of pipeline-parallel stages.
         is_pipeline_first_stage (bool): Whether this rank is on the first PP stage.
         is_pipeline_last_stage (bool): Whether this rank is on the last PP stage.
-        needs_padding_mask (bool): Broadcast a batch-first padding mask on every PP stage.
+        static_cu_seqlens_entries (Optional[int]): Static THD contract: ``cu_seqlens`` has
+            exactly this many entries per sample, so it is broadcast without the length
+            prefix and receivers never read a device value. Required under full-iteration
+            CUDA graphs, where the broadcast is captured.
+        has_padding_mask (bool): Also broadcast the batch's ``padding_mask`` (a bool tensor
+            shaped like ``tokens``) wherever tokens or labels are broadcast.
 
     Returns:
         dict[str, torch.Tensor]: The batch dict with all tensors populated on
@@ -2517,6 +2375,15 @@ def get_batch_on_this_tp_rank(
     if tp_rank == 0:
 
         def _broadcast_cu_seqlens(cu_seqlens):
+            if static_cu_seqlens_entries is not None:
+                assert isinstance(cu_seqlens, torch.Tensor) and cu_seqlens.shape[-1] == (
+                    static_cu_seqlens_entries
+                ), (
+                    f"Static THD cu_seqlens must have {static_cu_seqlens_entries} entries, got "
+                    f"{None if cu_seqlens is None else tuple(cu_seqlens.shape)}"
+                )
+                _broadcast(cu_seqlens)
+                return
             dev = torch.cuda.current_device()
             n = 0 if cu_seqlens is None else int(cu_seqlens.numel())
             n_tensor = torch.tensor(n, dtype=torch.int64, device=dev)
@@ -2542,6 +2409,8 @@ def get_batch_on_this_tp_rank(
             _broadcast(batch['labels'])
             _broadcast(batch['loss_mask'])
             _broadcast(batch['position_ids'])
+            if has_padding_mask:
+                _broadcast(batch['padding_mask'])
             if has_cu_seqlens or dynamic_cp:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
@@ -2558,6 +2427,8 @@ def get_batch_on_this_tp_rank(
 
             _broadcast(batch['tokens'])
             _broadcast(batch['position_ids'])
+            if has_padding_mask:
+                _broadcast(batch['padding_mask'])
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
@@ -2572,6 +2443,8 @@ def get_batch_on_this_tp_rank(
 
             _broadcast(batch['labels'])
             _broadcast(batch['loss_mask'])
+            if has_padding_mask:
+                _broadcast(batch['padding_mask'])
             if has_cu_seqlens:
                 _broadcast_cu_seqlens(batch['cu_seqlens'])
                 _broadcast(batch['max_seqlen'])
@@ -2607,6 +2480,11 @@ def get_batch_on_this_tp_rank(
         labels = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
         loss_mask = torch.empty(shape, dtype=torch.float32, device=torch.cuda.current_device())
         position_ids = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
+        padding_mask = (
+            torch.empty(shape, dtype=torch.bool, device=torch.cuda.current_device())
+            if has_padding_mask
+            else None
+        )
         cu_seqlens = None
         cu_seqlens_padded = None
         max_seqlen = None
@@ -2629,6 +2507,13 @@ def get_batch_on_this_tp_rank(
 
         def _broadcast_cu_seqlens():
             dev = torch.cuda.current_device()
+
+            if static_cu_seqlens_entries is not None:
+                cu_seqlens = torch.empty(
+                    (micro_batch_size, static_cu_seqlens_entries), dtype=torch.int32, device=dev
+                )
+                _broadcast(cu_seqlens)
+                return cu_seqlens
 
             n = torch.empty((), dtype=torch.int64, device=dev)
             _broadcast(n)
@@ -2663,6 +2548,7 @@ def get_batch_on_this_tp_rank(
             _broadcast(labels)
             _broadcast(loss_mask)
             _broadcast(position_ids)
+            _broadcast(padding_mask)
             if has_cu_seqlens or dynamic_cp:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
@@ -2679,6 +2565,7 @@ def get_batch_on_this_tp_rank(
 
             _broadcast(tokens)
             _broadcast(position_ids)
+            _broadcast(padding_mask)
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
@@ -2693,6 +2580,7 @@ def get_batch_on_this_tp_rank(
 
             _broadcast(labels)
             _broadcast(loss_mask)
+            _broadcast(padding_mask)
             if has_cu_seqlens:
                 cu_seqlens = _broadcast_cu_seqlens()
                 _broadcast(max_seqlen)
@@ -2707,6 +2595,7 @@ def get_batch_on_this_tp_rank(
             labels = None
             loss_mask = None
             position_ids = None
+            padding_mask = None
 
             cu_seqlens = _broadcast_cu_seqlens()
             _broadcast(max_seqlen)
@@ -2718,6 +2607,7 @@ def get_batch_on_this_tp_rank(
             'labels': labels,
             'loss_mask': loss_mask,
             'position_ids': position_ids,
+            'padding_mask': padding_mask,
             'attention_mask': attention_mask,
             'cu_seqlens': cu_seqlens,
             'cu_seqlens_padded': cu_seqlens_padded,
@@ -2725,16 +2615,6 @@ def get_batch_on_this_tp_rank(
             'local_cp_size': local_cp_size,
             'dynamic_cp_group': None,
         }
-
-    if needs_padding_mask:
-        if tp_rank != 0:
-            batch['padding_mask'] = torch.empty(
-                (micro_batch_size, seq_length), dtype=torch.bool, device=torch.cuda.current_device()
-            )
-        assert batch.get('padding_mask') is not None, "SBHD validation requires a padding mask"
-        assert batch['padding_mask'].dtype == torch.bool
-        assert batch['padding_mask'].shape == (micro_batch_size, seq_length)
-        _broadcast(batch['padding_mask'])
 
     return batch
 
@@ -3033,19 +2913,6 @@ def get_batch_on_this_cp_rank(
 
     if dynamic_cp:
         cp_group = _resolve_dynamic_cp_group_for_batch(batch, dynamic_cp_group_func)
-    if cp_group is None:
-        # Backward-compatible fallback for callers that pass only ``batch``
-        # (pretrain entrypoints historically read the global CP group
-        # internally): use the current context-parallel group.
-        #
-        # NOTE(nightly-sync 26_10_2026): this fallback is dev-only — main resolves
-        # nothing here and lets ``cp_group=None`` fall through to
-        # ``torch.distributed.get_world_size(None)``, which yields the default
-        # group. Probing with ``check_initialized=False`` keeps the fallback useful
-        # once CP is initialized while preserving main's behaviour when it is not,
-        # so callers that pass only ``batch`` outside an initialized CP group do
-        # not hit an assert (see tests/unit_tests/data/test_batch_api_compat.py).
-        cp_group = parallel_state.get_context_parallel_group(check_initialized=False)
 
     if use_contiguous_cp:
         from megatron.core.context_parallel.utils import _get_batch_on_this_cp_rank_contiguous
@@ -3056,46 +2923,6 @@ def get_batch_on_this_cp_rank(
     else:
         batch = _get_batch_on_this_cp_rank_per_document_balancing(batch, cp_group=cp_group)
     return batch
-
-
-def get_thd_batch_on_this_cp_rank(
-    batch: Dict[str, Any],
-    cu_seqlens: torch.Tensor,
-    cu_seqlens_padded: torch.Tensor,
-    max_seqlen: torch.Tensor,
-    cp_size: Optional[int] = None,
-    cp_rank: Optional[int] = None,
-):
-    """Slice each sub-sample in a packed sample batch input along
-    sequence dimension into multiple chunks, which are parallelized
-    across GPUs in a context parallel group.
-    """
-    packed_seq_params = PackedSeqParams(
-        qkv_format="thd",
-        cu_seqlens_q=cu_seqlens,
-        cu_seqlens_kv=cu_seqlens,
-        cu_seqlens_q_padded=cu_seqlens_padded,
-        cu_seqlens_kv_padded=cu_seqlens_padded,
-        max_seqlen_q=int(max_seqlen[0].item()),
-        max_seqlen_kv=int(max_seqlen[0].item()),
-    )
-
-    cp_size = parallel_state.get_context_parallel_world_size() if cp_size is None else cp_size
-    cp_rank = parallel_state.get_context_parallel_rank() if cp_rank is None else cp_rank
-    if cp_size > 1:  # slice batch along sequence dimension for context parallelism
-        assert tex is not None and is_te_min_version("1.10.0"), (
-            "Please update Transformer Engine to >= 1.10 to use "
-            "Context Parallel with THD format data"
-        )
-        index = tex.thd_get_partitioned_indices(
-            cu_seqlens_padded, batch['tokens'].size(1), cp_size, cp_rank
-        )
-        for key, data in batch.items():
-            if key in {'attention_mask', 'cu_seqlens', 'cu_seqlens_padded', 'max_seqlen'}:
-                continue
-            batch[key] = data.index_select(1, index)
-
-    return batch, packed_seq_params
 
 
 ######################
@@ -3188,16 +3015,6 @@ def nvtx_range_pop(msg=None, suffix=None) -> None:
 
     # Pop NVTX range
     torch.cuda.nvtx.range_pop()
-
-
-@contextmanager
-def nvtx_range(msg=None, suffix=None):
-    """Create an NVTX range controlled by ``configure_nvtx_profiling``."""
-    nvtx_range_push(msg, suffix)
-    try:
-        yield
-    finally:
-        nvtx_range_pop(msg, suffix)
 
 
 @lru_cache(maxsize=None)
@@ -3391,6 +3208,150 @@ def trace_async_exceptions(func: Optional[Callable] = None, *, verbose: bool = F
 # ============================================================================
 
 
+
+
+
+
+
+
+
+
+
+
+_CALLABLE_KWARG_SIGNATURE_CACHE = {}
+
+
+def filter_kwargs_for_callable(
+    func: Callable,
+    candidate_kwargs: Mapping[str, Any],
+    *,
+    signature_unavailable_fallback: Iterable[str] = (),
+) -> Dict[str, Any]:
+    """Return the candidate keyword arguments accepted by a callable.
+
+    Args:
+        func: Callable whose keyword-capable parameters should be inspected.
+        candidate_kwargs: Candidate keyword arguments to filter.
+        signature_unavailable_fallback: Names to forward when ``func`` has no
+            inspectable signature.
+
+    Returns:
+        A dictionary containing only keyword arguments accepted by ``func``.
+    """
+    cache_key = id(func)
+    cached = _CALLABLE_KWARG_SIGNATURE_CACHE.get(cache_key)
+    if cached is not None and cached[0] is func:
+        accepted_names = cached[1]
+        signature_is_unavailable = cached[2]
+    else:
+        try:
+            signature = inspect.signature(func)
+        except (TypeError, ValueError):
+            accepted_names = frozenset()
+            signature_is_unavailable = True
+        else:
+            signature_is_unavailable = False
+            if any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in signature.parameters.values()
+            ):
+                accepted_names = None
+            else:
+                accepted_names = frozenset(
+                    name
+                    for name, parameter in signature.parameters.items()
+                    if parameter.kind
+                    in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                )
+        # Retain the callable so Python object-id reuse cannot apply a stale signature.
+        _CALLABLE_KWARG_SIGNATURE_CACHE[cache_key] = (
+            func,
+            accepted_names,
+            signature_is_unavailable,
+        )
+
+    if accepted_names is None:
+        return dict(candidate_kwargs)
+    if signature_is_unavailable:
+        accepted_names = frozenset(signature_unavailable_fallback)
+    return {name: value for name, value in candidate_kwargs.items() if name in accepted_names}
+
+
+def maybe_move_tensor_to_cpu(
+    tensor: torch.Tensor, as_numpy: bool = False, record_stream: bool = False
+) -> torch.Tensor:
+    """Move a tensor to CPU if it is on GPU.
+    Args:
+        tensor (torch.Tensor): The tensor to move to CPU.
+        as_numpy (bool, optional): Whether to convert the tensor to a numpy array.
+                                   Defaults to False.
+        record_stream (bool, optional): Whether to record the stream of the tensor, to prevent
+                                        memory leak when the DtoH data transfer is on a side
+                                        stream. Defaults to False.
+
+    Returns:
+        torch.Tensor: The tensor moved to CPU.
+    """
+    if torch.is_tensor(tensor) and tensor.is_cuda:
+        cpu_tensor = tensor.to(torch.device("cpu"), non_blocking=True)
+        if as_numpy:
+            cpu_tensor = cpu_tensor.numpy()
+        if record_stream:
+            tensor.record_stream(torch.cuda.current_stream())
+        tensor = cpu_tensor
+    return tensor
+
+
+def move_host_tensor_to_device(
+    values: torch.Tensor, device: torch.device, pin_memory: bool = True
+) -> torch.Tensor:
+    """Move a host tensor to ``device``.
+
+    Args:
+        values (torch.Tensor): The host tensor to move.
+        device (torch.device): The destination device.
+        pin_memory (bool): Pin the source before a CUDA transfer. Defaults to True
+            and is ignored for non-CUDA destinations. Pinning an unpinned tensor
+            adds a blocking host copy; already pinned tensors are reused.
+
+    Returns:
+        torch.Tensor: The tensor on the destination device.
+    """
+    if pin_memory and device.type == "cuda":
+        values = values.pin_memory()
+    return values.to(device, non_blocking=device.type == "cuda")
+
+
+@contextmanager
+def nvtx_range(msg=None, suffix=None):
+    """Create an NVTX range controlled by ``configure_nvtx_profiling``."""
+    nvtx_range_push(msg, suffix)
+    try:
+        yield
+    finally:
+        nvtx_range_pop(msg, suffix)
+
+
+def with_current_cuda_device(forward_func):
+    """Wrap a checkpointed function so its recompute runs with a current CUDA context.
+
+    The recompute runs on the autograd engine's worker thread. Kernel runtimes that launch through
+    the CUDA driver directly (cuTile in the fused mHC kernels) need a current context on that
+    thread, which torch only establishes lazily by running one of its own ops; the first op of a
+    recomputed layer may be such a kernel ("Failed to launch cuTile kernel: invalid device
+    context"). Setting the device of the first CUDA argument is a no-op elsewhere.
+    """
+
+    def _wrapped(*args, **kwargs):
+        for arg in args:
+            if torch.is_tensor(arg) and arg.is_cuda:
+                torch.cuda.set_device(arg.device)
+                break
+        return forward_func(*args, **kwargs)
+
+    return _wrapped
+
+
 def deprecated(
     version: str,
     removal_version: Optional[str] = None,
@@ -3570,10 +3531,11 @@ PARAM_READY_CALLBACK_ATTR = "_ensure_param_ready_callback"
 def ensure_params_ready(params: Iterable[Any]) -> None:
     """Make ``params`` readable now, finishing any outstanding backend publication.
 
-    A parameter-sharding backend publishes values asynchronously, so only the owning module's
-    forward pre-hook normally makes ``param.data`` valid. Consumers that read a parameter without
-    invoking its owning module call this first. Backends mark their parameters with
-    :data:`PARAM_READY_CALLBACK_ATTR`; unmarked parameters are already readable.
+    A parameter-sharding backend (DDP with ``overlap_param_gather``, FSDP, ...) publishes values
+    asynchronously, so only the owning module's forward pre-hook makes ``param.data`` valid. Any
+    consumer reading it earlier -- ahead of that module, or from another stream -- calls this
+    first. Backends mark their params with :data:`PARAM_READY_CALLBACK_ATTR`; unmarked params
+    no-op, so neither side needs to know about the other.
 
     Callbacks are shared per communication bucket, so each fires once, not once per parameter.
     """

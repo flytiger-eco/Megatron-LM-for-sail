@@ -124,50 +124,12 @@ not enable mHC capture by themselves.
 The same training `--cuda-graph-modules` options apply as for `local`, and the default is likewise
 whole-layer training capture when the flag is omitted.
 
-Hybrid strict runtime validation remains Python control flow during eager execution and
-capture. Its per-layer `strict_runtime_validation` flag is not a tensor input to TE graph
-replay, including for mHC wrappers. Attention that runs eagerly outside a partial graph
-continues to receive the flag.
-
-### mHC Attention Split
-
-For mHC selective recompute, `--mhc-recompute-attn-cuda-graph-split` keeps mHC aggregation and
-BDA eager and captures only the input norm and attention. The producer writes directly into
-the graph's single-stream `[s, b, C]` input, including during backward recomputation, instead
-of capturing the whole mHC attention range with an `[s, b, n*C]` input.
-
-This supports GPT mHC layers and HybridStack attention-only mHC wrappers. Hybrid MLP/MoE
-and Mamba layers remain eager under the required `attn`-only scope. On MLA models,
-`mla_up_proj` recompute can be combined with `mhc`; its checkpoint stays inside the
-attention graph:
-
-```bash
---enable-hyper-connections \
---recompute-granularity selective \
---recompute-modules mhc mla_up_proj \
---cuda-graph-impl transformer_engine \
---cuda-graph-modules attn \
---mhc-recompute-attn-cuda-graph-split
-```
-
-Omit `mla_up_proj` for non-MLA models or when only mHC recompute is needed. Packed (THD)
-sequences are supported with the ordinary TE graph packing configuration: a
-`sequence_packing_scheduler`, `max_seqlen_per_dp_cp_rank`, `thd_max_packed_sequences`, and
-fixed padding via `pad_packed_seq_alignment=max`. The split forwards the packed sequence
-tensors and padding mask on every replay; eager MLP/MoE still receives the original metadata.
-
-The split does not support cross-attention or fine-grained offloading of `qkv_linear`,
-`core_attn`, and `attn_proj`. Hybrid wrappers must not combine attention and MLP in the same
-inner layer. Graph capacities and the attention backend's existing THD/CP constraints still apply.
-
-**DSA compact-indexer workspace.** With CUDA graphs the fused compact DSA indexer (`--dsa-kernel-backend cudnn`,
-`--dsa-indexer-precision mxfp8`) keeps a persistent workspace per static geometry: the MXFP8 q/k quantization
-destinations, packed scales and candidate offsets have to be prepared in eager warm-up because their sizing
-synchronises with the host. By default all CSA layers built from one model config share one workspace per geometry
-and balanced-indexer slot (`dsa_compact_indexer_workspace_sharing`); the layers of a graph run serially and nothing in
-the workspace outlives the indexer dispatch that fills it, so sharing removes only duplicates (one workspace per layer
-costs ~7 GiB per rank on DSv4 at 16K tokens per rank). `--no-dsa-compact-indexer-workspace-sharing` restores
-per-layer workspaces.
+At replay, a TE graphed callable copies only the inputs it was captured with into the graph and
+ignores any other keyword argument. A graph that contains the attention therefore takes the rotary
+embedding as a graph input: `rope` from the model's rotary module, and any other embedding that the
+layer receives (for example `mrope`, `yarn`, or a vision encoder's 2D RoPE) with the layout and
+dtype it had in the eager warmup steps. Such models need `--cuda-graph-warmup-steps` > 0; a replay
+that passes a rotary embedding to a graph captured without one raises an error.
 
 ---
 
@@ -237,9 +199,10 @@ eager mode. Example using `transformer_engine` (`local` works the same way):
 --cuda-graph-modules attn moe_router moe_preprocess
 ```
 
-With [paged stash](paged_stash.md), expert dispatch shapes become static (pre-sized via
-`--moe-expert-rank-capacity-factor`), which allows full-iteration CUDA graphs to be used on MoE
-models as well:
+With paged stash (currently available only on `dev`; see
+`docs/user-guide/features/paged_stash.md` on the `dev` branch), expert dispatch shapes become
+static (pre-sized via `--moe-expert-rank-capacity-factor`), which allows full-iteration CUDA
+graphs to be used on MoE models as well:
 
 ```bash
 --cuda-graph-impl full_iteration \

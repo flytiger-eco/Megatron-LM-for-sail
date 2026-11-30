@@ -1,17 +1,18 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from megatron.core.models.engram import EngramConfig, apply_engram_to_layer_spec
 from megatron.core.models.gpt import GPTModel
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_decoder_block_spec,
+    get_gpt_layer_local_spec,
+    get_gpt_layer_with_transformer_engine_spec,
+    get_gpt_layer_with_inference_spec,
+    get_gpt_mtp_block_spec,
+    get_gpt_decoder_layer_specs,
+)
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_transformer_block_with_experimental_attention_variant_spec,
     get_transformer_layer_with_experimental_attention_variant_spec,
-)
-from megatron.core.models.gpt.gpt_layer_specs import (
-    get_gpt_decoder_block_spec,
-    get_gpt_decoder_layer_specs,
-    get_gpt_layer_local_spec,
-    get_gpt_layer_with_inference_spec,
-    get_gpt_layer_with_transformer_engine_spec,
-    get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.heterogeneous.heterogeneous_layer_specs import (
     get_gpt_heterogeneous_layer_spec,
@@ -54,18 +55,13 @@ def gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_
         else:
             # Define the decoder layer spec
             transformer_layer_spec = _get_transformer_layer_spec(use_te, config)
+    engram_config = EngramConfig.from_args(args, config)
+    if engram_config is not None:
+        transformer_layer_spec = apply_engram_to_layer_spec(transformer_layer_spec, engram_config)
     mtp_block_spec = None
     if args.mtp_num_layers is not None:
         assert not (config.transformer_impl == "inference_optimized")
-        if args.experimental_attention_variant is not None:
-            # The MTP stage may contain no decoder layers. Build its inner layer from the
-            # global experimental-attention pattern rather than falling back to standard
-            # attention merely because the local decoder block is empty.
-            experimental_layer_specs = (
-                get_transformer_layer_with_experimental_attention_variant_spec(config=config)
-            )
-            transformer_layer_spec_for_mtp = experimental_layer_specs[-1]
-        elif (
+        if (
             hasattr(transformer_layer_spec, 'layer_specs')
             and len(transformer_layer_spec.layer_specs) == 0
         ):
@@ -74,13 +70,18 @@ def gpt_builder(args, pre_process, post_process, vp_stage=None, config=None, pg_
             transformer_layer_spec_for_mtp = _get_transformer_layer_spec(use_te, config)
         else:
             # Define the decoder block spec
-            decoder_layer_specs = get_gpt_decoder_layer_specs(
-                config,
-                use_transformer_engine=use_te,
-                normalization=args.normalization,
-                qk_l2_norm=args.qk_l2_norm,
-                vp_stage=vp_stage,
-            )
+            if args.experimental_attention_variant is not None:
+                decoder_layer_specs = (
+                    get_transformer_layer_with_experimental_attention_variant_spec(config=config)
+                )
+            else:
+                decoder_layer_specs = get_gpt_decoder_layer_specs(
+                    config,
+                    use_transformer_engine=use_te,
+                    normalization=args.normalization,
+                    qk_l2_norm=args.qk_l2_norm,
+                    vp_stage=vp_stage,
+                )
             transformer_layer_spec_for_mtp = decoder_layer_specs[-1]
         # Use spec of the last layer in decoder block as spec of the transformer layer in MTP
         mtp_block_spec = get_gpt_mtp_block_spec(
@@ -138,10 +139,8 @@ def _get_transformer_layer_spec(use_te, config):
             use_te_activation_func=config.use_te_activation_func,
             use_kitchen_attention=config.use_kitchen_attention,
             kitchen_attention_backend=config.kitchen_attention_backend,
-            fallback_to_eager_attn=config.fallback_to_eager_attn,
-            enable_hyper_connection=config.enable_hyper_connections,
             mla_down_proj_fusion=getattr(config, "mla_down_proj_fusion", False),
-            dense_grouped_gemm=config.dense_grouped_gemm,
+            use_grouped_gemm_for_dense_mlp=config.use_grouped_gemm_for_dense_mlp,
         )
     elif config.transformer_impl == "inference_optimized":
         return get_gpt_layer_with_inference_spec(
@@ -158,5 +157,4 @@ def _get_transformer_layer_spec(use_te, config):
             use_kitchen=config.use_kitchen,
             use_kitchen_attention=config.use_kitchen_attention,
             kitchen_attention_backend=config.kitchen_attention_backend,
-            enable_hyper_connection=config.enable_hyper_connections,
         )

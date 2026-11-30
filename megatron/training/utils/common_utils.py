@@ -6,10 +6,10 @@ import json
 import os
 import sys
 import warnings
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -46,9 +46,9 @@ from megatron.core.process_groups_config import (
 from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
 from megatron.core.transformer.module import param_is_not_shared
 from megatron.core.utils import (
-    get_batch_on_this_cp_rank,
     get_data_parallel_group_if_dtensor,
     get_pg_rank,
+    get_pg_size,
     to_local_if_dtensor,
     unwrap_model,
 )
@@ -61,7 +61,7 @@ def _compute_norm_2(params_list):
     if len(params_list) > 0:
         dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device='cuda')
         norm, _ = multi_tensor_applier(
-            multi_tensor_l2norm, dummy_overflow_buf, [params_list], False
+            multi_tensor_l2norm, dummy_overflow_buf, [params_list], False,
         )
         return norm * norm
     return torch.zeros((1,), dtype=torch.float32, device='cuda')
@@ -122,17 +122,19 @@ def calc_params_l2_norm(
                     )
                 params.append(param)
 
-        return calc_dtensor_params_l2_norm(params, return_squared_tensor=return_squared_tensor)
+        return calc_dtensor_params_l2_norm(
+            params, return_squared_tensor=return_squared_tensor
+        )
 
     # 8 buckets: 4 categories × (non-sharded, sharded optimizer main_param).
     # Each category needs different reduction groups.
-    params_data = []  # Dense, non-sharded
-    sharded_params_data = []  # Dense, sharded → reduce over dp_cp
-    gtp_params_data = []  # GTP_remat, non-sharded
-    gtp_sharded_params_data = []  # GTP_remat, sharded → reduce over dp_cp
-    moe_params_data = []  # MoE, non-sharded
-    moe_sharded_params_data = []  # MoE, sharded → reduce over expert_dp
-    moe_gtp_params_data = []  # MoE-GTP_remat, non-sharded
+    params_data = []                # Dense, non-sharded
+    sharded_params_data = []        # Dense, sharded → reduce over dp_cp
+    gtp_params_data = []            # GTP_remat, non-sharded
+    gtp_sharded_params_data = []    # GTP_remat, sharded → reduce over dp_cp
+    moe_params_data = []            # MoE, non-sharded
+    moe_sharded_params_data = []    # MoE, sharded → reduce over expert_dp
+    moe_gtp_params_data = []        # MoE-GTP_remat, non-sharded
     moe_gtp_sharded_params_data = []  # MoE-GTP_remat sharded → expert_dp
 
     if pg_collection is None:
@@ -140,7 +142,9 @@ def calc_params_l2_norm(
         egtp_rank = mpu.get_expert_gtp_weight_remat_rank()
         tp_group = mpu.get_tensor_model_parallel_group()
         expert_tp_group = mpu.get_expert_tensor_parallel_group()
-        dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True, with_gtp_remat=False)
+        dp_cp_group = mpu.get_data_parallel_group(
+            with_context_parallel=True, with_gtp_remat=False
+        )
         expert_dp_group = mpu.get_expert_data_parallel_group(with_gtp_remat=False)
         expert_gtp_group = mpu.get_expert_gtp_weight_remat_group()
         dense_reduce_group = mpu.get_model_parallel_group()
@@ -189,9 +193,7 @@ def calc_params_l2_norm(
                 if data is None:
                     continue
                 if is_gtp:
-                    (moe_gtp_sharded_params_data if is_sharded else moe_gtp_params_data).append(
-                        data
-                    )
+                    (moe_gtp_sharded_params_data if is_sharded else moe_gtp_params_data).append(data)
                 else:
                     (moe_sharded_params_data if is_sharded else moe_params_data).append(data)
             else:
@@ -224,8 +226,14 @@ def calc_params_l2_norm(
     # Reduce over the gtp_remat-EXCLUDED replicate group (with_gtp_remat=False): the model-parallel
     # reduce below already spans the gtp_remat axis, so a gtp_remat-inclusive group here would
     # over-count by gtp_remat. No-op for non-GTP_remat runs.
-    _sum_reduce(sharded_norm_2, dp_cp_group)
-    _sum_reduce(gtp_sharded_norm_2, dp_cp_group)
+    _sum_reduce(
+        sharded_norm_2,
+        dp_cp_group,
+    )
+    _sum_reduce(
+        gtp_sharded_norm_2,
+        dp_cp_group,
+    )
     _sum_reduce(moe_sharded_norm_2, expert_dp_group)
     _sum_reduce(moe_gtp_sharded_norm_2, expert_dp_group)
 
@@ -281,9 +289,7 @@ def _calc_mimo_params_l2_norm(
         if name not in pg_collection.keys():
             continue
 
-        module_chunks_on_rank = [
-            _get_mimo_module(model_chunk, name) for model_chunk in model_chunks
-        ]
+        module_chunks_on_rank = [_get_mimo_module(model_chunk, name) for model_chunk in model_chunks]
         # With PP > 1, all stages must enter the module collectives even if one stage
         # owns no trainable parameters. A PP=1 module can be skipped locally.
         if pg_collection[name].pp.size() == 1 and not any(
@@ -319,22 +325,24 @@ def calc_dtensor_params_l2_norm(params, return_squared_tensor=False):
             norm = torch.zeros((1,), dtype=torch.float32, device='cuda')
         else:
             norm, _ = multi_tensor_applier(
-                multi_tensor_l2norm,
-                dummy_overflow_buf,
-                [local_tensors],
-                False,  # no per-parameter norm.
+                multi_tensor_l2norm, dummy_overflow_buf, [local_tensors], False  # no per-parameter norm.
             )
         norm_2 = norm * norm
         for pg, placement in zip(
-            dtensor_spec.device_mesh.get_all_groups(), dtensor_spec.placements
+            dtensor_spec.device_mesh.get_all_groups(),
+            dtensor_spec.placements,
         ):
             if placement.is_shard():
-                torch.distributed.all_reduce(norm_2, op=torch.distributed.ReduceOp.SUM, group=pg)
+                torch.distributed.all_reduce(
+                    norm_2, op=torch.distributed.ReduceOp.SUM, group=pg
+                )
             elif placement.is_replicate():
                 # Replicated parameters are already summed across all ranks.
                 pass
             else:
-                raise RuntimeError(f"Unsupported placement {placement} for Megatron FSDP.")
+                raise RuntimeError(
+                    f"Unsupported placement {placement} for Megatron FSDP."
+                )
         total_norm_2 += norm_2
 
     if return_squared_tensor:
@@ -469,16 +477,14 @@ def check_adlr_autoresume_termination(iteration, model, optimizer, opt_param_sch
         sys.exit(0)
 
 
-def get_ltor_masks_and_position_ids(
-    data,
-    eod_token,
-    pad_token,
-    reset_position_ids,
-    reset_attention_mask,
-    eod_mask_loss,
-    pad_mask_loss,
-    create_attention_mask=True,
-):
+def get_ltor_masks_and_position_ids(data,
+                                    eod_token,
+                                    pad_token,
+                                    reset_position_ids,
+                                    reset_attention_mask,
+                                    eod_mask_loss,
+                                    pad_mask_loss,
+                                    create_attention_mask=True):
     """Build masks and position id for left to right model.
 
     Args:
@@ -498,9 +504,8 @@ def get_ltor_masks_and_position_ids(
     Returns:
         Tuple of (attention_mask or None, loss_mask, position_ids).
     """
-    assert (
-        create_attention_mask or not reset_attention_mask
-    ), "reset_attention_mask requires the attention mask to be created."
+    assert create_attention_mask or not reset_attention_mask, \
+        "reset_attention_mask requires the attention mask to be created."
 
     # Extract batch size and sequence length.
     micro_batch_size, seq_length = data.size()
@@ -536,9 +541,7 @@ def get_ltor_masks_and_position_ids(
         for b in range(micro_batch_size):
 
             # Find indecies where EOD token is.
-            eod_index = (
-                position_ids[b, data[b] == eod_token] & position_ids[b, data[b] == pad_token]
-            )
+            eod_index = position_ids[b, data[b] == eod_token] & position_ids[b, data[b] == pad_token]
             # Detach indecies from positions if going to modify positions.
             if reset_position_ids:
                 eod_index = eod_index.clone()
@@ -649,9 +652,10 @@ def is_first_or_last_pipeline_stage(vp_stage):
     ignore_virtual = True
     if vp_stage is not None:
         ignore_virtual = False
-    return mpu.is_pipeline_first_stage(
-        ignore_virtual=ignore_virtual, vp_stage=vp_stage
-    ) or mpu.is_pipeline_last_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
+    return (
+        mpu.is_pipeline_first_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
+        or mpu.is_pipeline_last_stage(ignore_virtual=ignore_virtual, vp_stage=vp_stage)
+    )
 
 
 def get_device_arch_version():
@@ -707,237 +711,244 @@ def get_blend_and_blend_per_split(args):
     return blend, blend_per_split
 
 
-def get_batch_on_this_tp_rank(
-    data_iterator, mtp_on_this_rank: bool = False, needs_padding_mask: bool = False
-):
+def _pipeline_tokens_from_batch(
+    batch, micro_batch_size: int, sequence_length: int, device
+) -> torch.Tensor:
+    """Return one microbatch's tokens on ``device``, right-padded to the sequence capacity.
 
-    args = get_args()
-    # Optional input structure must be identical across TP ranks and remain
-    # static during full-iteration CUDA Graph capture.
+    Packed (THD) rows may be shorter than the capacity; right-padding with zeros matches
+    ``pad_sequence_for_thd`` and the fixed pipeline activation shape.
+    """
+    if "tokens" not in batch:
+        raise RuntimeError("Engram data batches must contain token IDs.")
+    tokens = batch["tokens"].to(device=device, dtype=torch.int64, non_blocking=True)
+    if tokens.ndim != 2 or tokens.shape[0] != micro_batch_size or tokens.shape[1] > sequence_length:
+        raise ValueError(
+            f"Engram expected token shape [{micro_batch_size}, <= "
+            f"{sequence_length}], got {tuple(tokens.shape)}."
+        )
+    if tokens.shape[1] < sequence_length:
+        tokens = torch.nn.functional.pad(tokens, (0, sequence_length - tokens.shape[1]))
+    return tokens
 
-    def _broadcast(item):
-        if item is not None:
-            torch.distributed.broadcast(
-                item,
-                mpu.get_tensor_model_parallel_src_rank(),
-                group=mpu.get_tensor_model_parallel_group(),
-            )
 
-    if mpu.get_tensor_model_parallel_rank() == 0:
+class PipelineTokenPrefetchIterator:
+    """Replay prefetched data while exposing PP-distributed tokens to ``get_batch``.
 
-        assert data_iterator is not None
-        data = next(data_iterator)
-        batch = {
-            'tokens': data["tokens"].cuda(non_blocking=True),
-            'labels': data["labels"].cuda(non_blocking=True),
-            'loss_mask': data["loss_mask"].cuda(non_blocking=True),
-            'attention_mask': (
-                None
-                if "attention_mask" not in data
-                else data["attention_mask"].cuda(non_blocking=True)
-            ),
-            'padding_mask': (
-                data["padding_mask"].cuda(non_blocking=True) if needs_padding_mask else None
-            ),
-            'position_ids': data["position_ids"].cuda(non_blocking=True),
-            'cu_seqlens': (
-                None if "cu_seqlens" not in data else data["cu_seqlens"].cuda(non_blocking=True)
-            ),
-            'max_seqlen': (
-                None if "max_seqlen" not in data else data["max_seqlen"].cuda(non_blocking=True)
-            ),
-            'local_cp_size': (
-                None
-                if "local_cp_size" not in data
-                else data["local_cp_size"].cuda(non_blocking=True)
-            ),
-        }
+    Only the first PP stage's TP source consumes its data iterator during prefetch. The
+    scheduler later receives those same batches from ``_prefetched_batches``; all other ranks
+    continue consuming their original iterator normally. The wrapper is scoped to one
+    forward/backward schedule and deliberately carries no model state.
 
-        def _broadcast_cu_seqlens(cu_seqlens):
-            if getattr(args, 'cuda_graph_impl', 'none') == 'full_iteration':
-                assert (
-                    cu_seqlens is None
-                ), "cu_seqlens is not supported with cuda_graph_impl=full_iteration"
-                return
-            dev = torch.cuda.current_device()
-            n = 0 if cu_seqlens is None else int(cu_seqlens.numel())
-            n_tensor = torch.empty(1, dtype=torch.int64, device=dev).fill_(n)
-            _broadcast(n_tensor)
+    When a single rank holds the whole schedule there is nothing to distribute, so
+    ``token_spec`` is set instead of ``pipeline_tokens`` and each microbatch's tokens are
+    derived on demand from the batch the scheduler just consumed.
+    """
 
-            if n == 0:
-                buf = torch.empty(0, dtype=torch.int32, device=dev)
-            else:
-                assert isinstance(cu_seqlens, torch.Tensor)
-                assert cu_seqlens.dtype == torch.int32
-                assert cu_seqlens.shape[0] == 1, "micro-batch-size must be 1 for packing"
-                buf = cu_seqlens.to(device=dev, non_blocking=True).contiguous()
-            _broadcast(buf)
+    def __init__(
+        self,
+        data_iterator,
+        prefetched_batches: list[Any],
+        pipeline_tokens: list[torch.Tensor],
+        token_spec: Optional[tuple] = None,
+    ) -> None:
+        self._data_iterator = data_iterator
+        self._prefetched_batches = deque(prefetched_batches)
+        self._pipeline_tokens = deque(pipeline_tokens)
+        self._token_spec = token_spec
+        self._last_batch = None
 
-        if args.dynamic_context_parallel:
-            seq_len = torch.tensor(
-                batch['tokens'].shape[0], dtype=torch.int32, device=torch.cuda.current_device()
-            )
-            _broadcast(seq_len)
+    def __iter__(self):
+        return self
 
-        if args.pipeline_model_parallel_size == 1 or mtp_on_this_rank:
-            _broadcast(batch['tokens'])
-            _broadcast(batch['labels'])
-            _broadcast(batch['loss_mask'])
-            _broadcast(batch['padding_mask'])
-            _broadcast(batch['attention_mask'])
-            _broadcast(batch['position_ids'])
-            _broadcast_cu_seqlens(batch['cu_seqlens'])
-            _broadcast(batch['max_seqlen'])
-            _broadcast(batch['local_cp_size'])
-
-        elif mpu.is_pipeline_first_stage():
-            _broadcast(batch['tokens'])
-            _broadcast(batch['padding_mask'])
-            _broadcast(batch['attention_mask'])
-            _broadcast(batch['position_ids'])
-            _broadcast_cu_seqlens(batch['cu_seqlens'])
-            _broadcast(batch['max_seqlen'])
-
-        elif mpu.is_pipeline_last_stage():
-            # Multi-Token Prediction (MTP) layers need tokens and position_ids to calculate embedding.
-            # Currently the Multi-Token Prediction (MTP) layers is fixed on the last stage, so we need
-            # to broadcast tokens and position_ids to all of the tensor parallel ranks on the last stage.
-            _broadcast(batch['labels'])
-            _broadcast(batch['loss_mask'])
-            _broadcast(batch['padding_mask'])
-            _broadcast(batch['attention_mask'])
-
+    def __next__(self):
+        if self._prefetched_batches:
+            batch = self._prefetched_batches.popleft()
+        elif self._data_iterator is None:
+            raise StopIteration
         else:
-            # SBHD validation needs physical padding metadata on intermediate
-            # stages because those stages may also contain MoE layers.
-            _broadcast(batch['padding_mask'])
-            batch['tokens'] = None
-            batch['labels'] = None
-            batch['loss_mask'] = None
-            batch['attention_mask'] = None
-            batch['position_ids'] = None
-            batch['cu_seqlens'] = None
-            batch['max_seqlen'] = None
-            batch['local_cp_size'] = None
+            batch = next(self._data_iterator)
+        self._last_batch = batch
+        return batch
 
+    def pop_pipeline_tokens(self) -> torch.Tensor:
+        """Return the tokens prepared for the next scheduled microbatch.
+
+        Packed (THD) rows shorter than the sequence capacity are returned zero-padded to the
+        capacity, matching ``pad_sequence_for_thd``'s padding of the model-side tokens and the
+        fixed pipeline activation shape. Padding cannot leak into valid positions: the Engram
+        convolution is causal and the padded tail's hidden states are dummy sequence anyway.
+        """
+        if self._token_spec is not None:
+            # Consume the batch so a second call without an intervening microbatch raises
+            # instead of silently handing out the previous microbatch's tokens.
+            batch, self._last_batch = self._last_batch, None
+            if batch is None:
+                raise RuntimeError("Engram pipeline token prefetch queue is exhausted.")
+            return _pipeline_tokens_from_batch(batch, *self._token_spec)
+        if not self._pipeline_tokens:
+            raise RuntimeError("Engram pipeline token prefetch queue is exhausted.")
+        return self._pipeline_tokens.popleft()
+
+    # Wrappers that drain the schedule's microbatches up front and hand the scheduler a replay
+    # iterator (FullCudaGraphWrapper) go through take_batches / with_batches,
+    # so the replay iterator still exposes this microbatch's tokens to get_batch.
+
+    def take_batches(self, num_microbatches: int) -> list[Any]:
+        """Remove and return the schedule's batches; empty on ranks that own no data."""
+        batches = []
+        for _ in range(num_microbatches):
+            if self._prefetched_batches:
+                batches.append(self._prefetched_batches.popleft())
+            elif self._data_iterator is None:
+                break
+            else:
+                batches.append(next(self._data_iterator))
+        return batches
+
+    def with_batches(
+        self, batches: list[Any], static_stage: Optional[str] = None
+    ) -> "PipelineTokenPrefetchIterator":
+        """Return a wrapper that replays ``batches`` with this schedule's tokens.
+
+        With ``static_stage`` set, distributed tokens are first copied into a persistent buffer
+        for that stage, so a captured CUDA graph reads this step's tokens on every replay. In
+        ``token_spec`` mode the tokens are derived from the replayed batch itself, which the
+        caller already keeps in static buffers.
+        """
+        tokens = list(self._pipeline_tokens)
+        if static_stage is not None and tokens:
+            stacked = torch.stack(tokens)
+            static = _STATIC_PIPELINE_TOKENS.get(static_stage)
+            if static is None or static.shape != stacked.shape or static.device != stacked.device:
+                static = stacked.clone()
+                _STATIC_PIPELINE_TOKENS[static_stage] = static
+            else:
+                static.copy_(stacked)
+            tokens = list(static.unbind(0))
+        return PipelineTokenPrefetchIterator(
+            data_iterator=None,
+            prefetched_batches=batches,
+            pipeline_tokens=tokens,
+            token_spec=self._token_spec,
+        )
+
+
+# Per-stage ("training"/"validation") token buffers read by captured full-iteration graphs.
+_STATIC_PIPELINE_TOKENS: dict[str, torch.Tensor] = {}
+
+
+def prepare_tokens_for_pipeline(
+    data_iterator,
+    num_microbatches: int,
+    micro_batch_size: int,
+    sequence_length: int,
+    pp_group,
+    tp_group,
+) -> PipelineTokenPrefetchIterator:
+    """Distribute every Engram microbatch's tokens before pipeline scheduling starts.
+
+    A blocking PP collective inside ``forward_step`` deadlocks a non-interleaved pipeline:
+    stage zero enters the collective before sending its activation while the next stage waits
+    for that activation. This helper performs all token collectives before the schedule. On the
+    first PP stage, the TP source prefetches all microbatches and broadcasts one stacked token
+    tensor to its TP peers; each TP coordinate then broadcasts to the matching PP group. Data
+    availability is broadcast first so an exhausted iterator fails on every rank instead of
+    hanging the peers inside the token broadcast.
+    """
+    # Under VPP the scheduler hands each model chunk its own iterator and indexes the list
+    # itself before calling forward_step, so every chunk ends up with its own wrapper and no
+    # virtual-stage index has to be threaded anywhere. Tokens depend only on the microbatch,
+    # never on the chunk, so one prefetch feeds them all.
+    chunk_iterators = data_iterator if isinstance(data_iterator, list) else [data_iterator]
+    is_virtual = isinstance(data_iterator, list)
+    token_source = chunk_iterators[0] if chunk_iterators else None
+
+    def _wrap(per_chunk_tokens, prefetched, token_spec=None):
+        wrappers = [
+            PipelineTokenPrefetchIterator(
+                data_iterator=chunk_iterator,
+                # Only the chunk that was drained has batches to replay; the others still own
+                # an unconsumed iterator that yields the same microbatches.
+                prefetched_batches=prefetched if index == 0 else [],
+                pipeline_tokens=list(per_chunk_tokens),
+                token_spec=token_spec,
+            )
+            for index, chunk_iterator in enumerate(chunk_iterators)
+        ]
+        return wrappers if is_virtual else wrappers[0]
+
+    padded_shape = (micro_batch_size, sequence_length)
+    pp_rank = get_pg_rank(pp_group)
+    tp_rank = get_pg_rank(tp_group)
+    pp_size = get_pg_size(pp_group)
+    tp_size = get_pg_size(tp_group)
+    device = torch.cuda.current_device() if torch.cuda.is_available() else torch.device("cpu")
+    prefetched_batches = []
+    source_failure = None
+    source_exception = None
+
+    if pp_size == 1 and tp_size == 1:
+        # Nothing to distribute: draining the schedule's whole global batch up front would
+        # only hold every microbatch resident for no benefit.
+        return _wrap([], [], token_spec=(micro_batch_size, sequence_length, device))
+
+    if pp_rank == 0 and tp_rank == 0:
+        microbatch_tokens = []
+        try:
+            if token_source is None:
+                raise RuntimeError("The first pipeline stage TP source must own Engram data.")
+            for _ in range(num_microbatches):
+                batch = next(token_source)
+                prefetched_batches.append(batch)
+                microbatch_tokens.append(
+                    _pipeline_tokens_from_batch(batch, micro_batch_size, sequence_length, device)
+                )
+            stacked_tokens = torch.stack(microbatch_tokens).contiguous()
+        except StopIteration:
+            source_failure = "the Engram data iterator was exhausted during token prefetch"
+        except Exception as error:  # pylint: disable=broad-except
+            # Any source-side prefetch failure must reach the peers through the availability
+            # flag, or they hang in the token broadcast until the NCCL watchdog fires.
+            source_failure = f"Engram token prefetch failed on the source rank: {error}"
+            source_exception = error
     else:
-        if args.dynamic_context_parallel:
-            seq_len = torch.tensor(0, dtype=torch.int32, device=torch.cuda.current_device())
-            _broadcast(seq_len)
-            shape = seq_len.item()
-        else:
-            shape = (args.micro_batch_size, args.seq_length)
-
-        tokens = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
-        labels = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
-        loss_mask = torch.empty(shape, dtype=torch.float32, device=torch.cuda.current_device())
-        padding_mask = (
-            torch.empty(shape, dtype=torch.bool, device=torch.cuda.current_device())
-            if needs_padding_mask
-            else None
-        )
-        if args.create_attention_mask_in_dataloader:
-            shape_attention_mask = (
-                (args.micro_batch_size, 1, args.seq_length, args.seq_length)
-                if not args.dynamic_context_parallel
-                else (1, 1, shape[0], shape[0])
-            )
-            attention_mask = torch.empty(
-                shape_attention_mask, dtype=torch.bool, device=torch.cuda.current_device()
-            )
-        else:
-            attention_mask = None
-        position_ids = torch.empty(shape, dtype=torch.int64, device=torch.cuda.current_device())
-        cu_seqlens = None
-        if args.dynamic_context_parallel or args.sft:
-            max_seqlen = torch.empty(1, dtype=torch.int32, device=torch.cuda.current_device())
-        else:
-            max_seqlen = None
-
-        local_cp_size = (
-            torch.empty(1, dtype=torch.int32, device=torch.cuda.current_device())
-            if args.dynamic_context_parallel
-            else None
+        stacked_tokens = torch.empty(
+            (num_microbatches, *padded_shape), dtype=torch.int64, device=device
         )
 
-        def _broadcast_cu_seqlens():
-            if getattr(args, 'cuda_graph_impl', 'none') == 'full_iteration':
-                return None
-            dev = torch.cuda.current_device()
+    def _broadcast_from_source(tensor, group):
+        return torch.distributed.broadcast(
+            tensor, src=torch.distributed.get_global_rank(group, 0), group=group
+        )
 
-            n = torch.empty((), dtype=torch.int64, device=dev)
-            _broadcast(n)
-            n = int(n.item())
+    # Broadcast availability before the payload so every rank raises together.
+    data_available = torch.tensor([int(source_failure is None)], dtype=torch.int32, device=device)
+    if pp_rank == 0 and tp_size > 1:
+        _broadcast_from_source(data_available, tp_group)
+    if pp_size > 1:
+        _broadcast_from_source(data_available, pp_group)
+    if not bool(data_available.item()):
+        # The source rank re-raises the original error; peers only know the flag.
+        if source_exception is not None:
+            raise source_exception
+        raise RuntimeError(source_failure or "the Engram token prefetch source reported no data")
 
-            if n == 0:
-                cu_seqlens = torch.empty(0, dtype=torch.int32, device=dev)
-            else:
-                cu_seqlens = torch.empty((args.micro_batch_size, n), dtype=torch.int32, device=dev)
-            _broadcast(cu_seqlens)
+    if pp_rank == 0 and tp_size > 1:
+        _broadcast_from_source(stacked_tokens, tp_group)
+    if pp_size > 1:
+        _broadcast_from_source(stacked_tokens, pp_group)
 
-            return cu_seqlens if n > 0 else None
+    return _wrap(stacked_tokens.unbind(0), prefetched_batches)
 
-        if args.pipeline_model_parallel_size == 1 or mtp_on_this_rank:
-            _broadcast(tokens)
-            _broadcast(labels)
-            _broadcast(loss_mask)
-            _broadcast(padding_mask)
-            _broadcast(attention_mask)
-            _broadcast(position_ids)
-            cu_seqlens = _broadcast_cu_seqlens()
-            _broadcast(max_seqlen)
-            _broadcast(local_cp_size)
 
-        elif mpu.is_pipeline_first_stage():
-            labels = None
-            loss_mask = None
-
-            _broadcast(tokens)
-            _broadcast(padding_mask)
-            _broadcast(attention_mask)
-            _broadcast(position_ids)
-            cu_seqlens = _broadcast_cu_seqlens()
-            _broadcast(max_seqlen)
-
-        elif mpu.is_pipeline_last_stage():
-            # Multi-Token Prediction (MTP) layers need tokens and position_ids to calculate embedding.
-            # Currently the Multi-Token Prediction (MTP) layers is fixed on the last stage, so we need
-            # to broadcast tokens and position_ids to all of the tensor parallel ranks on the last stage.
-            tokens = None
-            position_ids = None
-            cu_seqlens = None
-            max_seqlen = None
-
-            _broadcast(labels)
-            _broadcast(loss_mask)
-            _broadcast(padding_mask)
-            _broadcast(attention_mask)
-
-        else:
-            tokens = None
-            labels = None
-            loss_mask = None
-            attention_mask = None
-            position_ids = None
-            cu_seqlens = None
-            max_seqlen = None
-            local_cp_size = None
-
-            _broadcast(padding_mask)
-
-        batch = {
-            'tokens': tokens,
-            'labels': labels,
-            'loss_mask': loss_mask,
-            'padding_mask': padding_mask,
-            'attention_mask': attention_mask,
-            'position_ids': position_ids,
-            'cu_seqlens': cu_seqlens,
-            'max_seqlen': max_seqlen,
-            'local_cp_size': local_cp_size,
-        }
-
-    return batch
+def get_pipeline_prefetched_tokens(data_iterator) -> torch.Tensor:
+    """Consume the token batch prepared before the current pipeline schedule."""
+    if not isinstance(data_iterator, PipelineTokenPrefetchIterator):
+        raise RuntimeError(
+            "Engram requires pipeline tokens to be prepared before forward/backward scheduling."
+        )
+    return data_iterator.pop_pipeline_tokens()
 
 
 def update_use_dist_ckpt(args):
@@ -952,7 +963,7 @@ def to_empty_if_meta_device(module: torch.nn.Module, *, device: torch.device, re
     accidently overwrite buffers with precomputed values during construction. Given the
     goal is to only materialize those tensors on meta device, this function checks the
     device first and only move the tensor to the destination if it is not on meta device.
-
+   
     Args:
         module: The target module to apply this transformation.
         device: The desired device of the parameters
@@ -967,7 +978,9 @@ def to_empty_if_meta_device(module: torch.nn.Module, *, device: torch.device, re
         else:
             return tensor.to(device)
 
-    return module._apply(lambda t: _empty_like_if_meta(t, device=device), recurse=recurse)
+    return module._apply(
+        lambda t: _empty_like_if_meta(t, device=device), recurse=recurse
+    )
 
 
 def get_nvtx_range():
@@ -982,7 +995,7 @@ def get_nvtx_range():
         time: If True, also track with Megatron timers (default: False)
         log_level: Timer log level (0=always, 1=default, 2=verbose). Default: 1
     """
-    from megatron.core.utils import nvtx_range as core_nvtx_range
+    from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
     @contextmanager
     def nvtx_range(msg, time=False, log_level=1):
@@ -990,9 +1003,10 @@ def get_nvtx_range():
             timers = get_timers()
             timers(msg, log_level=log_level).start()
         try:
-            with core_nvtx_range(msg):
-                yield
+            nvtx_range_push(msg)
+            yield
         finally:
+            nvtx_range_pop(msg)
             if time:
                 timers(msg, log_level=log_level).stop()
 
@@ -1003,7 +1017,6 @@ def has_nvrx_installed():
     """Checks if nvidia-resiliency-ext is installed."""
     try:
         import nvidia_resiliency_ext
-
         return True
     except (ImportError, ModuleNotFoundError):
         return False
@@ -1032,7 +1045,5 @@ def get_local_rank_preinit() -> int:
     if slurm_local_rank is not None:
         return slurm_local_rank
 
-    warnings.warn(
-        "Could not determine local rank from LOCAL_RANK or SLURM_LOCALID. Defaulting to local rank 0."
-    )
+    warnings.warn("Could not determine local rank from LOCAL_RANK or SLURM_LOCALID. Defaulting to local rank 0.")
     return 0

@@ -17,7 +17,6 @@ from megatron.core.tensor_parallel.random import (
     prime_cuda_rng_states_for_graph_capture,
 )
 from megatron.core.transformer.cuda_graphs import capture_constants
-from megatron.core.transformer.experimental_attention_variant import dsa_logging
 
 logger = logging.getLogger(__name__)
 
@@ -175,21 +174,14 @@ def copy_tensors_in_struct(src):
 def clone_tensors_in_struct(tgt, src):
     """Copy src to pre-existing tensors in tgt."""
     if isinstance(src, tuple):
-        if not isinstance(tgt, tuple) or len(tgt) != len(src):
-            return copy_tensors_in_struct(src)
-        return tuple(clone_tensors_in_struct(t, s) for t, s in zip(tgt, src))
+        raise Exception(f"Unsupported copy for tuple yet: {type(src)}")
     elif isinstance(src, list):
-        if not isinstance(tgt, list) or len(tgt) != len(src):
-            return copy_tensors_in_struct(src)
         for i in range(len(src)):
             if isinstance(src[i], (tuple, list, dict, torch.Tensor)):
-                tgt[i] = clone_tensors_in_struct(tgt[i], src[i])
+                clone_tensors_in_struct(tgt[i], src[i])
             else:
                 tgt[i] = src[i]
-        return tgt
     elif isinstance(src, dict):
-        if not isinstance(tgt, dict):
-            return copy_tensors_in_struct(src)
         for k in src:
             if isinstance(src[k], (tuple, list, dict, torch.Tensor)):
                 clone_tensors_in_struct(tgt[k], src[k])
@@ -199,6 +191,76 @@ def clone_tensors_in_struct(tgt, src):
         tgt.copy_(src, non_blocking=True)
     else:
         raise Exception(f"Expect top-level as container type but got: {type(src)}")
+
+
+# Optional callable applied to every drained microbatch before it reaches the schedule (see
+# set_pre_graph_batch_transform).
+_pre_graph_batch_transform = None
+
+
+def set_pre_graph_batch_transform(transform):
+    """Register a transform applied to every microbatch drained for a full-iteration step.
+
+    ``FullCudaGraphWrapper`` drains the schedule's microbatches before running it; the transform
+    runs there, eagerly and outside any capture, so it may synchronize with the host and
+    allocate data-dependent shapes. It must return a batch whose tensor shapes do not depend on
+    the data (they become static graph inputs). Pass None to clear it.
+    """
+    global _pre_graph_batch_transform
+    _pre_graph_batch_transform = transform
+
+
+def drain_microbatches(data_iterator, num_microbatches):
+    """Read the schedule's microbatches from ``data_iterator``.
+
+    An iterator that carries per-schedule state for ``forward_step`` (it defines
+    ``take_batches`` / ``with_batches``, e.g. the Engram token-prefetch wrapper) drains itself,
+    and may own no batches on ranks that read no data. A registered pre-graph batch transform
+    is applied to every batch.
+    """
+    take_batches = getattr(data_iterator, 'take_batches', None)
+    if take_batches is not None:
+        batches = take_batches(num_microbatches)
+    else:
+        batches = [next(data_iterator) for _ in range(num_microbatches)]
+    if _pre_graph_batch_transform is not None:
+        batches = [_pre_graph_batch_transform(batch) for batch in batches]
+    return batches
+
+
+def replay_iterator(data_iterator, batches, static_stage=None):
+    """Return an iterator over ``batches`` that keeps ``data_iterator``'s per-schedule state.
+
+    ``static_stage`` asks the wrapper to keep any state that ``forward_step`` reads in static
+    buffers for that stage, because a captured graph replays against those addresses.
+    """
+    with_batches = getattr(data_iterator, 'with_batches', None)
+    if with_batches is not None:
+        return with_batches(batches, static_stage)
+    return iter(batches)
+
+
+def reset_param_gather_dispatch_for_capture(model):
+    """Make the capture record every overlapped parameter all-gather.
+
+    With ``overlap_param_gather`` the DDP forward pre-hooks dispatch a bucket group's
+    all-gather only while it is marked undispatched; a capture records exactly what the hooks
+    do in that one step, and replays repeat it with no Python. An eager synchronization before
+    the capture (``force_param_sync`` ahead of a checkpoint save, or disabling the hooks around
+    evaluation) leaves every group marked dispatched, so the graph would gather nothing and
+    ranks would keep stale copies of the parameters they do not own on every later replay.
+    Reset that state for each model chunk whose hooks drive the all-gather.
+    """
+    for chunk in model if isinstance(model, list) else [model]:
+        if not getattr(chunk, "use_forward_hook", False):
+            continue
+        if not chunk.remove_forward_pre_hook_handles:
+            # Hooks disabled: the caller drives parameter sync itself.
+            continue
+        if chunk.overlap_param_gather_with_optimizer_step:
+            # The optimizer step dispatches the all-gather; the hooks only wait.
+            continue
+        chunk.reset_param_sync_dispatch_state()
 
 
 # Class to copy dataloader output to static CUDA tensors for CUDA graph input. This
@@ -239,10 +301,7 @@ class StaticBufferLoader:
                     StaticBufferLoader.static_buffers[stage][microbatch], inputs
                 )
         torch.cuda.current_stream().wait_stream(self.stream)
-        # Shallow-copy so callers may replace or remove top-level entries to tailor the
-        # batch to their pipeline stage without mutating the cached static buffer. Nested
-        # containers and the tensors themselves are still shared with the buffer.
-        return StaticBufferLoader.static_buffers[stage][microbatch].copy()
+        return StaticBufferLoader.static_buffers[stage][microbatch]
 
 
 class FullCudaGraphWrapper:
@@ -260,35 +319,25 @@ class FullCudaGraphWrapper:
 
     def data_read(self, data_iterator, model, training, num_microbatches):
         """Read all microbatch inputs from Dataloader and copy to static buffers."""
+        stage = 'training' if training else 'validation'
+
+        def _static_replay(iterator):
+            batches = drain_microbatches(iterator, num_microbatches)
+            static_batches = [
+                self.static_loader(batch, stage, b) for b, batch in enumerate(batches)
+            ]
+            return replay_iterator(iterator, static_batches, static_stage=stage)
+
         if not isinstance(model, list) or len(model) == 1:
             assert not isinstance(data_iterator, list) or len(data_iterator) == 1
             iterator0 = data_iterator if not isinstance(data_iterator, list) else data_iterator[0]
-            data_list = []
-            if iterator0 is not None:
-                for b in range(num_microbatches):
-                    data_list.append(
-                        self.static_loader(
-                            next(iterator0), 'training' if training else 'validation', b
-                        )
-                    )
-                data_list = [iter(data_list)]
-            else:
-                data_list.append(None)
+            data_list = [_static_replay(iterator0) if iterator0 is not None else None]
         else:
             assert isinstance(data_iterator, list) and len(data_iterator) == len(model)
-            data_list = []
-            for i in range(len(model)):
-                if data_iterator[i] is not None:
-                    data_list_i = []
-                    for b in range(num_microbatches):
-                        data_list_i.append(
-                            self.static_loader(
-                                next(data_iterator[i]), 'training' if training else 'validation', b
-                            )
-                        )
-                    data_list.append(iter(data_list_i))
-                else:
-                    data_list.append(None)
+            data_list = [
+                _static_replay(iterator) if iterator is not None else None
+                for iterator in data_iterator
+            ]
         return data_list
 
     def __call__(self, *args, **kwargs):
@@ -316,14 +365,6 @@ class FullCudaGraphWrapper:
         training_str = 'training' if training else 'validation'
         curr_iteration = self.curr_iter(training_str)
         if curr_iteration == self.cuda_graph_warmup_steps:
-            captures_dsa_metric_writes = dsa_logging.get_dsa_metric_tracker_size(model) > 0
-            if (
-                captures_dsa_metric_writes
-                and dsa_logging.DSAIndexerLossLoggingHelper.tracker.get("agreed_size") is None
-            ):
-                raise RuntimeError(
-                    "DSA metric tracker must be initialized before CUDA Graph capture."
-                )
             logger.info(f'Capture CUDA graph for {training_str}!!!')
             if hasattr(torch.autograd.graph, 'set_override_stale_capture_stream'):
                 torch.autograd.graph.set_override_stale_capture_stream(True)
@@ -334,14 +375,8 @@ class FullCudaGraphWrapper:
                     'if autograd nodes hold stale references to non-capturing streams. '
                     'Upgrade to a PyTorch build that includes pytorch/pytorch#180090.'
                 )
+            reset_param_gather_dispatch_for_capture(model)
             torch.distributed.barrier()
-            # Release cached blocks reserved during the eager warmup iterations
-            # before the capture allocates its private pool: the two pools
-            # coexist for the lifetime of the graph, and warmup fragmentation
-            # (reserved-but-unallocated blocks) otherwise counts against the
-            # capture's headroom.
-            gc.collect()
-            torch.cuda.empty_cache()
             assert FullCudaGraphWrapper.cuda_graph[training_str] is None
             FullCudaGraphWrapper.cuda_graph[training_str] = torch.cuda.CUDAGraph()
             if cudagraph_needs_generator_registration():

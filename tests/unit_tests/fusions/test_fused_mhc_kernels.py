@@ -18,7 +18,6 @@ from torch import Tensor
 from megatron.core.fusions.fused_mhc_kernels import is_cutile_available, is_triton_available
 from megatron.core.transformer.hyper_connection import (
     native_h_aggregate,
-    native_h_aggregate_into,
     native_h_post_bda,
     native_proj_rms,
     native_sinkhorn,
@@ -42,6 +41,24 @@ FWD_ATOL, FWD_RTOL = 2e-2, 2e-2
 BWD_ATOL, BWD_RTOL = 5e-2, 5e-2
 RAND_LO, RAND_HI = -0.1, 0.1
 COSINE_SIM_THRESH = 0.999
+
+
+def test_all_mhc_backends_declare_determinism():
+    """Every concrete backend declares a valid bit-exact determinism status."""
+    from megatron.core.fusions.fused_mhc_kernels import MHC_BACKEND_DETERMINISM
+
+    valid_statuses = {"deterministic", "nondeterministic", "unknown"}
+    assert set(MHC_BACKEND_DETERMINISM) == {"native", "triton", "cutile"}
+    assert set(MHC_BACKEND_DETERMINISM.values()) <= valid_statuses
+
+
+def test_hyper_connection_module_declares_its_h_res_slot():
+    """mHC mixes the streams through the Sinkhorn-projected H_res these kernels compute, so the
+    module's h_res slot carries a tensor. Callers that capture or replay that slot (the hybrid
+    wrapper's partial-MoE CUDA graph) read the flag instead of testing the variant name."""
+    from megatron.core.transformer.hyper_connection import HyperConnectionModule
+
+    assert HyperConnectionModule.produces_h_res is True
 
 
 def _assert_cosine_similar(a: Tensor, b: Tensor, threshold: float, msg: str = ""):
@@ -217,21 +234,6 @@ class TestFusedSinkhorn:
 class TestNativeHAggregate:
     """Tests for native_h_aggregate."""
 
-    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-    @pytest.mark.parametrize("grad_enabled", [False, True])
-    def test_caller_owned_forward_matches_allocating_path(self, dtype, grad_enabled):
-        """A fixed graph input must receive the same aggregate without intermediate rounding."""
-        torch.manual_seed(1234)
-        x = torch.randn(8, 1, 2, 64, device=DEVICE, dtype=dtype, requires_grad=True)
-        h_pre = torch.randn(8, 1, 2, device=DEVICE, dtype=dtype, requires_grad=True)
-        out = torch.full((8, 1, 64), float("nan"), device=DEVICE, dtype=dtype)
-        pointer = out.data_ptr()
-        with torch.set_grad_enabled(grad_enabled):
-            expected = native_h_aggregate(x, h_pre)
-            actual = native_h_aggregate_into(x, h_pre, out)
-        assert actual.data_ptr() == pointer
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
     @pytest.mark.parametrize("s,b,n,C", [(2, 4, 4, 1024), (1, 1, 2, 256)])
     def test_fwd_bwd_vs_torch_reference(self, s, b, n, C):
         _info()
@@ -252,72 +254,6 @@ class TestNativeHAggregate:
         torch.testing.assert_close(of, oref, atol=FWD_ATOL, rtol=FWD_RTOL)
         torch.testing.assert_close(xf.grad, xr.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
         torch.testing.assert_close(hf.grad, hr.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
-
-    def test_caller_owned_output_preserves_pointer_and_gradients(self):
-        x_data = _rand(2, 3, 4, 64)
-        h_data = _rand(2, 3, 4)
-        grad_out = _rand(2, 3, 64)
-
-        xf = x_data.clone().requires_grad_(True)
-        hf = h_data.clone().requires_grad_(True)
-        arena_view = torch.empty(2, 3, 64, dtype=xf.dtype, device=xf.device)
-        expected_ptr = arena_view.data_ptr()
-        of = native_h_aggregate_into(xf, hf, arena_view)
-        assert of.data_ptr() == expected_ptr
-        of.backward(grad_out)
-
-        xr = x_data.clone().requires_grad_(True)
-        hr = h_data.clone().requires_grad_(True)
-        oref = _ref_h_aggregate(xr, hr)
-        oref.backward(grad_out)
-
-        torch.testing.assert_close(of, oref, atol=FWD_ATOL, rtol=FWD_RTOL)
-        torch.testing.assert_close(xf.grad, xr.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
-        torch.testing.assert_close(hf.grad, hr.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
-
-    def test_torch_fallback_grad_h_upcasts_before_the_product(self):
-        """The torch fallback must compute grad_h exactly like its fp32 siblings.
-
-        ``FusedHAggregateInto.backward`` routes here whenever cuTile is absent,
-        which includes ordinary Triton-only builds, so a precision difference
-        here would make the numerics of a run depend on whether cuTile happens to
-        be installed.
-        """
-        from megatron.core.fusions.fused_mhc_kernels import _torch_h_aggregate_bwd
-
-        # Seeded: this asserts on error magnitudes, so the inputs must not vary
-        # run to run.
-        torch.manual_seed(1234)
-        s, b, n, C = 2, 2, 4, 2048
-        x_data = _rand(s, b, n, C)
-        h_data = _rand(s, b, n)
-        grad_out = _rand(s, b, C)
-
-        xr = x_data.clone().requires_grad_(True)
-        hr = h_data.clone().requires_grad_(True)
-        arena_view = torch.empty(s, b, C, dtype=xr.dtype, device=xr.device)
-        native_h_aggregate_into(xr, hr, arena_view).backward(grad_out)
-
-        _, fallback_grad_h = _torch_h_aggregate_bwd(grad_out, x_data, h_data)
-        # Same reduction, same inputs, same precision -> bitwise identical.
-        assert torch.equal(fallback_grad_h, hr.grad)
-
-        # What the upcast buys, measured against an fp64 reference. Note this
-        # compares the *pre-cast* reductions: grad_h is returned in h_pre's dtype,
-        # and that final bf16 rounding is ~one ulp of the result, which swamps the
-        # difference the upcast makes. It is also specifically the elementwise
-        # product that matters -- torch.sum already accumulates a bf16 input in
-        # fp32, so rounding each go*x product to bf16 first is the whole cost.
-        reference = torch.sum(grad_out.unsqueeze(2).double() * x_data.double(), dim=-1)
-        upcast = torch.sum(grad_out.unsqueeze(2).float() * x_data.float(), dim=-1)
-        bf16_product = torch.sum(grad_out.unsqueeze(2) * x_data, dim=-1)
-
-        upcast_error = (upcast.double() - reference).abs().max()
-        bf16_error = (bf16_product.double() - reference).abs().max()
-        assert bf16_error > 10 * upcast_error, (
-            f"a bf16 product ({bf16_error}) is no longer materially worse than an fp32 one "
-            f"({upcast_error}), so this test no longer discriminates."
-        )
 
 
 class TestFusedHAggregate:
@@ -342,30 +278,6 @@ class TestFusedHAggregate:
         of.backward(grad_out)
 
         # -- reference path --
-        xr = x_data.clone().requires_grad_(True)
-        hr = h_data.clone().requires_grad_(True)
-        oref = _ref_h_aggregate(xr, hr)
-        oref.backward(grad_out)
-
-        torch.testing.assert_close(of, oref, atol=FWD_ATOL, rtol=FWD_RTOL)
-        torch.testing.assert_close(xf.grad, xr.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
-        torch.testing.assert_close(hf.grad, hr.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
-
-    def test_caller_owned_output_preserves_pointer_and_gradients(self):
-        from megatron.core.fusions.fused_mhc_kernels import fused_h_aggregate_into
-
-        x_data = _rand(2, 3, 4, 64)
-        h_data = _rand(2, 3, 4)
-        grad_out = _rand(2, 3, 64)
-
-        xf = x_data.clone().requires_grad_(True)
-        hf = h_data.clone().requires_grad_(True)
-        arena_view = torch.empty(2, 3, 64, dtype=xf.dtype, device=xf.device)
-        expected_ptr = arena_view.data_ptr()
-        of = fused_h_aggregate_into(xf, hf, arena_view)
-        assert of.data_ptr() == expected_ptr
-        of.backward(grad_out)
-
         xr = x_data.clone().requires_grad_(True)
         hr = h_data.clone().requires_grad_(True)
         oref = _ref_h_aggregate(xr, hr)
@@ -1692,55 +1604,6 @@ class TestFusedProjRmsComputeHKeepFp32:
             assert torch.isfinite(t).all()
 
 
-class TestCutileHAggregateBackwardReduction:
-    """Regression: h_aggregate backward is the only other cuTile-only op.
-
-    `grad_h` is a reduction over the hidden dimension; evaluating the product
-    in bf16 before the fp32 accumulate made it ~2.5x noisier than the torch
-    reference at production widths.
-    """
-
-    @_require_cutile
-    @pytest.mark.parametrize("tokens,n,C", [(8192, 4, 1536), (2048, 4, 4096)])
-    def test_grad_h_reduction_not_worse_than_torch(self, tokens, n, C):
-        """cuTile grad_h must be at least as accurate as the torch reference."""
-        from megatron.core.fusions.fused_mhc_kernels import (
-            _cutile_h_aggregate_bwd,
-            _torch_h_aggregate_bwd,
-        )
-
-        _info()
-        s, b = 1, tokens
-        x = torch.randn(s, b, n, C, device=DEVICE, dtype=torch.float32).to(DTYPE)
-        h_pre = (torch.rand(s, b, n, device=DEVICE, dtype=torch.float32) + 0.5).to(DTYPE)
-        go = torch.randn(s, b, C, device=DEVICE, dtype=torch.float32).to(DTYPE)
-
-        goe = go.double().unsqueeze(2)
-        ref_gx = goe * h_pre.double().unsqueeze(-1)
-        ref_gh = (goe * x.double()).sum(-1)
-
-        def rel(a: Tensor, r: Tensor) -> float:
-            a, r = a.double().flatten(), r.double().flatten()
-            return ((a - r).pow(2).mean().sqrt() / r.pow(2).mean().sqrt()).item()
-
-        t_gx, t_gh = _torch_h_aggregate_bwd(go, x, h_pre)
-        c_gx, c_gh = _cutile_h_aggregate_bwd(go, x, h_pre)
-
-        # grad_x is a pure elementwise product — it must stay bit-identical.
-        assert torch.equal(c_gx, t_gx)
-        # A bf16 product before the fp32 accumulate showed up here as ~2.5x.
-        assert rel(c_gh, ref_gh) <= rel(t_gh, ref_gh) * 1.1
-
-
-def test_all_mhc_backends_declare_determinism():
-    """Every concrete backend declares a valid bit-exact determinism status."""
-    from megatron.core.fusions.fused_mhc_kernels import MHC_BACKEND_DETERMINISM
-
-    valid_statuses = {"deterministic", "nondeterministic", "unknown"}
-    assert set(MHC_BACKEND_DETERMINISM) == {"native", "triton", "cutile"}
-    assert set(MHC_BACKEND_DETERMINISM.values()) <= valid_statuses
-
-
 class TestExplicitBackendDispatch:
     """Configuration-driven dispatch must be strict and stable through backward."""
 
@@ -1867,3 +1730,43 @@ class TestExplicitBackendDispatch:
 
         assert seen == [("forward", "triton"), ("backward", "triton")]
         assert all(tensor.grad is not None for tensor in (h_res, residual, h_post, x, bias))
+
+
+class TestCutileHAggregateBackwardReduction:
+    """Regression: h_aggregate backward is the only other cuTile-only op.
+
+    `grad_h` is a reduction over the hidden dimension; evaluating the product
+    in bf16 before the fp32 accumulate made it ~2.5x noisier than the torch
+    reference at production widths.
+    """
+
+    @_require_cutile
+    @pytest.mark.parametrize("tokens,n,C", [(8192, 4, 1536), (2048, 4, 4096)])
+    def test_grad_h_reduction_not_worse_than_torch(self, tokens, n, C):
+        """cuTile grad_h must be at least as accurate as the torch reference."""
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _cutile_h_aggregate_bwd,
+            _torch_h_aggregate_bwd,
+        )
+
+        _info()
+        s, b = 1, tokens
+        x = torch.randn(s, b, n, C, device=DEVICE, dtype=torch.float32).to(DTYPE)
+        h_pre = (torch.rand(s, b, n, device=DEVICE, dtype=torch.float32) + 0.5).to(DTYPE)
+        go = torch.randn(s, b, C, device=DEVICE, dtype=torch.float32).to(DTYPE)
+
+        goe = go.double().unsqueeze(2)
+        ref_gx = goe * h_pre.double().unsqueeze(-1)
+        ref_gh = (goe * x.double()).sum(-1)
+
+        def rel(a: Tensor, r: Tensor) -> float:
+            a, r = a.double().flatten(), r.double().flatten()
+            return ((a - r).pow(2).mean().sqrt() / r.pow(2).mean().sqrt()).item()
+
+        t_gx, t_gh = _torch_h_aggregate_bwd(go, x, h_pre)
+        c_gx, c_gh = _cutile_h_aggregate_bwd(go, x, h_pre)
+
+        # grad_x is a pure elementwise product — it must stay bit-identical.
+        assert torch.equal(c_gx, t_gx)
+        # A bf16 product before the fp32 accumulate showed up here as ~2.5x.
+        assert rel(c_gh, ref_gh) <= rel(t_gh, ref_gh) * 1.1

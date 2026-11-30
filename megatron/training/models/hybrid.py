@@ -1,19 +1,22 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import logging
+import warnings
 from dataclasses import dataclass
-from typing import Any, Callable, ClassVar, Literal
+from typing import Any, Callable, ClassVar, Literal, override
 
 import torch
-from typing_extensions import override
 
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.enums import ModelType
+from megatron.core.models.engram import EngramConfig, apply_engram_to_hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
 )
 from megatron.core.models.hybrid.hybrid_layer_specs import (
+    gated_residual_hybrid_stack_spec,
+    is_gated_residual_norm_free,
     wide_residual_hybrid_inference_stack_spec,
     wide_residual_hybrid_stack_spec,
 )
@@ -52,6 +55,8 @@ class HybridModelConfig(ModelConfig):
 
     builder: ClassVar[str] = "megatron.training.models.hybrid.HybridModelBuilder"
     transformer: TransformerConfig
+    engram_config: EngramConfig | None = None
+    """Hashed n-gram memory (Engram / Qwen PLE) attached to the configured global layers."""
     fp16_lm_cross_entropy: bool = False
     logit_dtype: torch.dtype | None = None
     parallel_output: bool = True
@@ -66,7 +71,7 @@ class HybridModelConfig(ModelConfig):
     size buffers from is TransformerConfig.max_seq_length_per_sample on ``transformer``.
     """
     # HybridModel with no attention has no need for position embeddings, so none is default
-    position_embedding_type: Literal["learned_absolute", "rope", "mrope", "yarn", "none"] = "none"
+    position_embedding_type: Literal["learned_absolute", "rope", "none"] = "none"
     rotary_percent: float = 1.0
     rotary_base: int = 10000
     seq_len_interpolation_factor: float | None = None
@@ -103,26 +108,6 @@ class HybridModelConfig(ModelConfig):
 
     @override
     def __setattr__(self, name: str, value: Any, /) -> None:
-        # Own dataclass fields always live on this object: proxying them only to
-        # the embedded TransformerConfig would leave the class-level default
-        # visible through normal attribute lookup on self whenever
-        # TransformerConfig declares a same-named field (e.g.
-        # ``hybrid_layer_pattern``), silently dropping the configured value.
-        # The value is still mirrored into the transformer config when it
-        # declares the same attribute (``hybrid_layer_pattern`` itself, which
-        # the AttnRes validation reads from TransformerConfig, and
-        # ``rotary_base`` / ``rotary_percent`` on MLATransformerConfig).
-        if name in type(self).__dataclass_fields__:
-            super().__setattr__(name, value)
-            if name == "transformer":
-                return
-            try:
-                transformer = object.__getattribute__(self, "transformer")
-            except AttributeError:
-                return
-            if hasattr(transformer, name):
-                setattr(transformer, name, value)
-            return
         # Use object.__getattribute__ to avoid triggering __getattr__ while
         # `transformer` may not yet exist (e.g. during dataclass __init__).
         try:
@@ -145,7 +130,25 @@ class HybridModelConfig(ModelConfig):
 
 def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
     """Return the configured stack spec, or the default one for the transformer config."""
+    uses_gated_residual = (
+        model_config.transformer.enable_mhc_connections
+        and model_config.transformer.mhc_connection_variant == "gated_residual"
+    )
     if model_config.hybrid_stack_spec is not None:
+        if uses_gated_residual and not is_gated_residual_norm_free(model_config.hybrid_stack_spec):
+            # An explicit spec wins by design, but the gated-residual architecture
+            # has no pre-sublayer norms: a spec that keeps them (e.g. the default
+            # hybrid_stack_spec) normalizes the streams twice. Specs built by
+            # gated_residual_hybrid_stack_spec mark themselves norm-free and are exempt.
+            warnings.warn(
+                "mhc_connection_variant='gated_residual' with an explicitly provided "
+                "hybrid_stack_spec: make sure the spec is norm-free (see "
+                "gated_residual_hybrid_stack_spec) — fused input layernorms in the "
+                "layer specs would normalize the residual streams twice on top of the "
+                "gated-residual group norm.",
+                UserWarning,
+                stacklevel=2,
+            )
         return model_config.hybrid_stack_spec
     use_wide_residual = model_config.transformer.wide_residual is not None
     if model_config.transformer.transformer_impl == "inference_optimized":
@@ -161,6 +164,10 @@ def resolve_hybrid_stack_spec(model_config: HybridModelConfig) -> ModuleSpec:
                 "do not statically construct wide-residual layer classes."
             )
         return get_hybrid_stack_modelopt_spec(local_core_attention=False, remap_te_layernorm=False)
+    if uses_gated_residual:
+        # Norm-free layer specs: the gated-residual group norm replaces
+        # the per-sublayer input layernorms.
+        return gated_residual_hybrid_stack_spec
     return wide_residual_hybrid_stack_spec if use_wide_residual else default_hybrid_stack_spec
 
 
@@ -216,6 +223,19 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         else:
             padded_vocab_size = self._model_config.vocab_size
 
+        engram_config = self._model_config.engram_config
+        if engram_config is not None:
+            # The padded vocabulary is only known here; the stack spec carries the memory to
+            # every transformer layer type, and TransformerLayer builds it only for the
+            # configured global layer numbers.
+            engram_config.validate_vocabulary(padded_vocab_size)
+            hybrid_stack_spec = apply_engram_to_hybrid_stack_spec(
+                hybrid_stack_spec,
+                engram_config,
+                self._model_config.hybrid_layer_pattern,
+                self._model_config.transformer,
+            )
+
         pre_process = (
             pre_process if pre_process is not None else is_pp_first_stage(pg_collection.pp)
         )
@@ -256,7 +276,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         ) = Float16Module,
         model_type: ModelType = ModelType.encoder_or_decoder,
         use_layer_wise_distributed_optimizer: bool = False,
-        use_layer_wise_param_layout: bool | None = None,
+        use_layer_wise_param_layout: bool = True,
     ) -> list[HybridModel]:
         """Build model stages and wrap for distributed training.
 
@@ -271,13 +291,9 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             data_parallel_random_init: Whether to use data parallel random initialization
             mixed_precision_wrapper: Mixed precision wrapper, e.g. ``Float16Module``
             model_type: Deprecated flag, only used for backwards compatibility.
-            use_layer_wise_distributed_optimizer: Whether DDP should route and lay out
-                parameters for the layer-wise distributed optimizer.
-            use_layer_wise_param_layout: Optional LayerWise layout request kept for API
-                parity with main's ModelBuilder path. ``ddp_config.use_layer_wise_param_layout``
-                is the single layout source (True: padded, False: compact). ``None`` defers to
-                it; with DDP and the layer-wise distributed optimizer, an explicit value that
-                disagrees with it raises ``ValueError``.
+            use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
+            use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
+                controls whether to compute and supply a shard-aligned param layout to DDP.
 
         Returns:
             List of model stages.

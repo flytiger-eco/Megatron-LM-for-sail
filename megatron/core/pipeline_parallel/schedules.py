@@ -2,13 +2,14 @@
 
 import contextlib
 from functools import partial
-from itertools import chain, zip_longest
+from itertools import chain
 from typing import Callable, Dict, Iterator, List, Optional, Union
 
 import torch
 from torch.autograd.variable import Variable
 
 from megatron.core import parallel_state
+from megatron.core.extensions.te_cuda_graphs import set_te_cuda_graph_current_microbatch
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -24,7 +25,7 @@ from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
-from megatron.core.transformer.cuda_graphs import create_cudagraphs, set_current_microbatch
+from megatron.core.transformer.cuda_graphs import create_cudagraphs
 from megatron.core.transformer.moe.paged_stash import paged_stash_reset
 from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
 from megatron.core.utils import (
@@ -293,7 +294,7 @@ def _get_experimental_attention_variant_loss_scale_func(config):
     if loss_scale_func is not None:
         return loss_scale_func
 
-    if getattr(config, 'experimental_attention_variant', None) in ('dsa', 'dsv4_hybrid'):
+    if getattr(config, 'experimental_attention_variant', None) in ('dsa', 'dsv4_hybrid', 'qsa'):
         from megatron.core.transformer.experimental_attention_variant.dsa import (
             DSAIndexerLossAutoScaler,
         )
@@ -373,8 +374,6 @@ def forward_step_calc_loss(
         if config.calculate_per_token_loss:
             MoEAuxLossAutoScaler.set_loss_scale(loss_scale)
         else:
-            # See https://github.com/NVIDIA/Megatron-LM/pull/2217 for detailed explanation
-            # of scaling by cp_group_size
             cp_size_for_scaling = cp_group_size if cp_group_size is not None else 1
             MoEAuxLossAutoScaler.set_loss_scale(loss_scale * cp_size_for_scaling / num_microbatches)
 
@@ -498,7 +497,7 @@ def forward_step(
     if is_first_microbatch and hasattr(model, 'set_is_first_microbatch'):
         model.set_is_first_microbatch()
     if current_microbatch is not None:
-        set_current_microbatch(model, current_microbatch)
+        set_te_cuda_graph_current_microbatch(model, current_microbatch)
 
     unwrap_output_tensor = False
     if not isinstance(input_tensor, list):
@@ -778,10 +777,6 @@ def forward_backward_no_pipelining(
 
     if getattr(config, "moe_paged_stash", False):
         paged_stash_reset(enabled=not forward_only, config=config)
-    if getattr(config, 'enable_attention_residuals', False):
-        from megatron.core.transformer.attention_residual import attn_res_source_cache_reset
-
-        attn_res_source_cache_reset()
 
     no_sync_func = config.no_sync_func
     if no_sync_func is None:
@@ -1016,136 +1011,6 @@ def get_schedule_table(num_microbatches, num_model_chunks, microbatch_group_size
     return schedule_table
 
 
-def convert_schedule_table_to_order(num_warmup_microbatches, num_model_chunks, schedule_table):
-    """Convert a tunable schedule lookup table to the te.make_graphed_callables() accepted
-    order format. For example, the tunable schedule table for PP2 N3M5 with VP2 is as below:
-    virtual_microbatch_id | 0 1 2 3 4 5 6 7 8 9
-    microbatch_id         | 0 1 2 0 1 2 3 4 3 4
-    model_chunk_id        | 0 0 0 1 1 1 0 0 1 1
-
-    Then the forward backward separated order is:
-    forward               | 1 1 1 2 2 2 1 1 2 2
-    backward              | -2 -2 -2 -1 -1 -1 -2 -2 -1 -1
-
-    If num_warmup_microbatches is 5, the output order is:
-    1 1 1 2 2 2 -2 1 -2 1 -2 2 -1 2 -1 -1 -2 -2 -1 -1
-    """
-    _, model_chunk_id_table = zip(*schedule_table)
-    forward_order = [chunk_id + 1 for chunk_id in model_chunk_id_table]
-    backward_order = [chunk_id - num_model_chunks for chunk_id in model_chunk_id_table]
-    order = forward_order[:num_warmup_microbatches]
-    for i in range(num_warmup_microbatches, len(forward_order)):
-        order.append(forward_order[i])
-        order.append(backward_order[i - num_warmup_microbatches])
-    if num_warmup_microbatches > 0:
-        order.extend(backward_order[-num_warmup_microbatches:])
-    return order
-
-
-def get_overlap_moe_expert_parallel_comm_order(order, num_layers_per_chunk, capture_wgrad_graph):
-    """
-    This functions gets the order for overlap_moe_expert_parallel_comm schedule for the original
-    chunk-wise order list. Each chunk is transformered to chunks with only 1 layer so that
-    layers between 2 chunks can now overlap with each other while following the graph order.
-    If capture_wgrad_graph is True, the wgrad backward graph is also added to the order by
-    decreasing the layer id by 0.5.
-
-    Args:
-        order (List[int]): The original chunk-wise order list. Positive values represent forward
-            passes for chunks, negative values represent backward passes. The absolute value
-            indicates the chunk ID (1-indexed).
-        num_layers_per_chunk (List[int]): Number of graphable layers in each chunk. The length
-            of this list equals the number of chunks.
-        capture_wgrad_graph (bool): If True, weight gradient computation graphs are added to the
-            order by appending entries with layer_id - 0.5.
-
-    Returns:
-        Tuple[List[float], List[Optional[List[int]]]]: A tuple containing:
-            - new_order: The layer-wise order list where each chunk is expanded to individual
-              layers. Positive values are forward passes, negative values are backward passes.
-              Values with .5 suffix indicate weight gradient computations.
-            - chunk_id_list: A list parallel to new_order. For forward passes, contains
-              [chunk_id, layer_index_within_chunk]. For backward passes, contains None.
-
-    Example:
-        original_order: [1, 2, -2, 1, -1, -1]
-        num_layers_per_chunk: [1, 2]
-        capture_wgrad_graph=True:
-            new_order: [1, 2, 3, 1, -3, -3.5, -2, -2.5, -1, -1.5, -1, -1.5]
-            chunk_id_list: [[0, 0], [1, 0], [1, 1], [0, 0], None,
-                            None, None, None, None, None, None, None]
-        capture_wgrad_graph=False:
-            new_order: [1, 2, 3, 1, -3, -2, -1, -1]
-            chunk_id_list: [[0, 0], [1, 0], [1, 1], [0, 0], None, None, None, None]
-    """
-
-    def _add_order(new_order, chunk_id_list, c_id, layer_id, is_wgrad=False, index=None):
-        if is_wgrad:
-            new_order.append(layer_id - 0.5)
-        else:
-            new_order.append(layer_id)
-        if c_id > 0:
-            chunk_id_list.append([abs(c_id) - 1, index])
-        else:
-            chunk_id_list.append(None)
-
-    new_order = []
-    chunk_id_list = []
-    add_order = partial(_add_order, new_order, chunk_id_list)
-    first_backward_idx, last_forward_idx = None, None
-    for idx, c_id in enumerate(order):
-        if first_backward_idx is None and c_id < 0:
-            first_backward_idx = idx
-        if c_id > 0:
-            last_forward_idx = idx
-
-    def get_layer_range(c_id):
-        num_layers = num_layers_per_chunk[abs(c_id) - 1]
-        num_layers_previous_chunks = sum(num_layers_per_chunk[: abs(c_id) - 1])
-        if c_id > 0:
-            return list(
-                range(num_layers_previous_chunks + 1, num_layers_previous_chunks + num_layers + 1)
-            )
-        return list(range(-num_layers_previous_chunks - num_layers, -num_layers_previous_chunks))
-
-    # warmup stage
-    for c_id in order[:first_backward_idx]:
-        layer_range = get_layer_range(c_id)
-        new_order += layer_range
-        chunk_id_list.extend([abs(c_id) - 1, i] for i in range(len(layer_range)))
-
-    # 1f1b overlap stage
-    if first_backward_idx < last_forward_idx:
-        for c_id_b, c_id_f in zip(
-            order[first_backward_idx : last_forward_idx + 1 : 2],
-            order[first_backward_idx + 1 : last_forward_idx + 1 : 2],
-        ):
-            layer_range_f = get_layer_range(c_id_f)
-            layer_range_b = get_layer_range(c_id_b)
-            index = 0
-            for l_b, l_f in zip_longest(layer_range_b, layer_range_f, fillvalue=0):
-                # always forward graph before backward graph
-                if l_f != 0:
-                    add_order(c_id_f, l_f, index=index)
-                if l_b != 0:
-                    add_order(c_id_b, l_b)
-                    if capture_wgrad_graph and index < len(layer_range_b) - 1:
-                        add_order(c_id_b, l_b, is_wgrad=True)
-                index += 1
-            # last wgrad backward
-            if capture_wgrad_graph and layer_range_b:
-                add_order(c_id_b, layer_range_b[-1], is_wgrad=True)
-
-    # cool down stage, backward graphs only
-    for c_id in order[last_forward_idx + 1 :]:
-        for l_b in get_layer_range(c_id):
-            add_order(c_id, l_b)
-            if capture_wgrad_graph:
-                add_order(c_id, l_b, is_wgrad=True)
-
-    return new_order, chunk_id_list
-
-
 def forward_backward_pipelining_with_interleaving(
     *,
     forward_step_func,
@@ -1212,10 +1077,6 @@ def forward_backward_pipelining_with_interleaving(
 
     if getattr(config, "moe_paged_stash", False):
         paged_stash_reset(enabled=not forward_only, config=config)
-    if getattr(config, 'enable_attention_residuals', False):
-        from megatron.core.transformer.attention_residual import attn_res_source_cache_reset
-
-        attn_res_source_cache_reset()
 
     if config.overlap_p2p_comm and config.batch_p2p_comm:
         raise ValueError("Can not use both overlap_p2p_comm and batch_p2p_comm")
@@ -1315,29 +1176,10 @@ def forward_backward_pipelining_with_interleaving(
 
     model_type = get_model_type(model[0])
 
-    # Every logical PP edge carries the expanded residual stream, including VPP wraparound.
-    hidden_dim = _get_pipeline_hidden_size(config)
-
-    if config.variable_seq_lengths and config.pipeline_p2p_fixed_shape:
-        # Packed THD batches are padded to max_seqlen_per_dp_cp_rank and flattened to batch 1
-        # before the pipeline (same derivation as get_tensor_shapes()); with the shape exchange
-        # skipped this is the receive-buffer shape of every P2P transfer.
-        tensor_shape = [config.max_seqlen_per_dp_cp_rank, 1, hidden_dim]
-    else:
-        tensor_shape = [seq_length, micro_batch_size, hidden_dim]
-        tensor_shape[0] = tensor_shape[0] // cp_group.size()
+    tensor_shape = [seq_length, micro_batch_size, _get_pipeline_hidden_size(config)]
+    tensor_shape[0] = tensor_shape[0] // cp_group.size()
     if config.sequence_parallel:
         tensor_shape[0] = tensor_shape[0] // tp_group.size()
-
-    # Attention residuals: every boundary carries a delta of depth sources plus
-    # the running partial sum, padded to one uniform slice count so the single
-    # tensor_shape used by all interleaved p2p call sites stays valid. The rest
-    # of the depth prefix is reconstructed from a rank-local source cache (see
-    # attention_residual.AttnResStageSources).
-    if getattr(config, 'enable_attention_residuals', False) and pipeline_parallel_size > 1:
-        from megatron.core.transformer.attention_residual import attn_res_uniform_payload_slices
-
-        tensor_shape[0] = tensor_shape[0] * attn_res_uniform_payload_slices(config)
 
     # Compute number of warmup and remaining microbatches.
     # seems only used for vpp
@@ -2269,8 +2111,7 @@ def _get_pipeline_hidden_size(config) -> int:
     """Return the residual width carried across every logical pipeline boundary.
 
     Supported mHC layouts expand at pre_process and contract at post_process.
-    GPTModel keeps mHC MTP with its final decoder layer in the same pipeline chunk,
-    preserving the multistream payload until the local MTP block consumes it.
+    GPTModel rejects mHC with PP and MTP, where the decoder can contract earlier.
     All communicating stages therefore carry every residual stream, including
     the last physical rank sending to the next virtual chunk on the first rank.
     """
@@ -2288,69 +2129,28 @@ def get_tensor_shapes(
     config,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
-    pp_group: Optional[torch.distributed.ProcessGroup] = None,
-    is_recv: bool = True,
 ):
     """Determine tensor shapes for pipeline communication.
 
-    For hyper connections (mHC), intermediate pipeline stages communicate n-stream tensors
-    with dimension hidden_size * num_residual_streams.
-
-    Args:
-        is_recv: If True, compute shape for receiving; if False, for sending.
-                 This matters for hyper connections where first/last stages have different
-                 send/recv dimensions.
-
-    Returns [()] for dynamic ``variable_seq_lengths`` mode, or computed shapes for fixed sequence
-    length mode. Packed sequences may opt into a fixed pipeline shape when they are padded to
-    ``max_seqlen_per_dp_cp_rank``.
+    Returns [()] for variable_seq_lengths mode (shapes exchanged dynamically),
+    or computed shapes for fixed sequence length mode.
     """
     tensor_shapes = []
 
-    use_fixed_packed_shape = config.variable_seq_lengths and config.pipeline_p2p_fixed_shape
-    if config.variable_seq_lengths and not use_fixed_packed_shape:
+    if config.variable_seq_lengths:
         # Shapes exchanged dynamically during P2P communication
         tensor_shapes.append(())
         return tensor_shapes
 
     # Fixed sequence lengths - compute shape
-    if use_fixed_packed_shape:
-        # Packed THD batches are flattened to a single sequence before the pipeline
-        # (data_schedule.py builds `tokens.view(1, total_tokens)`), so the inter-stage
-        # activation is (local_padded_T, 1, H) regardless of micro_batch_size. Mirrors the
-        # static-input derivation in transformer/module.py, which hardcodes batch = 1 on the
-        # THD path for the same reason.
-        effective_seq_length = config.max_seqlen_per_dp_cp_rank
-        effective_micro_batch_size = 1
-    else:
-        effective_seq_length = decoder_seq_length if decoder_seq_length is not None else seq_length
-        effective_seq_length = effective_seq_length // cp_group.size()
-        effective_micro_batch_size = micro_batch_size
+    effective_seq_length = decoder_seq_length if decoder_seq_length is not None else seq_length
+    effective_seq_length = effective_seq_length // cp_group.size()
 
     if config.sequence_parallel:
         effective_seq_length = effective_seq_length // tp_group.size()
 
-    # Attention residuals: intermediate stages exchange all depth sources plus the
-    # running partial sum, concatenated along the sequence dimension. The slice
-    # count is static per boundary and derived from the pipeline layer layout.
-    if getattr(config, 'enable_attention_residuals', False) and pp_group is not None:
-        from megatron.core.transformer.attention_residual import attn_res_payload_slices_for_pp_rank
-
-        pp_rank = pp_group.rank()
-        pp_size = pp_group.size()
-        # The boundary is identified by the rank that RECEIVES the payload.
-        boundary_recv_rank = None
-        if is_recv and pp_rank > 0:
-            boundary_recv_rank = pp_rank
-        elif not is_recv and pp_rank < pp_size - 1:
-            boundary_recv_rank = pp_rank + 1
-        if boundary_recv_rank is not None:
-            effective_seq_length = effective_seq_length * attn_res_payload_slices_for_pp_rank(
-                config, boundary_recv_rank
-            )
-
     tensor_shapes.append(
-        (effective_seq_length, effective_micro_batch_size, _get_pipeline_hidden_size(config))
+        (effective_seq_length, micro_batch_size, _get_pipeline_hidden_size(config))
     )
     return tensor_shapes
 
@@ -2432,17 +2232,6 @@ def forward_backward_pipelining_without_interleaving(
                 raise ValueError(
                     "config.variable_seq_lengths=True required for multi-module pipelines"
                 )
-            # Same reason the line above demands the dynamic protocol: modules exchange
-            # differently-shaped activations across a boundary (e.g. vision encoder -> language
-            # model), which only the per-boundary handshake resolves. pipeline_p2p_fixed_shape
-            # keeps variable_seq_lengths True while skipping that handshake, so it would derive
-            # one config.hidden_size-based shape for every boundary.
-            if config.pipeline_p2p_fixed_shape:
-                raise ValueError(
-                    "pipeline_p2p_fixed_shape is not supported for multi-module pipelines; "
-                    "their inter-module activation shapes differ per boundary and require the "
-                    "dynamic shape exchange."
-                )
             if pg_collection.has_language_model():
                 cp_size = pg_collection.get_language_model_cp_size()
             else:
@@ -2479,10 +2268,6 @@ def forward_backward_pipelining_without_interleaving(
 
     if getattr(config, "moe_paged_stash", False):
         paged_stash_reset(enabled=not forward_only, config=config)
-    if getattr(config, 'enable_attention_residuals', False):
-        from megatron.core.transformer.attention_residual import attn_res_source_cache_reset
-
-        attn_res_source_cache_reset()
 
     # Disable async grad reductions
     no_sync_func = config.no_sync_func
@@ -2546,8 +2331,6 @@ def forward_backward_pipelining_without_interleaving(
         config=config,
         tp_group=tp_group,
         cp_group=cp_group,
-        pp_group=getattr(p2p_communicator, "pp_group", None),
-        is_recv=True,
     )
     send_tensor_shapes = get_tensor_shapes(
         seq_length=seq_length,
@@ -2556,8 +2339,6 @@ def forward_backward_pipelining_without_interleaving(
         config=config,
         tp_group=tp_group,
         cp_group=cp_group,
-        pp_group=getattr(p2p_communicator, "pp_group", None),
-        is_recv=False,
     )
     if adjust_tensor_shapes_fn is not None:
         recv_tensor_shapes, send_tensor_shapes = adjust_tensor_shapes_fn(
@@ -2763,3 +2544,133 @@ def forward_backward_pipelining_without_interleaving(
         create_cudagraphs()
 
     return forward_data_store
+
+
+def convert_schedule_table_to_order(num_warmup_microbatches, num_model_chunks, schedule_table):
+    """Convert a tunable schedule lookup table to the te.make_graphed_callables() accepted
+    order format. For example, the tunable schedule table for PP2 N3M5 with VP2 is as below:
+    virtual_microbatch_id | 0 1 2 3 4 5 6 7 8 9
+    microbatch_id         | 0 1 2 0 1 2 3 4 3 4
+    model_chunk_id        | 0 0 0 1 1 1 0 0 1 1
+
+    Then the forward backward separated order is:
+    forward               | 1 1 1 2 2 2 1 1 2 2
+    backward              | -2 -2 -2 -1 -1 -1 -2 -2 -1 -1
+
+    If num_warmup_microbatches is 5, the output order is:
+    1 1 1 2 2 2 -2 1 -2 1 -2 2 -1 2 -1 -1 -2 -2 -1 -1
+    """
+    _, model_chunk_id_table = zip(*schedule_table)
+    forward_order = [chunk_id + 1 for chunk_id in model_chunk_id_table]
+    backward_order = [chunk_id - num_model_chunks for chunk_id in model_chunk_id_table]
+    order = forward_order[:num_warmup_microbatches]
+    for i in range(num_warmup_microbatches, len(forward_order)):
+        order.append(forward_order[i])
+        order.append(backward_order[i - num_warmup_microbatches])
+    if num_warmup_microbatches > 0:
+        order.extend(backward_order[-num_warmup_microbatches:])
+    return order
+
+
+def get_overlap_moe_expert_parallel_comm_order(order, num_layers_per_chunk, capture_wgrad_graph):
+    """
+    This functions gets the order for overlap_moe_expert_parallel_comm schedule for the original
+    chunk-wise order list. Each chunk is transformered to chunks with only 1 layer so that
+    layers between 2 chunks can now overlap with each other while following the graph order.
+    If capture_wgrad_graph is True, the wgrad backward graph is also added to the order by
+    decreasing the layer id by 0.5.
+
+    Args:
+        order (List[int]): The original chunk-wise order list. Positive values represent forward
+            passes for chunks, negative values represent backward passes. The absolute value
+            indicates the chunk ID (1-indexed).
+        num_layers_per_chunk (List[int]): Number of graphable layers in each chunk. The length
+            of this list equals the number of chunks.
+        capture_wgrad_graph (bool): If True, weight gradient computation graphs are added to the
+            order by appending entries with layer_id - 0.5.
+
+    Returns:
+        Tuple[List[float], List[Optional[List[int]]]]: A tuple containing:
+            - new_order: The layer-wise order list where each chunk is expanded to individual
+              layers. Positive values are forward passes, negative values are backward passes.
+              Values with .5 suffix indicate weight gradient computations.
+            - chunk_id_list: A list parallel to new_order. For forward passes, contains
+              [chunk_id, layer_index_within_chunk]. For backward passes, contains None.
+
+    Example:
+        original_order: [1, 2, -2, 1, -1, -1]
+        num_layers_per_chunk: [1, 2]
+        capture_wgrad_graph=True:
+            new_order: [1, 2, 3, 1, -3, -3.5, -2, -2.5, -1, -1.5, -1, -1.5]
+            chunk_id_list: [[0, 0], [1, 0], [1, 1], [0, 0], None,
+                            None, None, None, None, None, None, None]
+        capture_wgrad_graph=False:
+            new_order: [1, 2, 3, 1, -3, -2, -1, -1]
+            chunk_id_list: [[0, 0], [1, 0], [1, 1], [0, 0], None, None, None, None]
+    """
+
+    def _add_order(new_order, chunk_id_list, c_id, layer_id, is_wgrad=False, index=None):
+        if is_wgrad:
+            new_order.append(layer_id - 0.5)
+        else:
+            new_order.append(layer_id)
+        if c_id > 0:
+            chunk_id_list.append([abs(c_id) - 1, index])
+        else:
+            chunk_id_list.append(None)
+
+    new_order = []
+    chunk_id_list = []
+    add_order = partial(_add_order, new_order, chunk_id_list)
+    first_backward_idx, last_forward_idx = None, None
+    for idx, c_id in enumerate(order):
+        if first_backward_idx is None and c_id < 0:
+            first_backward_idx = idx
+        if c_id > 0:
+            last_forward_idx = idx
+
+    def get_layer_range(c_id):
+        num_layers = num_layers_per_chunk[abs(c_id) - 1]
+        num_layers_previous_chunks = sum(num_layers_per_chunk[: abs(c_id) - 1])
+        if c_id > 0:
+            return list(
+                range(num_layers_previous_chunks + 1, num_layers_previous_chunks + num_layers + 1)
+            )
+        return list(range(-num_layers_previous_chunks - num_layers, -num_layers_previous_chunks))
+
+    # warmup stage
+    for c_id in order[:first_backward_idx]:
+        layer_range = get_layer_range(c_id)
+        new_order += layer_range
+        chunk_id_list.extend([abs(c_id) - 1, i] for i in range(len(layer_range)))
+
+    # 1f1b overlap stage
+    if first_backward_idx < last_forward_idx:
+        for c_id_b, c_id_f in zip(
+            order[first_backward_idx : last_forward_idx + 1 : 2],
+            order[first_backward_idx + 1 : last_forward_idx + 1 : 2],
+        ):
+            layer_range_f = get_layer_range(c_id_f)
+            layer_range_b = get_layer_range(c_id_b)
+            index = 0
+            for l_b, l_f in zip_longest(layer_range_b, layer_range_f, fillvalue=0):
+                # always forward graph before backward graph
+                if l_f != 0:
+                    add_order(c_id_f, l_f, index=index)
+                if l_b != 0:
+                    add_order(c_id_b, l_b)
+                    if capture_wgrad_graph and index < len(layer_range_b) - 1:
+                        add_order(c_id_b, l_b, is_wgrad=True)
+                index += 1
+            # last wgrad backward
+            if capture_wgrad_graph and layer_range_b:
+                add_order(c_id_b, layer_range_b[-1], is_wgrad=True)
+
+    # cool down stage, backward graphs only
+    for c_id in order[last_forward_idx + 1 :]:
+        for l_b in get_layer_range(c_id):
+            add_order(c_id, l_b)
+            if capture_wgrad_graph:
+                add_order(c_id, l_b, is_wgrad=True)
+
+    return new_order, chunk_id_list

@@ -12,10 +12,6 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
-from megatron.core.context_parallel_layout import (
-    CpPartitionModeConverter,
-    convert_module_input_tensors_cp_partition_mode,
-)
 from megatron.core.extensions.transformer_engine import HAVE_TE_GDN, TEGatedDeltaNetAttention
 from megatron.core.inference.contexts import BaseInferenceContext, DynamicInferenceContext
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
@@ -24,16 +20,27 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
+    _get_cudnn_gated_delta_rule,
     a2a_cp_to_hp,
-    a2a_hp_to_cp,
     build_cp_context,
     causal_conv1d,
     chunk_gated_delta_rule,
     get_parameter_local_cp,
+    get_shared_chunk_metadata,
     l2norm,
+    resolve_gdn_kernel_backend,
+)
+from megatron.core.ssm.gated_delta_net.internal_gdn_backend.chunk import (
+    chunk_gated_delta_rule as internal_chunk_gated_delta_rule,
+)
+from megatron.core.ssm.gated_delta_net.internal_gdn_backend.chunk import (
+    prepare_cp_context_metadata as prepare_internal_gdr_cp_context_metadata,
+)
+from megatron.core.ssm.gated_delta_net.internal_gdn_backend.chunk import (
+    prepare_validated_chunk_metadata as prepare_internal_gdr_chunk_metadata,
 )
 from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
@@ -48,15 +55,11 @@ from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import (
     deprecate_inference_params,
+    ensure_params_ready,
     get_pg_size,
     nvtx_range_pop,
     nvtx_range_push,
 )
-
-try:
-    from megatron.core.fusions.fused_pre_gated_delta_rule import fused_streamed_pre_gated_delta_rule
-except ImportError:
-    fused_streamed_pre_gated_delta_rule = None
 
 
 def get_parameter_local_cp_headwise(
@@ -89,7 +92,8 @@ def get_parameter_local_cp_headwise(
 
 
 class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
-    """Gated DeltaNet with a head-wise scalar memory-decay gate."""
+    # pylint: disable=missing-class-docstring
+    consumes_shared_chunk_metadata = True
 
     @classmethod
     def estimate_flops(
@@ -110,11 +114,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 "Pre-GDR fusion is non-deterministic, but deterministic_mode=True. "
                 "Disable gdn_pre_gated_delta_rule_fusion or deterministic_mode."
             )
-        if self.gdn_pre_gated_delta_rule_fusion and fused_streamed_pre_gated_delta_rule is None:
-            raise ImportError(
-                "gdn_pre_gated_delta_rule_fusion requires the streamed pre-GDR fusion "
-                "dependencies, including causal-conv1d."
-            )
 
         # alpha, beta
         self.in_proj_extra_dim = self.num_value_heads * 2
@@ -131,28 +130,30 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             self.num_value_heads // self.tp_size,  # beta
             self.num_value_heads // self.tp_size,  # alpha
         )
+        # Post-a2a split sizes. Headwise CP shards heads over CP; chunkwise CP keeps all
+        # TP-local heads on each rank (cp_size_headwise == 1).
+        self.feat_dim_split = self._get_feat_dim_split(self.cp_size_headwise)
+
         self.dt_bias_dim = self.num_v_heads_local_tp
         self.a_log_dim = self.num_v_heads_local_tp
-        self.feat_dim_split = self._get_feat_dim_split(
-            self.cp_size if self.config.linear_cp_mode == "headwise" else 1
-        )
         self.chunk_size = 64
         # GDN is GDP with one Householder update. Advertise this to the inference
         # context so it owns persistent chunk descriptors for graph replay.
         self.num_householder = 1
 
-        backend = self.config.gdn_kernel_backend
-        if backend == "transformer_engine" and (
-            self.config.dynamic_context_parallel
-            or (self.cp_size > 1 and self.config.linear_cp_mode != "headwise")
-        ):
-            raise ValueError(
-                "Transformer Engine GDN requires static headwise context parallelism; "
-                "use gdn_kernel_backend='fla' for chunkwise or dynamic CP."
-            )
+        # The backend this layer actually runs; it can differ from the configured one when
+        # the configured backend cannot serve this layer (see resolve_gdn_kernel_backend).
+        backend = resolve_gdn_kernel_backend(self.config)
         if self.config.deterministic_mode and backend != "torch":
             raise ValueError(
                 "deterministic_mode=True requires gdn_kernel_backend='torch' for " "Gated DeltaNet."
+            )
+        if self.chunkwise_context_parallel and backend not in ("fla", "internal"):
+            # Chunkwise CP runs the FLA (or internal CuTe DSL) kernels with an FLA CP context;
+            # the torch-native reference, TE and cuDNN kernels do not accept one.
+            raise ValueError(
+                "linear_cp_mode='chunkwise' with context parallelism requires "
+                f"gdn_kernel_backend='fla' or 'internal' for Gated DeltaNet, got {backend!r}."
             )
 
         if backend == "torch":
@@ -165,6 +166,18 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             self.gated_delta_rule = chunk_gated_delta_rule
             return
 
+        if backend == "internal":
+            self.gdn_backend = "internal"
+            self.gated_delta_rule = partial(
+                internal_chunk_gated_delta_rule, recompute_h=self.config.gdn_gdr_recompute_h
+            )
+            return
+
+        if backend == "cudnn":
+            self.gdn_backend = "cudnn"
+            self.gated_delta_rule = _get_cudnn_gated_delta_rule()
+            return
+
         if not HAVE_TE_GDN:
             raise ImportError(
                 "gdn_kernel_backend='transformer_engine' requires TransformerEngine's "
@@ -175,7 +188,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         # `_prepare_input_for_gated_delta_rule`, so this DPA instance operates on
         # the local head shard produced by the TP/CP all-to-all plumbing above.
         self.gdn_backend = "transformer_engine"
-        num_local_heads = self.num_v_heads_local_tp // self.cp_size
+        num_local_heads = self.num_v_heads_local_tp // self.cp_size_headwise
         self.core_attention = TEGatedDeltaNetAttention(
             num_attention_heads=num_local_heads,
             qk_head_dim=self.key_head_dim,
@@ -184,14 +197,14 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         )
         self.gated_delta_rule = self.core_attention
 
-    def _get_feat_dim_split(self, cp_size_headwise: int) -> tuple[int, int, int, int]:
-        """Return GDN1 qkv/z/beta/alpha split sizes for a runtime headwise CP size."""
-        self._validate_runtime_cp_size(cp_size_headwise)
+    def _get_feat_dim_split(self, cp_size: int) -> tuple[int, int, int, int]:
+        """Return projection split sizes for the runtime head-parallel CP size."""
+        self._validate_runtime_cp_size(cp_size)
         return (
-            (self.qk_dim_local_tp * 2 + self.v_dim_local_tp) // cp_size_headwise,
-            self.v_dim_local_tp // cp_size_headwise,
-            self.num_value_heads // self.tp_size // cp_size_headwise,
-            self.num_value_heads // self.tp_size // cp_size_headwise,
+            (self.qk_dim_local_tp * 2 + self.v_dim_local_tp) // cp_size,
+            self.v_dim_local_tp // cp_size,
+            self.num_value_heads // self.tp_size // cp_size,
+            self.num_value_heads // self.tp_size // cp_size,
         )
 
     @jit_fuser
@@ -232,9 +245,336 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         # Output gate. In the fused pre-GDR path, gate is a strided view of
         # qkvzba's Z channels. Keep it 4-D so this pointwise operation reads Z
         # through its strides instead of reshape() materializing a copy.
-        y = y * self.act_fn(gate.float())
+        y = y * self.output_gate_act_fn(gate.float())
         y = y.to(x_dtype)
         return y
+
+    def forward_pre_attn_and_core_attn(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        inference_context: Optional[BaseInferenceContext] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        sequence_len_offset: Optional[int] = None,
+        *,
+        inference_params: Optional[BaseInferenceContext] = None,
+        packed_sequence_cp_metadata: Optional[PackedSequenceCPMetadata] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """
+        Run GDN through its normalized recurrence output, before output projection.
+
+        With ``linear_cp_mode='chunkwise'`` and CP > 1, ``hidden_states`` is this rank's
+        contiguous sequence shard and the FLA kernels exchange the recurrent state across
+        CP ranks through an FLA CP context built from the global (packed) sequence offsets.
+        ``packed_sequence_cp_metadata`` is the rank-local packed-sequence metadata cached by
+        HybridStack; when provided it is checked against this rank's shard.
+
+        Return:
+            torch.Tensor: Normalized recurrence output.
+        """
+        # The causal-conv kernels take conv1d.weight / .bias directly instead of calling the
+        # Conv1d module, whose forward pre-hook would publish an overlapped all-gather.
+        ensure_params_ready(self.conv1d.parameters())
+        if packed_sequence_cp_metadata is not None and not self.chunkwise_context_parallel:
+            raise ValueError(
+                "GDN received packed-sequence chunkwise CP metadata, but it runs without "
+                "chunkwise context parallelism."
+            )
+
+        inference_context = deprecate_inference_params(inference_context, inference_params)
+        # Training-only. Inference is dispatched by forward() before this stage, because
+        # ssm_dynamic_inference already applies the output projection while this method must
+        # return the tensor before it. Both conditions are checked: a stray context would be
+        # ignored here, and an inference run that never threads one would silently take the
+        # training path.
+        assert (
+            inference_context is None and not InferenceMode.is_active()
+        ), "Two-stage GDN execution is training-only; inference is dispatched by forward()."
+
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
+        cp_size = get_pg_size(cp_group)
+        # Under chunkwise CP the input is this rank's contiguous sequence shard (HybridStack
+        # converts layouts per layer via linear_cp_layout='contiguous'); heads stay local.
+        cp_size_headwise = 1 if self.chunkwise_context_parallel else cp_size
+        cp_group_headwise = None if self.chunkwise_context_parallel else cp_group
+        cp_size_chunkwise = cp_size if self.chunkwise_context_parallel else 1
+        cp_group_chunkwise = cp_group if self.chunkwise_context_parallel else None
+
+        seq_len_local, batch, _ = hidden_states.shape
+        # Sequence length seen by the kernels on this rank (after SP gather + headwise a2a).
+        seq_len = seq_len_local * self.sp_size * cp_size_headwise
+        seq_len_global = seq_len * cp_size_chunkwise
+
+        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+            assert batch == 1, "Packed sequence expects batch dimension to be 1"
+            # Deterministic mode runs the torch backend (enforced at construction), whose
+            # chunked recurrence and segmented causal conv handle packed documents.
+
+            # cu_seqlens *values* only exist on the device, so every check below is a
+            # D2H sync. They are skipped while a CUDA graph is being captured; the
+            # warmup iterations that must precede capture run them on the same buffers.
+            validate_cu_seqlens = not torch.cuda.is_current_stream_capturing()
+
+            # Resolve cu_seqlens with alignment padding handling.
+            cu_seqlens_q = self._resolve_cu_seqlens(
+                packed_seq_params.cu_seqlens_q_padded,
+                packed_seq_params.cu_seqlens_q,
+                seq_len_global,
+                "cu_seqlens_q",
+                cp_size=cp_size,
+                validate=validate_cu_seqlens,
+            )
+            cu_seqlens_kv = self._resolve_cu_seqlens(
+                packed_seq_params.cu_seqlens_kv_padded,
+                packed_seq_params.cu_seqlens_kv,
+                seq_len_global,
+                "cu_seqlens_kv",
+                cp_size=cp_size,
+                validate=validate_cu_seqlens,
+            )
+            if validate_cu_seqlens:
+                assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
+                    "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
+                    f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+                )
+            num_packed_seqs = cu_seqlens_q.shape[0] - 1
+            assert num_packed_seqs > 0, (
+                "Number of packed sequences must be greater than 0, "
+                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
+            )
+            if self.chunkwise_context_parallel:
+                self._validate_packed_sequence_cp_metadata(packed_sequence_cp_metadata, seq_len)
+        else:
+            cu_seqlens_q = None
+            cu_seqlens_kv = None
+
+        chunkwise_cp_context = None
+        if self.chunkwise_context_parallel:
+            cu_seqlens_q, chunkwise_cp_context = self._get_chunkwise_cp_context(
+                cu_seqlens_q, seq_len_global, batch, cp_group_chunkwise
+            )
+
+        # Varlen chunk metadata the layer stack built once for this forward pass, if any.
+        shared_chunk_metadata = get_shared_chunk_metadata(packed_seq_params)
+
+        # Input projection
+        nvtx_range_push(suffix="in_proj")
+        qkvzba, _ = self.in_proj(hidden_states)
+        nvtx_range_pop(suffix="in_proj")
+
+        qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
+            qkvzba,
+            self.in_proj_split_sections,
+            cp_size_headwise,
+            cp_group_headwise,
+            cu_seqlens_q,
+            seq_len,
+            packed_seq_params,
+        )
+
+        if self.chunkwise_context_parallel and batch > 1:
+            # TODO: If additional gated delta rule backends are added, handle this
+            # SBHD + chunkwise CP + batch>1 case per backend instead of
+            # unconditionally rejecting it.
+            raise ValueError(
+                "GDN chunkwise CP with SBHD inputs currently requires micro_batch_size == 1 "
+                "when cp_context is used. Use packed THD input or micro_batch_size=1."
+            )
+
+        if self.gdn_pre_gated_delta_rule_fusion:
+            nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
+            is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+            # Under chunkwise CP the fused kernel exchanges conv boundaries itself and
+            # resolves sequence ids from the global cu_seqlens, so seq_idx is not passed.
+            seq_idx = (
+                packed_seq_params.seq_idx
+                if is_thd and not self.chunkwise_context_parallel
+                else None
+            )
+            query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
+                qkvzba,
+                cu_seqlens_q=cu_seqlens_q if is_thd else None,
+                seq_idx=seq_idx,
+                cp_size_headwise=cp_size_headwise,
+                cp_group_headwise=cp_group_headwise,
+                cp_group_chunkwise=cp_group_chunkwise,
+            )
+            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
+            nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
+        else:
+            nvtx_range_push(suffix="pre_gated_delta_rule")
+            query, key, value, gate, beta, g = self.pre_gated_delta_rule(
+                qkvzba,
+                batch,
+                seq_len,
+                cp_size_headwise,
+                cp_group_headwise,
+                cu_seqlens_q,
+                chunkwise_cp_context=chunkwise_cp_context,
+                shared_chunk_metadata=shared_chunk_metadata,
+            )
+            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
+            nvtx_range_pop(suffix="pre_gated_delta_rule")
+
+        if self.gdn_backend == "internal":
+            metadata_cu_seqlens = cu_seqlens_q
+            include_chunk_indices = True
+            if chunkwise_cp_context is not None:
+                metadata_cu_seqlens = getattr(chunkwise_cp_context, "cu_seqlens", None)
+                # Single-local-sequence CP layout: FLA's local chunk primitives run dense
+                # (any sequence length) and only the fused backward needs device chunk
+                # offsets prepared before the profiled GDR scope.
+                include_chunk_indices = not (
+                    metadata_cu_seqlens is not None and metadata_cu_seqlens.numel() == 2
+                )
+            if metadata_cu_seqlens is not None:
+                validated_chunk_indices, validated_chunk_offsets = (
+                    prepare_internal_gdr_chunk_metadata(
+                        metadata_cu_seqlens, include_chunk_indices=include_chunk_indices
+                    )
+                )
+                if validated_chunk_indices is not None:
+                    kernel_inputs["validated_chunk_indices"] = validated_chunk_indices
+                if validated_chunk_offsets is not None:
+                    kernel_inputs["validated_chunk_offsets"] = validated_chunk_offsets
+
+        if chunkwise_cp_context is not None:
+            # Only FLA builds with CP support accept ``cp_context``; pass it only when used.
+            kernel_inputs["cp_context"] = chunkwise_cp_context
+
+        nvtx_range_push(suffix="gated_delta_rule")
+        # Capture-safe varlen metadata is only threaded to the FLA-signature kernels (fla, and
+        # cuDNN's FLA-compatible adapter). The torch reference builds its own document masks, the
+        # TE kernel takes neither option, and the internal backend takes its own validated
+        # chunk metadata (above); fla's chunk_indices / cu_seqlens_cpu are extra options it
+        # would decline and fall back on.
+        gdr_varlen_kwargs = (
+            self._fla_varlen_kwargs(
+                cu_seqlens_q,
+                cp_context=chunkwise_cp_context,
+                shared_chunk_metadata=shared_chunk_metadata,
+            )
+            if self.gdn_backend in ("fla", "cudnn")
+            else {}
+        )
+        core_attn_out, _ = self.gated_delta_rule(
+            **kernel_inputs,
+            initial_state=None,
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=False,
+            cu_seqlens=cu_seqlens_q,
+            **gdr_varlen_kwargs,
+        )
+        nvtx_range_pop(suffix="gated_delta_rule")
+
+        if self.recompute_norm_out:
+            self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+            norm_func = partial(
+                self._gated_norm_and_a2a,
+                thd_cp_a2a_inv=thd_cp_a2a_inv,
+                batch=batch,
+                seq_len=seq_len,
+                cp_size=cp_size_headwise,
+                cp_group=cp_group_headwise,
+                packed_seq_params=packed_seq_params,
+            )
+            norm_out = self.norm_out_checkpoint.checkpoint(norm_func, core_attn_out, gate)
+        else:
+            norm_out = self._gated_norm_and_a2a(
+                core_attn_out,
+                gate,
+                thd_cp_a2a_inv,
+                batch,
+                seq_len,
+                cp_size_headwise,
+                cp_group_headwise,
+                packed_seq_params,
+            )
+
+        return norm_out
+
+    def _validate_packed_sequence_cp_metadata(
+        self, metadata: Optional[PackedSequenceCPMetadata], local_sequence_length: int
+    ) -> None:
+        """Check HybridStack's cached chunkwise-CP metadata against this rank's shard.
+
+        The FLA CP context is built from the global cu_seqlens, so the metadata is optional;
+        when a caller provides it, it must describe the same contiguous local shard.
+        """
+        if metadata is None:
+            return
+        expected_shape = (1, local_sequence_length)
+        if tuple(metadata.local_seq_idx.shape) != expected_shape:
+            raise ValueError(
+                "Packed sequence CP metadata has local_seq_idx shape "
+                f"{tuple(metadata.local_seq_idx.shape)}, expected {expected_shape}"
+            )
+
+    def _get_chunkwise_cp_context(
+        self,
+        cu_seqlens_q: Optional[torch.Tensor],
+        seq_len_global: int,
+        batch: int,
+        cp_group: torch.distributed.ProcessGroup,
+    ) -> tuple[torch.Tensor, object]:
+        """Build (or reuse) the FLA CP context for chunkwise context parallelism.
+
+        Args:
+            cu_seqlens_q: Global packed cu_seqlens, or None for unpacked (SBHD) input.
+            seq_len_global: Global sequence length across CP ranks.
+            batch: Micro-batch size.
+            cp_group: Chunkwise CP group.
+
+        Returns:
+            The global cu_seqlens the kernels should use and the FLA CP context.
+        """
+        if build_cp_context is None:
+            raise ImportError(
+                "FLA chunkwise context parallelism requires fla.ops.cp.build_cp_context. "
+                "Install an FLA build that provides the CP extension, or use CP=1/headwise CP."
+            )
+        if cu_seqlens_q is not None:
+            chunkwise_cp_context = build_cp_context(
+                cu_seqlens=cu_seqlens_q, group=cp_group, conv1d_kernel_size=self.conv_kernel_dim
+            )
+            if self.gdn_backend == "internal":
+                # The internal backend's CP preprocessing needs the global (padded) packed
+                # offsets as the caller passed them, before the chunkwise CP split.
+                prepare_internal_gdr_cp_context_metadata(
+                    chunkwise_cp_context, config=self.config, global_cu_seqlens=cu_seqlens_q
+                )
+            return cu_seqlens_q, chunkwise_cp_context
+
+        cache_key = (seq_len_global, batch)
+        cached = self._chunkwise_cp_context_cache.get(cache_key)
+        global_cu_seqlens = None
+        if cached is None:
+            cached_cu_seqlens = (
+                torch.arange(batch + 1, device=torch.cuda.current_device(), dtype=torch.int32)
+                * seq_len_global
+            )
+            cached_ctx = build_cp_context(
+                cu_seqlens=cached_cu_seqlens,
+                group=cp_group,
+                conv1d_kernel_size=self.conv_kernel_dim,
+            )
+            cached = (cached_cu_seqlens, cached_ctx)
+            global_cu_seqlens = cached_cu_seqlens
+            self._chunkwise_cp_context_cache[cache_key] = cached
+        if self.gdn_backend == "internal":
+            if global_cu_seqlens is None:
+                prepare_internal_gdr_cp_context_metadata(
+                    cached[1], config=self.config, global_num_sequences=batch
+                )
+            else:
+                prepare_internal_gdr_cp_context_metadata(
+                    cached[1],
+                    config=self.config,
+                    global_num_sequences=batch,
+                    global_cu_seqlens=global_cu_seqlens,
+                )
+        return cached
 
     def forward(
         self,
@@ -247,7 +587,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         inference_params: Optional[BaseInferenceContext] = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Dispatch inference, then use the atomic CP/recompute-aware training path.
+        """Dispatch inference, then fall through to the training two-stage path.
 
         ``ssm_dynamic_inference`` applies the output projection itself, so its result already
         satisfies this method's ``(output, bias)`` contract and is returned directly. It cannot
@@ -283,165 +623,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             assert not self.config.sequence_parallel
             raise NotImplementedError("GDN static-batching inference is not supported.")
 
-        return self._forward_training(
+        return super().forward(
             hidden_states,
             attention_mask,
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
             **kwargs,
         )
-
-    def forward_pre_attn_and_core_attn(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
-        inference_context: Optional[BaseInferenceContext] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
-        inference_params: Optional[BaseInferenceContext] = None,
-        packed_sequence_cp_metadata=None,
-        **kwargs,
-    ) -> torch.Tensor:
-        """
-        Run GDN through its normalized recurrence output, before output projection.
-
-        Return:
-            torch.Tensor: Normalized recurrence output.
-        """
-        assert (
-            self.supports_two_stage_attention()
-        ), "This GDN configuration requires the atomic forward path."
-        assert (
-            packed_sequence_cp_metadata is None
-        ), "GDN does not support packed-sequence chunkwise CP metadata."
-
-        inference_context = deprecate_inference_params(inference_context, inference_params)
-        # Training-only. Inference is dispatched by forward() before this stage, because
-        # ssm_dynamic_inference already applies the output projection while this method must
-        # return the tensor before it. Both conditions are checked: a stray context would be
-        # ignored here, and an inference run that never threads one would silently take the
-        # training path.
-        assert (
-            inference_context is None and not InferenceMode.is_active()
-        ), "Two-stage GDN execution is training-only; inference is dispatched by forward()."
-
-        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
-        cp_size = get_pg_size(cp_group)
-
-        seq_len, batch, _ = hidden_states.shape
-        seq_len = seq_len * self.sp_size * cp_size
-
-        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            assert batch == 1, "Packed sequence expects batch dimension to be 1"
-            assert (
-                not self.config.deterministic_mode
-            ), "Packed sequence does not support deterministic mode."
-
-            # Resolve cu_seqlens with alignment padding handling.
-            cu_seqlens_q = self._resolve_cu_seqlens(
-                packed_seq_params.cu_seqlens_q_padded,
-                packed_seq_params.cu_seqlens_q,
-                seq_len,
-                "cu_seqlens_q",
-                cp_size=cp_size,
-            )
-            cu_seqlens_kv = self._resolve_cu_seqlens(
-                packed_seq_params.cu_seqlens_kv_padded,
-                packed_seq_params.cu_seqlens_kv,
-                seq_len,
-                "cu_seqlens_kv",
-                cp_size=cp_size,
-            )
-            assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
-                "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
-                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-            )
-            num_packed_seqs = cu_seqlens_q.shape[0] - 1
-            assert num_packed_seqs > 0, (
-                "Number of packed sequences must be greater than 0, "
-                f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-            )
-        else:
-            cu_seqlens_q = None
-            cu_seqlens_kv = None
-
-        # Input projection
-        nvtx_range_push(suffix="in_proj")
-        qkvzba, _ = self.in_proj(hidden_states)
-        nvtx_range_pop(suffix="in_proj")
-
-        qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
-            qkvzba,
-            self.in_proj_split_sections,
-            cp_size,
-            cp_group,
-            cu_seqlens_q,
-            seq_len,
-            packed_seq_params,
-        )
-
-        if self.gdn_pre_gated_delta_rule_fusion:
-            nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
-            seq_idx = (
-                packed_seq_params.seq_idx
-                if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-                else None
-            )
-            query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
-                qkvzba, cu_seqlens_q=cu_seqlens_q, seq_idx=seq_idx, cp_group_headwise=cp_group
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
-        else:
-            nvtx_range_push(suffix="pre_gated_delta_rule")
-            query, key, value, gate, beta, g = self.pre_gated_delta_rule(
-                qkvzba,
-                batch,
-                seq_len,
-                cp_size,
-                cp_group,
-                cu_seqlens_q,
-                packed_seq_params=packed_seq_params,
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="pre_gated_delta_rule")
-
-        nvtx_range_push(suffix="gated_delta_rule")
-        core_attn_out, _ = self.gated_delta_rule(
-            **kernel_inputs,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens_q,
-        )
-        nvtx_range_pop(suffix="gated_delta_rule")
-
-        if self.recompute_norm_out:
-            self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
-            norm_func = partial(
-                self._gated_norm_and_a2a,
-                thd_cp_a2a_inv=thd_cp_a2a_inv,
-                batch=batch,
-                seq_len=seq_len,
-                cp_size=cp_size,
-                cp_group=cp_group,
-                packed_seq_params=packed_seq_params,
-            )
-            norm_out = self.norm_out_checkpoint.checkpoint(norm_func, core_attn_out, gate)
-        else:
-            norm_out = self._gated_norm_and_a2a(
-                core_attn_out,
-                gate,
-                thd_cp_a2a_inv,
-                batch,
-                seq_len,
-                cp_size,
-                cp_group,
-                packed_seq_params,
-            )
-
-        return norm_out
 
     def _split_projection(
         self, projected: torch.Tensor, batch: int, seq_len: int, cp_size: int
@@ -591,494 +779,108 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         y = self._apply_gated_norm(core_attn_out, gate)
         return y.reshape(1, token_count, -1).transpose(0, 1).contiguous()
 
-    def _forward_training(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
-        inference_context: Optional[BaseInferenceContext] = None,
-        packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
-        pg_collection: Optional[ProcessGroupCollection] = None,
-        inference_params: Optional[BaseInferenceContext] = None,
-        strict_runtime_validation: bool = True,
-        **kwargs,
-    ):
-        """
-        Perform a forward pass through the GDN module.
-
-        Return:
-            (tuple[torch.Tensor, torch.Tensor]) GDN output and bias.
-        """
-
-        inference_context = deprecate_inference_params(inference_context, inference_params)
-
-        active_pg_collection = pg_collection if pg_collection is not None else self.pg_collection
-        base_cp_group = active_pg_collection.cp
-        cp_group = resolve_cp_group(base_cp_group, packed_seq_params)
-        if self.config.linear_cp_mode == "chunkwise":
-            cp_group_chunkwise = cp_group
-            cp_group_headwise = None
-        elif self.config.linear_cp_mode == "headwise":
-            cp_group_chunkwise = None
-            cp_group_headwise = cp_group
-        elif cp_group.size() == 1:
-            cp_group_chunkwise = None
-            cp_group_headwise = None
-        else:
-            raise ValueError(
-                f"Unsupported linear_cp_mode {self.config.linear_cp_mode!r}; "
-                "expected 'headwise' or 'chunkwise'."
-            )
-        cp_size_chunkwise = cp_group_chunkwise.size() if cp_group_chunkwise is not None else 1
-        cp_size_headwise = cp_group_headwise.size() if cp_group_headwise is not None else 1
-        cp_size_runtime = cp_group.size()
-        back_to_input_converter = None
-        if self.config.linear_cp_mode == "chunkwise":
-            hidden_states, back_to_input_converter = convert_module_input_tensors_cp_partition_mode(
-                hidden_states=hidden_states,
-                packed_seq_params=packed_seq_params,
-                cp_group=cp_group_chunkwise,
-                tp_group=self.tp_group,
-                tp_cp_group=getattr(active_pg_collection, "tp_cp", None),
-                target_partition_mode="contiguous",
-                sequence_parallel=self.config.sequence_parallel,
-                config=self.config,
-            )
-        elif (
-            cp_size_headwise > 1
-            and packed_seq_params is not None
-            and packed_seq_params.qkv_format == "thd"
-            and packed_seq_params.cp_partition_mode not in (None, "zigzag")
-        ):
-            # Runtime CP layout plans may hand GDN a non-zigzag THD layout (for example
-            # ``linear_cp_layout="contiguous"``). The headwise CP all-to-all assumes the
-            # zigzag order, so convert on entry and restore the caller's layout on exit.
-            input_partition_mode = packed_seq_params.cp_partition_mode
-            converter_kwargs = dict(
-                cp_group=cp_group_headwise,
-                packed_seq_params=packed_seq_params,
-                config=self.config,
-                tp_group=self.tp_group,
-                tp_cp_group=getattr(active_pg_collection, "tp_cp", None),
-            )
-            to_zigzag_converter = CpPartitionModeConverter(
-                source_partition_mode=input_partition_mode,
-                target_partition_mode="zigzag",
-                **converter_kwargs,
-            )
-            hidden_states = to_zigzag_converter.convert(
-                hidden_states, seq_dim=0, sequence_parallel=self.config.sequence_parallel
-            )
-            back_to_input_converter = CpPartitionModeConverter(
-                source_partition_mode="zigzag",
-                target_partition_mode=input_partition_mode,
-                **converter_kwargs,
-            )
-
-        seq_len_local, batch, _ = hidden_states.shape
-        seq_len_post_headwise = seq_len_local * self.sp_size * cp_size_headwise
-        seq_len_global = seq_len_post_headwise * cp_size_chunkwise
-
-        if inference_context is not None:
-            assert (
-                inference_context.is_static_batching()
-            ), "GDN does not currently support dynamic inference batching."
-            assert not self.config.sequence_parallel
-            # TODO: support inference
-            raise NotImplementedError("GDN does not support inference for now.")
-
-        if strict_runtime_validation:
-            if cp_size_chunkwise > 1:
-                if batch > 1:
-                    raise ValueError(
-                        "GDN chunkwise CP with SBHD inputs currently requires "
-                        "micro_batch_size == 1 when cp_context is used. Use packed THD input "
-                        "or micro_batch_size=1."
-                    )
-                if self.config.gdn_conv_pad_alignment is not None:
-                    raise ValueError(
-                        "gdn_conv_pad_alignment is incompatible with GDN chunkwise CP. "
-                        "Padding chunk-local causal-conv inputs can change later chunk numerics."
-                    )
-
-        if cp_size_headwise > 1 and (
-            (
-                packed_seq_params is not None
-                and packed_seq_params.qkv_format == "thd"
-                and packed_seq_params.cp_partition_mode != "zigzag"
-            )
-            or (
-                (packed_seq_params is None or packed_seq_params.qkv_format != "thd")
-                and self.config.cp_partition_mode != "zigzag"
-            )
-        ):
-            raise ValueError(
-                "GatedDeltaNet with headwise CP requires zigzag layout. CP partition "
-                "conversion must be handled before calling GatedDeltaNet."
-            )
-
-        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            assert batch == 1, "Packed sequence expects batch dimension to be 1"
-            assert (
-                not self.config.deterministic_mode
-            ), "Packed sequence does not support deterministic mode."
-
-            # Resolve cu_seqlens with alignment padding handling.
-            cu_seqlens_q = self._resolve_cu_seqlens(
-                packed_seq_params.cu_seqlens_q_padded,
-                packed_seq_params.cu_seqlens_q,
-                seq_len_global,
-                "cu_seqlens_q",
-                cp_size=cp_size_runtime,
-                strict_runtime_validation=strict_runtime_validation,
-            )
-            cu_seqlens_kv = self._resolve_cu_seqlens(
-                packed_seq_params.cu_seqlens_kv_padded,
-                packed_seq_params.cu_seqlens_kv,
-                seq_len_global,
-                "cu_seqlens_kv",
-                cp_size=cp_size_runtime,
-                strict_runtime_validation=strict_runtime_validation,
-            )
-            if strict_runtime_validation:
-                assert torch.equal(cu_seqlens_q, cu_seqlens_kv), (
-                    "Currently only support cu_seqlens_q equals to cu_seqlens_kv, "
-                    f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-                )
-                num_packed_seqs = cu_seqlens_q.shape[0] - 1
-                assert num_packed_seqs > 0, (
-                    "Number of packed sequences must be greater than 0, "
-                    f"but got {cu_seqlens_q=} and {cu_seqlens_kv=}"
-                )
-        else:
-            cu_seqlens_q = None
-            cu_seqlens_kv = None
-
-        if cp_size_chunkwise > 1:
-            if build_cp_context is None:
-                raise ImportError(
-                    "FLA chunkwise context parallelism requires fla.ops.cp.build_cp_context. "
-                    "Install an FLA build that provides the CP extension, or use CP=1/headwise CP."
-                )
-            if cu_seqlens_q is None:
-                cache_key = (seq_len_global, batch)
-                cached = self._chunkwise_cp_context_cache.get(cache_key)
-                if cached is None:
-                    cached_cu_seqlens = (
-                        torch.arange(
-                            batch + 1, device=torch.cuda.current_device(), dtype=torch.long
-                        )
-                        * seq_len_global
-                    )
-                    cached_ctx = build_cp_context(
-                        cu_seqlens=cached_cu_seqlens,
-                        group=cp_group_chunkwise,
-                        conv1d_kernel_size=self.conv_kernel_dim,
-                    )
-                    cached = (cached_cu_seqlens, cached_ctx)
-                    self._chunkwise_cp_context_cache[cache_key] = cached
-                cu_seqlens_q, chunkwise_cp_context = cached
-            else:
-                chunkwise_cp_context = build_cp_context(
-                    cu_seqlens=cu_seqlens_q,
-                    group=cp_group_chunkwise,
-                    conv1d_kernel_size=self.conv_kernel_dim,
-                )
-        else:
-            chunkwise_cp_context = None
-
-        if self.recompute_gdn and self.training:
-
-            def _checkpointed_compute(hidden_states):
-                return self._forward_compute(
-                    hidden_states,
-                    batch,
-                    seq_len_post_headwise,
-                    cp_size_headwise,
-                    cp_group_headwise,
-                    cp_size_chunkwise,
-                    cp_group_chunkwise,
-                    cu_seqlens_q,
-                    packed_seq_params,
-                    chunkwise_cp_context,
-                    strict_runtime_validation,
-                )
-
-            # Quantized recompute must restore TE's FP8/FP4 state, matching the
-            # selective MLP and MoE recompute paths.
-            if self.config.fp8 or self.config.fp4:
-                # Import here to avoid a circular dependency.
-                from megatron.core.extensions.transformer_engine import te_checkpoint
-
-                out, out_bias = te_checkpoint(
-                    _checkpointed_compute,
-                    False,
-                    tensor_parallel.random.get_cuda_rng_tracker,
-                    active_pg_collection.tp,
-                    hidden_states,
-                )
-            else:
-                out, out_bias = tensor_parallel.checkpoint(
-                    _checkpointed_compute, False, hidden_states
-                )
-        else:
-            out, out_bias = self._forward_compute(
-                hidden_states,
-                batch,
-                seq_len_post_headwise,
-                cp_size_headwise,
-                cp_group_headwise,
-                cp_size_chunkwise,
-                cp_group_chunkwise,
-                cu_seqlens_q,
-                packed_seq_params,
-                chunkwise_cp_context,
-                strict_runtime_validation,
-            )
-
-        if back_to_input_converter is not None:
-            out = back_to_input_converter.convert(
-                out, seq_dim=0, sequence_parallel=self.config.sequence_parallel
-            )
-
-        return out, out_bias
-
-    def _forward_compute(
-        self,
-        hidden_states,
-        batch,
-        seq_len_post_headwise,
-        cp_size_headwise,
-        cp_group_headwise,
-        cp_size_chunkwise,
-        cp_group_chunkwise,
-        cu_seqlens_q,
-        packed_seq_params,
-        chunkwise_cp_context,
-        strict_runtime_validation,
-    ):
-        """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
-        # Input projection
-        nvtx_range_push(suffix="in_proj")
-        qkvzba, _ = self.in_proj(hidden_states)
-        nvtx_range_pop(suffix="in_proj")
-
-        qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
-            qkvzba,
-            self.in_proj_split_sections,
-            cp_size_headwise,
-            cp_group_headwise,
-            cu_seqlens_q,
-            seq_len_post_headwise,
-            packed_seq_params,
-        )
-
-        if self.gdn_pre_gated_delta_rule_fusion:
-            nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
-            seq_idx = (
-                packed_seq_params.seq_idx
-                if packed_seq_params is not None
-                and packed_seq_params.qkv_format == 'thd'
-                and cp_size_chunkwise == 1
-                else None
-            )
-            fused_cu_seqlens_q = (
-                cu_seqlens_q
-                if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-                else None
-            )
-            query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
-                qkvzba,
-                cu_seqlens_q=fused_cu_seqlens_q,
-                seq_idx=seq_idx,
-                cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
-                cp_group_headwise=cp_group_headwise,
-                strict_runtime_validation=strict_runtime_validation,
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
-        else:
-            nvtx_range_push(suffix="pre_gated_delta_rule")
-            query, key, value, gate, beta, g = self.pre_gated_delta_rule(
-                qkvzba,
-                batch,
-                seq_len_post_headwise,
-                cp_size_headwise,
-                cp_group_headwise,
-                cu_seqlens_q,
-                chunkwise_cp_context,
-                packed_seq_params=packed_seq_params,
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="pre_gated_delta_rule")
-
-        nvtx_range_push(suffix="gated_delta_rule")
-        core_attn_out, _ = self.gated_delta_rule(
-            **kernel_inputs,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens_q,
-            **({"cp_context": chunkwise_cp_context} if self.gdn_backend == "fla" else {}),
-        )
-        nvtx_range_pop(suffix="gated_delta_rule")
-
-        if self.recompute_norm_out and self.training:
-            self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
-            norm_func = partial(
-                self._gated_norm_and_layout_restore,
-                thd_cp_a2a_inv=thd_cp_a2a_inv,
-                batch=batch,
-                seq_len=seq_len_post_headwise,
-                packed_seq_params=packed_seq_params,
-                cp_size_headwise=cp_size_headwise,
-                cp_group_headwise=cp_group_headwise,
-                cp_size_chunkwise=cp_size_chunkwise,
-                cp_group_chunkwise=cp_group_chunkwise,
-                cu_seqlens_q=cu_seqlens_q,
-            )
-            norm_out = self.norm_out_checkpoint.checkpoint(norm_func, core_attn_out, gate)
-        else:
-            norm_out = self._gated_norm_and_layout_restore(
-                core_attn_out,
-                gate,
-                thd_cp_a2a_inv,
-                batch,
-                seq_len_post_headwise,
-                packed_seq_params,
-                cp_size_headwise,
-                cp_group_headwise,
-                cp_size_chunkwise,
-                cp_group_chunkwise,
-                cu_seqlens_q,
-            )
-
-        # Output projection
-        nvtx_range_push(suffix="out_proj")
-        out, out_bias = self.out_proj(norm_out)
-        nvtx_range_pop(suffix="out_proj")
-
-        if self.recompute_norm_out and self.training:
-            self.norm_out_checkpoint.discard_output_and_register_recompute(out)
-
-        return out, out_bias
-
-    def _gated_norm_and_layout_restore(
-        self,
-        core_attn_out: torch.Tensor,
-        gate: torch.Tensor,
-        thd_cp_a2a_inv: torch.Tensor | None,
-        batch: int,
-        seq_len: int,
-        packed_seq_params: PackedSeqParams | None,
-        cp_size_headwise: int,
-        cp_group_headwise: torch.distributed.ProcessGroup | None,
-        cp_size_chunkwise: int,
-        cp_group_chunkwise: torch.distributed.ProcessGroup | None,
-        cu_seqlens_q: torch.Tensor | None,
-    ) -> torch.Tensor:
-        nvtx_range_push(suffix="gated_norm")
-        norm_out = self._apply_gated_norm(core_attn_out, gate)
-        nvtx_range_pop(suffix="gated_norm")
-
-        norm_out = norm_out.reshape(batch, seq_len, -1)
-        norm_out = norm_out.transpose(0, 1).contiguous()
-
-        return a2a_hp_to_cp(
-            norm_out, cp_size_headwise, cp_group_headwise, packed_seq_params, thd_cp_a2a_inv
-        )
-
     def pre_gated_delta_rule(
         self,
         qkvzba,
         batch,
         seq_len,
-        cp_size_headwise,
-        cp_group_headwise,
+        cp_size,
+        cp_group,
         cu_seqlens_q=None,
         chunkwise_cp_context=None,
-        packed_seq_params=None,
+        shared_chunk_metadata=None,
     ):
-        """Prepare QKV, gate, beta, and decay tensors before the gated delta rule."""
+        """Prepare QKV, gate, beta, and decay tensors before the gated delta rule.
 
+        ``cp_size``/``cp_group`` are the headwise CP size and group (1/None under chunkwise
+        CP); ``chunkwise_cp_context`` is the FLA CP context for chunkwise CP, which lets the
+        causal convolution read the preceding rank's boundary tokens.
+        ``shared_chunk_metadata`` is the varlen chunk metadata of this forward pass when the
+        layer stack built it (see ``_GDNBase.attach_shared_packed_seq_metadata``).
+        """
+
+        # Transpose: s b x --> b s x
+        # From sbhd to bshd format
         qkvzba = qkvzba.transpose(0, 1)
-        qkv, gate, beta, alpha = torch.split(
-            qkvzba, self._get_feat_dim_split(cp_size_headwise), dim=-1
-        )
-        gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
 
+        # Split the tensor into q, k, v, gate (z), beta, and alpha.
+        qkv, gate, beta, alpha = self._split_projection(qkvzba, batch, seq_len, cp_size)
+
+        # Convolution on qkv
         nvtx_range_push(suffix="conv1d")
-        kernel_seq_len = qkv.shape[1]
+        seq_len = qkv.shape[1]
         qkv_channels_split_sections = [
             self.qk_dim_local_tp,
             self.qk_dim_local_tp,
             self.v_dim_local_tp,
         ]
         conv1d_weight = get_parameter_local_cp(
-            self.conv1d.weight,
-            dim=0,
-            cp_group=cp_group_headwise,
-            split_sections=qkv_channels_split_sections,
+            self.conv1d.weight, dim=0, cp_group=cp_group, split_sections=qkv_channels_split_sections
         )
         conv1d_bias = (
             get_parameter_local_cp(
                 self.conv1d.bias,
                 dim=0,
-                cp_group=cp_group_headwise,
+                cp_group=cp_group,
                 split_sections=qkv_channels_split_sections,
             )
             if self.conv_bias
             else None
         )
-        if self.config.deterministic_mode:
-            qkv = qkv.transpose(1, 2).contiguous()
+        if self.config.deterministic_mode and cu_seqlens_q is not None:
+            # Packed input: a plain conv would mix the tail of one document into the head of
+            # the next. Each tap only reads tokens of the output token's own document.
+            qkv = self.act_fn(
+                segmented_causal_conv1d(
+                    qkv.transpose(1, 2), conv1d_weight, conv1d_bias, cu_seqlens_q
+                )
+            ).transpose(1, 2)
+        elif self.config.deterministic_mode:
+            qkv = qkv.transpose(1, 2).contiguous()  # b, s, d -> b, d, s
             conv_out = F.conv1d(
-                input=qkv,
+                input=qkv,  # Torch-native only accept [b, d, s] format input
                 weight=conv1d_weight,
                 bias=conv1d_bias,
                 stride=self.conv1d.stride,
                 padding=self.conv1d.padding,
                 dilation=self.conv1d.dilation,
-                groups=self.conv_dim_local_tp // cp_size_headwise,
+                groups=self.conv_dim_local_tp // cp_size,
             )
-            qkv = self.act_fn(conv_out[..., :kernel_seq_len])
-            qkv = qkv.transpose(1, 2)
+            qkv = self.act_fn(conv_out[..., :seq_len])
+            qkv = qkv.transpose(1, 2)  # b, d, s -> b, s, d
         else:
             assert self.activation in ["silu", "swish"]
-            orig_seq = qkv.shape[1]
-            pad_n = 0
-            conv_input = qkv.contiguous()
-            conv_cu_seqlens = cu_seqlens_q
-            conv_cp_context = chunkwise_cp_context
-            if self.config.gdn_conv_pad_alignment is not None:
-                if packed_seq_params is None or cu_seqlens_q is None:
-                    raise ValueError(
-                        "gdn_conv_pad_alignment is only supported with packed sequence "
-                        "parameters in THD format. SBHD inputs do not need causal-conv padding."
-                    )
-                pad_n = -orig_seq % self.config.gdn_conv_pad_alignment
-            if pad_n > 0:
-                conv_input = torch.nn.functional.pad(conv_input, (0, 0, 0, pad_n))
-                conv_cu_seqlens = cu_seqlens_q.clone()
-                conv_cu_seqlens[-1] += pad_n
+            conv_cp_kwargs = {}
+            if chunkwise_cp_context is not None:
+                # Only FLA builds with CP support accept ``cp_context``; pass it only when
+                # used. The CP boundary exchange needs a contiguous conv input.
+                conv_cp_kwargs["cp_context"] = chunkwise_cp_context
+                qkv = qkv.contiguous()
+            # causal_conv1d host-builds chunk_indices from cu_seqlens contents just like
+            # chunk_gated_delta_rule does; hand it the capture-safe varlen metadata.
+            conv_cp_kwargs.update(
+                self._fla_varlen_kwargs(
+                    cu_seqlens_q,
+                    cp_context=chunkwise_cp_context,
+                    shared_chunk_metadata=shared_chunk_metadata,
+                )
+            )
             qkv, _ = causal_conv1d(
-                x=conv_input,
-                weight=conv1d_weight.squeeze(1),
+                x=qkv,  # FLA conv1d accepts [b, s, d] format input
+                weight=conv1d_weight.squeeze(1),  # d, 1, w -> d, w
                 bias=conv1d_bias,
                 activation=self.activation,
                 initial_state=None,
                 output_final_state=False,
-                cu_seqlens=conv_cu_seqlens,
-                cp_context=conv_cp_context,
+                cu_seqlens=cu_seqlens_q,
+                **conv_cp_kwargs,
             )
-            if pad_n > 0:
-                qkv = qkv[:, :orig_seq, :]
         nvtx_range_pop(suffix="conv1d")
 
-        A_log_local_cp = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
-        dt_bias_local_cp = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
+        A_log_local_cp = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group)
+        dt_bias_local_cp = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group)
 
+        # Prepare all kernel inputs (split, reshape, L2 norm, gates, contiguous)
         nvtx_range_push(suffix="prepare_input_for_gated_delta_rule")
         kernel_inputs = self._prepare_input_for_gated_delta_rule(
             qkv,
@@ -1086,14 +888,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             A_log_local_cp,
             dt_bias_local_cp,
             batch,
-            kernel_seq_len,
+            seq_len,
             beta,
             alpha,
-            cp_size_headwise=cp_size_headwise,
+            cp_size_headwise=cp_size,
         )
-        nvtx_range_pop(suffix="prepare_input_for_gated_delta_rule")
-
         gate = kernel_inputs.pop("gate")
+        nvtx_range_pop(suffix="prepare_input_for_gated_delta_rule")
 
         return (
             kernel_inputs["q"],
@@ -1109,25 +910,39 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         qkvzba,
         cu_seqlens_q=None,
         seq_idx=None,
-        cp_group=None,
+        cp_size_headwise=1,
         cp_group_headwise=None,
-        strict_runtime_validation=True,
+        cp_group_chunkwise=None,
     ):
-        """Call the streamed fused pre-GDR wrapper."""
+        """Call the streamed fused pre-GDR wrapper.
+
+        ``cp_group_chunkwise`` enables the fused kernel's chunkwise-CP causal-conv boundary
+        exchange; ``cu_seqlens_q`` then holds the global packed offsets.
+        """
+
+        try:
+            from megatron.core.fusions.fused_pre_gated_delta_rule import (
+                fused_streamed_pre_gated_delta_rule,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "gdn_pre_gated_delta_rule_fusion requires the streamed pre-GDR fusion "
+                "dependencies, including causal-conv1d."
+            ) from exc
 
         qkv_channels_split_sections = [
             self.qk_dim_local_tp,
             self.qk_dim_local_tp,
             self.v_dim_local_tp,
         ]
-        conv1d_weight = get_parameter_local_cp(
+        conv1d_weight = get_parameter_local_cp_headwise(
             self.conv1d.weight,
             dim=0,
             cp_group=cp_group_headwise,
             split_sections=qkv_channels_split_sections,
         )
         conv1d_bias = (
-            get_parameter_local_cp(
+            get_parameter_local_cp_headwise(
                 self.conv1d.bias,
                 dim=0,
                 cp_group=cp_group_headwise,
@@ -1136,12 +951,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             if self.conv_bias
             else None
         )
-        A_log = get_parameter_local_cp(self.A_log, dim=0, cp_group=cp_group_headwise)
-        dt_bias = get_parameter_local_cp(self.dt_bias, dim=0, cp_group=cp_group_headwise)
-        num_value_heads = A_log.numel()
-        num_key_heads = (conv1d_weight.shape[0] - num_value_heads * self.value_head_dim) // (
-            2 * self.key_head_dim
-        )
+        A_log = get_parameter_local_cp_headwise(self.A_log, dim=0, cp_group=cp_group_headwise)
+        dt_bias = get_parameter_local_cp_headwise(self.dt_bias, dim=0, cp_group=cp_group_headwise)
+        num_key_heads = self.qk_dim_local_tp // self.key_head_dim // cp_size_headwise
+        num_value_heads = self.v_dim_local_tp // self.value_head_dim // cp_size_headwise
 
         return fused_streamed_pre_gated_delta_rule(
             qkvzba,
@@ -1156,27 +969,50 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             use_qk_l2norm=self.use_qk_l2norm,
             cu_seqlens=cu_seqlens_q,
             seq_idx=seq_idx,
-            cp_group=cp_group,
-            strict_runtime_validation=strict_runtime_validation,
+            cp_group=cp_group_chunkwise,
         )
 
 
 ####################
 # Torch native gated delta rule
 ####################
+def segmented_causal_conv1d(
+    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], cu_seqlens: torch.Tensor
+) -> torch.Tensor:
+    """Depthwise causal convolution of a packed sequence, one document at a time.
+
+    ``x`` is ``[1, d, s]``, ``weight`` ``[d, 1, w]`` and ``cu_seqlens`` the packed document
+    offsets. Tap ``j`` (lag ``j``) contributes only when token ``t - j`` belongs to the same
+    document as ``t``. Elementwise ops only (static shapes, no atomics in the backward), for
+    deterministic mode.
+    """
+    seq_len = x.shape[-1]
+    width = weight.shape[-1]
+    positions = torch.arange(seq_len, device=x.device)
+    doc = torch.searchsorted(cu_seqlens[1:].to(torch.long), positions, right=True)
+    out = None
+    for lag in range(width):
+        shifted = F.pad(x, (lag, 0))[..., :seq_len]
+        same_doc = F.pad(doc, (lag, 0), value=-1)[:seq_len] == doc
+        term = weight[:, 0, width - 1 - lag].view(1, -1, 1) * shifted * same_doc.to(x.dtype)
+        out = term if out is None else out + term
+    if bias is not None:
+        out = out + bias.view(1, -1, 1)
+    return out
+
+
 def torch_chunk_gated_delta_rule(
     q,
     k,
     v,
     g,
     beta,
+    scale=None,
     chunk_size=64,
     initial_state=None,
     output_final_state=False,
     use_qk_l2norm_in_kernel=False,
     cu_seqlens=None,
-    cp_context=None,
-    scale=None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     # pylint: disable=line-too-long
@@ -1184,83 +1020,118 @@ def torch_chunk_gated_delta_rule(
     Torch-native implementation of chunked gated delta rule for deterministic mode.
     Need this because FLA is not deterministic.
 
-    ``scale`` defaults to ``1 / sqrt(K)``, matching the FLA kernel.
+    ``scale`` defaults to ``1 / sqrt(K)``, matching the FLA kernel. Extra keyword
+    arguments are accepted and ignored so this stays interchangeable with the FLA
+    kernel, which takes several options this implementation does not model.
 
     Reference: https://github.com/huggingface/transformers/blob/144c8ce2809a2e21914017652700e1ecb450501e/src/transformers/models/qwen3_next/modeling_qwen3_next.py#L470-L547
+
+    Packed (THD) input: with ``cu_seqlens`` (batch 1), every document runs its own recurrence.
+    Document boundaries are handled with device-side masks instead of a per-document loop, so
+    the shapes stay static and the function can be captured in a CUDA graph: interactions inside
+    a chunk are restricted to one document, the incoming chunk state only reaches tokens of the
+    document the chunk starts with, and the outgoing state is built from the chunk's last
+    document alone (reset when a document ends inside or at the end of the chunk).
     '''
+    if cu_seqlens is not None:
+        assert q.shape[0] == 1, "Packed (cu_seqlens) input expects batch size 1."
+        assert (
+            initial_state is None and not output_final_state
+        ), "Per-document initial / final states are not supported with cu_seqlens."
 
-    assert (
-        cu_seqlens is None
-    ), "cu_seqlens is not supported for torch_chunk_gated_delta_rule for now."
-    assert (
-        cp_context is None
-    ), "cp_context is not supported for torch_chunk_gated_delta_rule for now."
-
-    initial_dtype = q.dtype
+    query, key, value = q, k, v
+    initial_dtype = query.dtype
     if use_qk_l2norm_in_kernel:
-        q = l2norm(q, dim=-1, eps=1e-6)
-        k = l2norm(k, dim=-1, eps=1e-6)
-    q, k, v, beta, g = [
-        x.transpose(1, 2).contiguous().to(torch.float32) for x in (q, k, v, beta, g)
+        query = l2norm(query, dim=-1, eps=1e-6)
+        key = l2norm(key, dim=-1, eps=1e-6)
+    query, key, value, beta, g = [
+        x.transpose(1, 2).contiguous().to(torch.float32) for x in (query, key, value, beta, g)
     ]
 
-    batch_size, num_heads, sequence_length, k_head_dim = k.shape
-    v_head_dim = v.shape[-1]
+    batch_size, num_heads, sequence_length, k_head_dim = key.shape
+    v_head_dim = value.shape[-1]
     pad_size = (chunk_size - sequence_length % chunk_size) % chunk_size
-    q = F.pad(q, (0, 0, 0, pad_size))
-    k = F.pad(k, (0, 0, 0, pad_size))
-    v = F.pad(v, (0, 0, 0, pad_size))
+    query = F.pad(query, (0, 0, 0, pad_size))
+    key = F.pad(key, (0, 0, 0, pad_size))
+    value = F.pad(value, (0, 0, 0, pad_size))
     beta = F.pad(beta, (0, pad_size))
     g = F.pad(g, (0, pad_size))
     total_sequence_length = sequence_length + pad_size
     if scale is None:
-        scale = 1 / (q.shape[-1] ** 0.5)
-    q = q * scale
+        scale = 1 / (query.shape[-1] ** 0.5)
+    query = query * scale
 
-    v_beta = v * beta.unsqueeze(-1)
-    k_beta = k * beta.unsqueeze(-1)
+    v_beta = value * beta.unsqueeze(-1)
+    k_beta = key * beta.unsqueeze(-1)
     # reshape to chunks
-    q, k, v, k_beta, v_beta = [
+    query, key, value, k_beta, v_beta = [
         x.reshape(x.shape[0], x.shape[1], -1, chunk_size, x.shape[-1])
-        for x in (q, k, v, k_beta, v_beta)
+        for x in (query, key, value, k_beta, v_beta)
     ]
     g = g.reshape(g.shape[0], g.shape[1], -1, chunk_size)
     mask = torch.triu(
-        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device), diagonal=0
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=0
     )
+
+    num_chunks = total_sequence_length // chunk_size
+    if cu_seqlens is not None:
+        # Document id per (padded) position; the chunk-padding tail is its own document.
+        positions = torch.arange(total_sequence_length, device=query.device)
+        doc = torch.searchsorted(cu_seqlens[1:].to(torch.long), positions, right=True)
+        doc = doc.view(num_chunks, chunk_size)
+        same_doc = (doc.unsqueeze(-1) == doc.unsqueeze(-2)).float()  # [N, C, C]
+        # Tokens in the document the chunk starts with (they see the incoming state) and in
+        # the document the chunk ends with (they build the outgoing state).
+        from_start = (doc == doc[:, :1]).float()  # [N, C]
+        in_last = (doc == doc[:, -1:]).float()  # [N, C]
+        # The incoming state survives into chunk i only if chunk i continues the document
+        # chunk i-1 ended with.
+        keeps_state = torch.ones(num_chunks, device=query.device)
+        keeps_state[1:] = (doc[1:, 0] == doc[:-1, -1]).float()
 
     # chunk decay
     g = g.cumsum(dim=-1)
     decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
-    attn = -((k_beta @ k.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
+    g_exp = g.exp()
+    if cu_seqlens is not None:
+        decay_mask = decay_mask * same_doc
+        g_exp = g_exp * from_start
+    attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
     for i in range(1, chunk_size):
         row = attn[..., i, :i].clone()
         sub = attn[..., :i, :i].clone()
         attn[..., i, :i] = row + (row.unsqueeze(-1) * sub).sum(-2)
     attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-    v = attn @ v_beta
-    k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
+    value = attn @ v_beta
+    k_cumdecay = attn @ (k_beta * g_exp.unsqueeze(-1))
     last_recurrent_state = (
-        v.new_zeros((batch_size, num_heads, k_head_dim, v_head_dim))
+        value.new_zeros((batch_size, num_heads, k_head_dim, v_head_dim))
         if initial_state is None
-        else initial_state.to(v)
+        else initial_state.to(value)
     )
-    core_attn_out = torch.zeros_like(v)
+    core_attn_out = torch.zeros_like(value)
     mask = torch.triu(
-        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=q.device), diagonal=1
+        torch.ones(chunk_size, chunk_size, dtype=torch.bool, device=query.device), diagonal=1
     )
 
     # for each chunk
-    for i in range(0, total_sequence_length // chunk_size):
-        q_i, k_i, v_i = q[:, :, i], k[:, :, i], v[:, :, i]
+    for i in range(0, num_chunks):
+        if cu_seqlens is not None:
+            last_recurrent_state = last_recurrent_state * keeps_state[i]
+        q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
         attn = (q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]).masked_fill_(mask, 0)
         v_prime = (k_cumdecay[:, :, i]) @ last_recurrent_state
         v_new = v_i - v_prime
-        attn_inter = (q_i * g[:, :, i, :, None].exp()) @ last_recurrent_state
+        attn_inter = (q_i * g_exp[:, :, i, :, None]) @ last_recurrent_state
         core_attn_out[:, :, i] = attn_inter + attn @ v_new
+        state_decay = g[:, :, i, -1, None, None].exp()
+        write_decay = (g[:, :, i, -1, None] - g[:, :, i]).exp()
+        if cu_seqlens is not None:
+            state_decay = state_decay * from_start[i, -1]
+            write_decay = write_decay * in_last[i]
         last_recurrent_state = (
-            last_recurrent_state * g[:, :, i, -1, None, None].exp()
-            + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
+            last_recurrent_state * state_decay
+            + (k_i * write_decay[..., None]).transpose(-1, -2) @ v_new
         )
 
     if not output_final_state:

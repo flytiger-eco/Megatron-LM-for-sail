@@ -14,6 +14,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layer_config i
 from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
     CSALayerConfig,
 )
+from megatron.core.transformer.experimental_attention_variant.qsa_layer_config import QSALayerConfig
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
@@ -32,6 +33,7 @@ class Symbols:
     HCA = "H"  # DSv4 Heavily Compressed Attention (compress_ratio=128)
     MLA = "+"
     WINDOW = "W"  # DSv4 sliding-window-only attention (compress_ratio=0)
+    QSA = "Q"  # Qwen Sparse Attention (GQA-based block-sparse attention; not MLA-family)
     MLP = "-"
     MOE = 'E'
     PIPE = '|'
@@ -46,13 +48,19 @@ class Symbols:
         HCA: CSALayerConfig,
         MLA: MLALayerConfig,
         WINDOW: CSALayerConfig,
+        QSA: QSALayerConfig,
         MLP: MLPLayerConfig,
         MOE: MoELayerConfig,
     }
-    VALID_LAYERS = set(LAYER_CONFIG_MAP)
     DSV4_COMPRESS_RATIO_MAP = {CSA: 4, HCA: 128, WINDOW: 0}
     MLA_ATTENTION = {MLA, DS_ATTENTION, CSA, HCA, WINDOW}
-    ATTENTION_LAYER_CONFIGS = {AttentionLayerConfig, DSALayerConfig, CSALayerConfig, MLALayerConfig}
+    ATTENTION_LAYER_CONFIGS = {
+        AttentionLayerConfig,
+        DSALayerConfig,
+        CSALayerConfig,
+        MLALayerConfig,
+        QSALayerConfig,
+    }
 
     @classmethod
     def name_sorted_valid_layer_symbols(cls) -> list[str]:
@@ -228,11 +236,3 @@ def validate_tp_comm_overlap(
         "TP communication overlap is not supported with hybrid "
         f"{'/'.join(unsupported_features)} layers. Set tp_comm_overlap=False."
     )
-
-
-def set_mtp_layer_number_for_moe_metrics(layer, mtp_layer_number: int) -> None:
-    """Tell nested MTP MoE routers which prediction depth owns their metrics."""
-    for module in layer.modules():
-        router = getattr(module, "router", None)
-        if router is not None and getattr(router, "is_mtp_layer", False):
-            router.mtp_layer_number = mtp_layer_number

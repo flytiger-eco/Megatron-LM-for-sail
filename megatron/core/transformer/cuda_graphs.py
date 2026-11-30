@@ -23,17 +23,9 @@ import torch
 from torch.utils._pytree import tree_flatten as tree_flatten_pyt
 from torch.utils._pytree import tree_map as tree_map_pyt
 
-from megatron.core import parallel_state
-from megatron.core.extensions.te_cuda_graphs import (
-    TECudaGraphMixin,
-    set_te_cuda_graph_current_microbatch,
-)
-from megatron.core.num_microbatches_calculator import (
-    get_current_running_global_batch_size,
-    get_global_batch_size_upper_bound,
-    get_num_microbatches,
-)
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_thd_tail_padding_policy
+from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
+from megatron.core.num_microbatches_calculator import get_num_microbatches
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
@@ -43,12 +35,7 @@ from megatron.core.tensor_parallel.random import (
     is_checkpointing,
 )
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
-from megatron.core.transformer.cuda_graph_config import (
-    is_whole_moe_cuda_graph_scope,
-    validate_moe_cuda_graph_support,
-)
 from megatron.core.transformer.enums import CudaGraphModule
-from megatron.core.transformer.experimental_attention_variant import dsa_logging
 from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import DSALayerConfig
 from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
     CSALayerConfig,
@@ -124,9 +111,6 @@ _CUDA_GRAPH_STREAM_POOL_SIZE = 3
 _CUDA_GRAPH_STREAM_POOLS = None
 _CUDA_GRAPH_STREAM_NEXT_SLOT = 0
 logger = logging.getLogger(__name__)
-
-_DSA_GRAPH_LAYOUT_BUFFER_KWARG = "dsa_cp_graph_layout_buffer"
-_DSA_GRAPH_ROUTE_BUFFER_KWARG = "dsa_cp_graph_route_buffer"
 
 
 def _get_cuda_graph_stream() -> torch.cuda.Stream:
@@ -508,12 +492,11 @@ def make_weakref(ten, inplace=True):
         # Fallback to keeping a strong reference. There is a known bug where some
         # dtypes (e.g. torch.float64) are not mapped to a representation in
         # transformer_engine/pytorch/utils.py.
-        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        if torch.distributed.get_rank() == 0:
             logger.warning(
-                f"Could not create weak ref for tensor with dtype {ten.dtype}; "
+                f"Could not create weak ref for tensor with dtype {arg.dtype}; "
                 f"keeping strong ref with a potential memory overhead."
             )
-        return ten
 
     return wr
 
@@ -2314,12 +2297,21 @@ def _te_cuda_graph_layer_is_graphable(layer, config):
         config.cuda_graph_impl == "transformer_engine"
         and isinstance(layer, TECudaGraphMixin)
         and layer.config.cuda_graph_impl == "transformer_engine"
+        # Layers declare their own eligibility (e.g. a layer hosting Engram, or an attention
+        # variant with host synchronizations). This applies under every scope, including the
+        # whole-layer one, so such a layer stays eager while the rest of the model is captured.
+        and layer.is_cuda_graph_capturable()
         and layer.is_graphable_for_scope(config.cuda_graph_modules)
     )
 
 
 def _get_graphable_te_callables(layers, config):
-    """Return graphable layers, grouping a supported adjacent hybrid attention/MoE pair."""
+    """Return graphable layers, grouping a supported adjacent hybrid attention/MoE pair.
+
+    A layer that can head a group (``_can_group_te_cuda_graph_with``, the HybridStack mHC
+    wrapper) and its graphable successor become one callable; the successor is attached to
+    the head as its capture-only group tail and is not a callable of its own.
+    """
     graphable_layers = []
     layer_number = 0
     while layer_number < len(layers):
@@ -2346,27 +2338,6 @@ def _get_graphable_te_callables(layers, config):
     return graphable_layers
 
 
-def _get_mtp_te_callables(mtp_model_layer, config):
-    """Expose graphable layers inside a hybrid MTP stack; GPT MTP remains one callable."""
-    from megatron.core.models.hybrid.hybrid_block import HybridStack
-
-    layers = (
-        mtp_model_layer.layers if isinstance(mtp_model_layer, HybridStack) else [mtp_model_layer]
-    )
-    return _get_graphable_te_callables(layers, config)
-
-
-def _is_mtp_te_callable(layer, chunk_with_decoder):
-    """Whether a callable is an MTP wrapper or a layer nested in a hybrid MTP stack."""
-    for mtp_layer in getattr(getattr(chunk_with_decoder, 'mtp', None), 'layers', []):
-        mtp_model_layer = mtp_layer.mtp_model_layer
-        if layer is mtp_model_layer or any(
-            layer is inner_layer for inner_layer in getattr(mtp_model_layer, 'layers', [])
-        ):
-            return True
-    return False
-
-
 class TECudaGraphHelper:
     """
     Helper class to capture CUDA Graphs using TE make_graphed_callables().
@@ -2377,14 +2348,7 @@ class TECudaGraphHelper:
     """
 
     def __init__(
-        self,
-        model,
-        config,
-        seq_length,
-        micro_batch_size,
-        optimizers=[],
-        pg_collection=None,
-        thd_sequence_length_upper_bound=None,
+        self, model, config, seq_length, micro_batch_size, optimizers=[], pg_collection=None
     ):
         assert (
             config.cuda_graph_impl == "transformer_engine"
@@ -2401,15 +2365,18 @@ class TECudaGraphHelper:
             assert micro_batch_size == 1, "Scheduler THD graphs require micro_batch_size=1."
         self.model = model
         self.config = config
-        self.seq_length = seq_length
-        self.thd_sequence_length_upper_bound = thd_sequence_length_upper_bound
+        self.seq_length = (
+            config.max_seqlen_per_dp_cp_rank * config.context_parallel_size
+            if getattr(config, "sequence_packing_scheduler", None) is not None
+            and config.pad_packed_seq_alignment is not None
+            else seq_length
+        )
         self.micro_batch_size = micro_batch_size
         self.optimizers = optimizers
         self.pg_collection = pg_collection
         if self.pg_collection is None:
             self.pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         self.tp_group = self.pg_collection.tp
-        self.dp_group = self.pg_collection.dp
         self.dp_cp_group = self.pg_collection.dp_cp
         self.pp_group = self.pg_collection.pp
         from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
@@ -2421,13 +2388,6 @@ class TECudaGraphHelper:
         self.num_microbatches = None
 
         self._discover_layers()
-        attention_in_graph_scope = (
-            not self.config.cuda_graph_modules
-            or CudaGraphModule.attn in self.config.cuda_graph_modules
-        )
-        self._captures_dsa_metric_writes = attention_in_graph_scope and (
-            dsa_logging.get_dsa_metric_tracker_size(self.flattened_callables) > 0
-        )
 
         # Flags to track CUDA Graph state:
         # - _capture_finished: Whether create_cudagraphs() has been called (used by training loop)
@@ -2435,384 +2395,6 @@ class TECudaGraphHelper:
         #   layers found)
         self._capture_finished = False
         self._graphs_created = False
-        # [fwd, bwd] positions of every sample input in the capture ``_order``,
-        # keyed like sample_args. Static inputs may share an address only when
-        # their liveness windows are disjoint; capture validates this for the
-        # mHC direct-write arena.
-        self._mhc_sample_order_intervals = {}
-
-    def _uses_mhc_direct_write_arena(self):
-        """Whether attention-only graphs consume eager mHC recompute outputs."""
-        from megatron.core.transformer.mhc_recompute import uses_mhc_recompute_attn_cuda_graph_split
-
-        return uses_mhc_recompute_attn_cuda_graph_split(self.config)
-
-    def _uses_graph_dynamic_dsa_route_arena(self):
-        """Whether this capture needs block-owned, fixed-address DSA route metadata."""
-        return bool(getattr(self.config, "dsa_cp_balance_indexer_graph_dynamic_packs", False))
-
-    @staticmethod
-    def _validate_graph_dynamic_route_pair(layout_i32, route_i64, *, name):
-        """Validate the two physical owners passed to a captured DSA route."""
-        if not isinstance(layout_i32, torch.Tensor) or not isinstance(route_i64, torch.Tensor):
-            raise TypeError(f"{name} must contain two torch.Tensor owners")
-        if layout_i32.dtype != torch.int32 or route_i64.dtype != torch.int64:
-            raise TypeError(
-                f"{name} must be (int32 layout, int64 route), got "
-                f"({layout_i32.dtype}, {route_i64.dtype})"
-            )
-        if layout_i32.dim() != 1 or route_i64.dim() != 1:
-            raise ValueError(
-                f"{name} owners must be flat, got "
-                f"{tuple(layout_i32.shape)} and {tuple(route_i64.shape)}"
-            )
-        if not layout_i32.is_contiguous() or not route_i64.is_contiguous():
-            raise ValueError(f"{name} owners must be contiguous")
-        if layout_i32.device != route_i64.device:
-            raise ValueError(
-                f"{name} owners must share a device, got "
-                f"{layout_i32.device} and {route_i64.device}"
-            )
-        if layout_i32.numel() == 0 or route_i64.numel() == 0:
-            raise ValueError(f"{name} owners must be non-empty")
-
-    def _canonicalize_graph_dynamic_route_inputs(self, sample_kwargs):
-        """Create one route owner pair per ``(model chunk, live graph slot)``.
-
-        ``_get_sample_arguments`` and TE 2.7 may reuse general graph inputs according to
-        schedule liveness. Route metadata has a stronger identity contract: every captured
-        DSA layer in one chunk/slot must consume the same pair, while distinct chunks or live
-        slots must remain isolated. Canonicalizing the kwargs before capture establishes that
-        contract without disabling reuse for any other input.
-        """
-        if not self._uses_graph_dynamic_dsa_route_arena():
-            return {}
-        if self.config.overlap_moe_expert_parallel_comm or self.config.delay_wgrad_compute:
-            raise RuntimeError(
-                "Graph-dynamic DSA route arenas do not support overlap/delayed-wgrad capture"
-            )
-        if not isinstance(sample_kwargs, list):
-            raise TypeError("TE CUDA Graph sample_kwargs must be a list for DSA route capture")
-
-        expected_count = len(self.flattened_callables) * self.num_microbatches
-        if len(sample_kwargs) != expected_count:
-            raise ValueError(
-                "TE CUDA Graph DSA route sample count mismatch: "
-                f"expected {expected_count}, got {len(sample_kwargs)}"
-            )
-
-        route_arenas = {}
-        used_ptrs = set()
-        used_route_lengths = set()
-        logical_route_numel_by_chunk = {}
-        layers_before_chunk = 0
-        for chunk_idx, layers in enumerate(self.callables_per_chunk):
-            layers_are_mtp = self.callables_per_chunk_is_mtp[chunk_idx]
-            mtp_route_layer_numbers = [
-                layer_number
-                for layer_number, layer in enumerate(layers)
-                if layers_are_mtp[layer_number]
-                and hasattr(layer, "_uses_graph_dynamic_dsa_route")
-                and layer._uses_graph_dynamic_dsa_route()
-            ]
-            if mtp_route_layer_numbers:
-                logger.warning(
-                    "Graph-dynamic DSA MTP callables in model chunk %d keep their direct-layer "
-                    "two-buffer TE inputs; block-level two-copy arena staging applies only to "
-                    "the main decoder stack.",
-                    chunk_idx,
-                )
-            route_layer_numbers = [
-                layer_number
-                for layer_number, layer in enumerate(layers)
-                if not layers_are_mtp[layer_number]
-                and hasattr(layer, "_uses_graph_dynamic_dsa_route")
-                and layer._uses_graph_dynamic_dsa_route()
-            ]
-            if not route_layer_numbers:
-                layers_before_chunk += len(layers)
-                continue
-
-            chunk_with_decoder = self.chunks_with_decoder[chunk_idx]
-            decoder_layers = tuple(chunk_with_decoder.decoder.layers)
-            if any(
-                layers[layer_number] not in decoder_layers for layer_number in route_layer_numbers
-            ):
-                raise RuntimeError(
-                    "Graph-dynamic DSA route arenas currently require route-enabled callables "
-                    "to belong to the model chunk's main decoder stack"
-                )
-
-            for slot in range(self.num_microbatches):
-                graph_indices = tuple(
-                    layers_before_chunk * self.num_microbatches + slot * len(layers) + layer_number
-                    for layer_number in route_layer_numbers
-                )
-                first_kwargs = sample_kwargs[graph_indices[0]]
-                if not isinstance(first_kwargs, dict):
-                    raise TypeError(
-                        f"TE CUDA Graph sample kwargs {graph_indices[0]} must be a dict"
-                    )
-                missing = {
-                    _DSA_GRAPH_LAYOUT_BUFFER_KWARG,
-                    _DSA_GRAPH_ROUTE_BUFFER_KWARG,
-                } - first_kwargs.keys()
-                if missing:
-                    raise RuntimeError(
-                        f"TE CUDA Graph DSA route sample {graph_indices[0]} is missing {missing}"
-                    )
-                source_layout = first_kwargs[_DSA_GRAPH_LAYOUT_BUFFER_KWARG]
-                source_route = first_kwargs[_DSA_GRAPH_ROUTE_BUFFER_KWARG]
-                self._validate_graph_dynamic_route_pair(
-                    source_layout,
-                    source_route,
-                    name=f"TE CUDA Graph DSA route sample {graph_indices[0]}",
-                )
-
-                # Allocate fresh owners even if the generic sample-input reuse pass supplied
-                # an older slot's tensors. The unique positive route suffix makes the whole
-                # TE sample signature distinct for every chunk/slot, so TE 2.7 can keep its
-                # global input/output reuse optimization without rebinding these live arenas.
-                signature_padding = chunk_idx * self.num_microbatches + slot + 1
-                canonical_layout = source_layout.clone()
-                canonical_route = torch.cat(
-                    (
-                        source_route,
-                        torch.full(
-                            (signature_padding,),
-                            signature_padding,
-                            dtype=source_route.dtype,
-                            device=source_route.device,
-                        ),
-                    )
-                )
-                previous_logical_route_numel = logical_route_numel_by_chunk.setdefault(
-                    chunk_idx, source_route.numel()
-                )
-                if previous_logical_route_numel != source_route.numel():
-                    raise ValueError(
-                        f"Graph-dynamic DSA route logical length changed within chunk {chunk_idx}"
-                    )
-                if canonical_route.numel() in used_route_lengths:
-                    raise RuntimeError(
-                        "Graph-dynamic DSA route signature padding did not produce globally "
-                        "unique route shapes"
-                    )
-                used_route_lengths.add(canonical_route.numel())
-                canonical_ptrs = (canonical_layout.data_ptr(), canonical_route.data_ptr())
-                if any(ptr in used_ptrs for ptr in canonical_ptrs):
-                    raise RuntimeError(
-                        "TE CUDA Graph allocator unexpectedly aliased distinct DSA route arenas"
-                    )
-                used_ptrs.update(canonical_ptrs)
-
-                schema = (
-                    source_layout.shape,
-                    source_route.shape,
-                    source_layout.device,
-                    source_route.device,
-                )
-                for graph_idx in graph_indices:
-                    layer_kwargs = sample_kwargs[graph_idx]
-                    if not isinstance(layer_kwargs, dict):
-                        raise TypeError(f"TE CUDA Graph sample kwargs {graph_idx} must be a dict")
-                    if (
-                        _DSA_GRAPH_LAYOUT_BUFFER_KWARG not in layer_kwargs
-                        or _DSA_GRAPH_ROUTE_BUFFER_KWARG not in layer_kwargs
-                    ):
-                        raise RuntimeError(
-                            f"TE CUDA Graph DSA route sample {graph_idx} is missing its two owners"
-                        )
-                    layout_i32 = layer_kwargs[_DSA_GRAPH_LAYOUT_BUFFER_KWARG]
-                    route_i64 = layer_kwargs[_DSA_GRAPH_ROUTE_BUFFER_KWARG]
-                    self._validate_graph_dynamic_route_pair(
-                        layout_i32, route_i64, name=f"TE CUDA Graph DSA route sample {graph_idx}"
-                    )
-                    if (
-                        layout_i32.shape,
-                        route_i64.shape,
-                        layout_i32.device,
-                        route_i64.device,
-                    ) != schema:
-                        raise ValueError(
-                            "All route-enabled layers in one model chunk must expose the same "
-                            f"graph metadata schema; sample {graph_idx} differs"
-                        )
-
-                    # sample kwargs dictionaries may themselves be shared by the generic
-                    # liveness reuse pass. Isolate the mapping before rebinding these two keys.
-                    canonical_kwargs = layer_kwargs.copy()
-                    canonical_kwargs[_DSA_GRAPH_LAYOUT_BUFFER_KWARG] = canonical_layout
-                    canonical_kwargs[_DSA_GRAPH_ROUTE_BUFFER_KWARG] = canonical_route
-                    sample_kwargs[graph_idx] = canonical_kwargs
-
-                route_arenas[(chunk_idx, slot)] = {
-                    "pair": (canonical_layout, canonical_route),
-                    "graph_indices": graph_indices,
-                    "logical_route_numel": source_route.numel(),
-                    "route_padding": signature_padding,
-                }
-            layers_before_chunk += len(layers)
-
-        return route_arenas
-
-    def _attach_graph_dynamic_route_arenas(self, sample_kwargs, route_arenas):
-        """Validate post-TE pointer identity and attach each chunk's slot arenas."""
-        if not route_arenas:
-            return
-
-        final_ptrs = set()
-        arenas_by_chunk = defaultdict(dict)
-        logical_route_numel_by_chunk = {}
-        for (chunk_idx, slot), arena in route_arenas.items():
-            expected_layout, expected_route = arena["pair"]
-            logical_route_numel = arena["logical_route_numel"]
-            route_padding = arena["route_padding"]
-            expected_padding = chunk_idx * self.num_microbatches + slot + 1
-            if (
-                route_padding != expected_padding
-                or expected_route.numel() != logical_route_numel + route_padding
-            ):
-                raise RuntimeError(
-                    "TE CUDA Graph DSA route signature-padding bookkeeping is malformed for "
-                    f"chunk {chunk_idx}, slot {slot}: logical={logical_route_numel}, "
-                    f"padding={route_padding}, physical={expected_route.numel()}"
-                )
-            final_pair = None
-            for graph_idx in arena["graph_indices"]:
-                layer_kwargs = sample_kwargs[graph_idx]
-                if not isinstance(layer_kwargs, dict):
-                    raise RuntimeError(
-                        f"TE replaced DSA route sample kwargs {graph_idx} with a malformed value"
-                    )
-                try:
-                    actual_layout = layer_kwargs[_DSA_GRAPH_LAYOUT_BUFFER_KWARG]
-                    actual_route = layer_kwargs[_DSA_GRAPH_ROUTE_BUFFER_KWARG]
-                except KeyError as exc:
-                    raise RuntimeError(
-                        f"TE removed a captured DSA route owner from sample {graph_idx}"
-                    ) from exc
-                self._validate_graph_dynamic_route_pair(
-                    actual_layout,
-                    actual_route,
-                    name=f"post-capture TE CUDA Graph DSA route sample {graph_idx}",
-                )
-                actual_ptrs = (actual_layout.data_ptr(), actual_route.data_ptr())
-                if (
-                    actual_layout.shape != expected_layout.shape
-                    or actual_route.shape != expected_route.shape
-                    or actual_layout.device != expected_layout.device
-                    or actual_route.device != expected_route.device
-                ):
-                    raise RuntimeError(
-                        "TE CUDA Graph input-buffer reuse changed the DSA route schema for "
-                        f"chunk {chunk_idx}, slot {slot}, sample {graph_idx}"
-                    )
-                if final_pair is None:
-                    final_pair = (actual_layout, actual_route)
-                elif actual_ptrs != (final_pair[0].data_ptr(), final_pair[1].data_ptr()):
-                    raise RuntimeError(
-                        "TE CUDA Graph input-buffer reuse split one canonical DSA route "
-                        f"arena across layers for chunk {chunk_idx}, slot {slot}: expected "
-                        f"{(final_pair[0].data_ptr(), final_pair[1].data_ptr())}, got "
-                        f"{actual_ptrs} at sample {graph_idx}"
-                    )
-
-            if final_pair is None:
-                raise RuntimeError(
-                    f"TE CUDA Graph DSA route chunk {chunk_idx}, slot {slot} has no samples"
-                )
-            pair_ptrs = (final_pair[0].data_ptr(), final_pair[1].data_ptr())
-            if any(ptr in final_ptrs for ptr in pair_ptrs):
-                raise RuntimeError(
-                    "TE CUDA Graph DSA route arenas alias across model chunks or live slots"
-                )
-            final_ptrs.update(pair_ptrs)
-            arenas_by_chunk[chunk_idx][slot] = final_pair
-            previous_logical_route_numel = logical_route_numel_by_chunk.setdefault(
-                chunk_idx, logical_route_numel
-            )
-            if previous_logical_route_numel != logical_route_numel:
-                raise RuntimeError(
-                    f"TE CUDA Graph DSA route logical length changed within chunk {chunk_idx}"
-                )
-
-        for chunk_idx, slots in arenas_by_chunk.items():
-            if set(slots) != set(range(self.num_microbatches)):
-                raise RuntimeError(
-                    f"TE CUDA Graph DSA route arenas for chunk {chunk_idx} have slots "
-                    f"{sorted(slots)}, expected 0..{self.num_microbatches - 1}"
-                )
-            block = self.chunks_with_decoder[chunk_idx].decoder
-            if not hasattr(block, "set_te_cuda_graph_route_metadata_arenas"):
-                raise RuntimeError(
-                    f"Model chunk {chunk_idx} does not expose a route-metadata arena owner"
-                )
-            cp_group = getattr(getattr(block, "pg_collection", None), "cp", None)
-            if cp_group is None or cp_group.size() != self.config.context_parallel_size:
-                raise RuntimeError(
-                    "TE CUDA Graph DSA route arena requires the model chunk's explicit CP "
-                    f"group to have size {self.config.context_parallel_size}"
-                )
-            block.set_te_cuda_graph_route_metadata_arenas(
-                tuple(slots[slot] for slot in range(self.num_microbatches)),
-                logical_route_numel=logical_route_numel_by_chunk[chunk_idx],
-                cp_rank=cp_group.rank(),
-            )
-
-    def _clear_graph_dynamic_route_arenas(self):
-        """Drop block-owned arena handles after their captured graphs are reset."""
-        for chunk in self.chunks_with_decoder:
-            if chunk is None:
-                continue
-            block = chunk.decoder
-            if hasattr(block, "clear_te_cuda_graph_route_metadata_arenas"):
-                block.clear_te_cuda_graph_route_metadata_arenas()
-
-    def _validate_mhc_static_hidden_inputs(self, sample_args):
-        """Ensure aliased static inputs have disjoint [fwd, bwd] liveness windows.
-
-        Static hidden inputs may legally share an address: MCore's
-        consumed-sample reuse and TE's ``_reuse_graph_input_output_buffers``
-        both alias entries whose backward retired before the next
-        same-signature forward in ``_order``. Every mHC access to a slot —
-        forward direct-write, forward replay read, barrier recompute write,
-        attention-backward read — falls inside the owning entry's own
-        [forward, backward] window, so pairwise-disjoint windows are exactly
-        the safety condition. Overlapping windows on one address would let one
-        graph's eager aggregate write clobber a value another graph's captured
-        backward still reads, so that must fail at capture time rather than
-        corrupt replay numerics.
-        """
-        if not self._uses_mhc_direct_write_arena():
-            return
-        indices_by_ptr = {}
-        for index, args in enumerate(sample_args):
-            indices_by_ptr.setdefault(args[0].data_ptr(), []).append(index)
-        for ptr, indices in indices_by_ptr.items():
-            if len(indices) == 1:
-                continue
-            spans = []
-            for index in indices:
-                interval = self._mhc_sample_order_intervals.get(index)
-                if interval is None:
-                    raise RuntimeError(
-                        f"mHC CUDA Graph static input {index} has no recorded "
-                        "liveness window in the capture order"
-                    )
-                fwd_pos, bwd_pos = interval
-                spans.append((fwd_pos, math.inf if bwd_pos is None else bwd_pos, index))
-            spans.sort()
-            for (_prev_start, prev_end, prev_index), (next_start, _next_end, next_index) in zip(
-                spans, spans[1:]
-            ):
-                if next_start < prev_end:
-                    raise RuntimeError(
-                        f"mHC CUDA Graph static inputs {prev_index} and {next_index} "
-                        f"share address {ptr:#x} but their [fwd, bwd] liveness "
-                        "windows overlap in the capture order; aliasing them would "
-                        "corrupt the recompute direct-write replay"
-                    )
 
     def _discover_layers(self):
         """Discover captureable layers from the model and populate internal data structures."""
@@ -2846,16 +2428,20 @@ class TECudaGraphHelper:
                     num_mtp_layers = len(chunk_with_decoder.mtp.layers)
                 else:
                     num_mtp_layers = 0
-                callables = _get_graphable_te_callables(
+                num_graphable_layers = 0
+                callables, callables_is_mtp = [], []
+                for layer in _get_graphable_te_callables(
                     chunk_with_decoder.decoder.layers, self.config
-                )
-                callables_is_mtp = [False] * len(callables)
+                ):
+                    num_graphable_layers += 1
+                    callables.append(layer)
+                    callables_is_mtp.append(False)
                 for layer_number in range(num_mtp_layers):
-                    mtp_model_layer = chunk_with_decoder.mtp.layers[layer_number].mtp_model_layer
-                    mtp_callables = _get_mtp_te_callables(mtp_model_layer, self.config)
-                    callables.extend(mtp_callables)
-                    callables_is_mtp.extend([True] * len(mtp_callables))
-                num_graphable_layers = len(callables)
+                    layer = chunk_with_decoder.mtp.layers[layer_number].mtp_model_layer
+                    if _te_cuda_graph_layer_is_graphable(layer, self.config):
+                        num_graphable_layers += 1
+                        callables.append(layer)
+                        callables_is_mtp.append(True)
                 log_on_each_pipeline_stage(
                     logger=logger,
                     tp_group=self.tp_group,
@@ -2966,34 +2552,21 @@ class TECudaGraphHelper:
                 self.num_microbatches == len(order) // self.num_model_chunks // 2
             ), "num_microbatches must match the number of microbatches in order."
 
-        # Import once per sample-building pass to avoid module-load cycles without
-        # repeating the imports for every layer and microbatch.
-        from megatron.core.models.hybrid.hybrid_block import HyperConnectionHybridLayer
-        from megatron.core.transformer.identity_op import IdentityOp
-        from megatron.core.transformer.transformer_layer import TransformerLayer
-
         # Generate sample arguments and keyword arguments for capturing.
         sample_args = [None] * (len(self.flattened_callables) * self.num_microbatches)
         sample_kwargs = [None] * (len(self.flattened_callables) * self.num_microbatches)
 
         rotary_pos_emb_cache = {}
-        # Avoid repeating the same message across layers within this capture setup.
-        warned_rotary_sample_contracts = set()
 
         def _get_layer_static_inputs(layer, chunk_of_the_layer):
             """
             Get the static inputs for a layer.
             """
-            assert layer in chunk_of_the_layer.decoder.layers or _is_mtp_te_callable(
-                layer, chunk_of_the_layer
+            assert layer in chunk_of_the_layer.decoder.layers or any(
+                layer is mtp_layer.mtp_model_layer for mtp_layer in chunk_of_the_layer.mtp.layers
             ), "Layer is not in the chunk"
 
-            def get_rotary_pos_emb(transformer_module, transformer_input):
-                # The TE sample builder currently materializes only the regular RoPE
-                # contract. Yarn and mRoPE need different runtime inputs, while packed
-                # THD with CP>1 needs a full (not CP-sliced) RoPE table. Keep the legacy
-                # sample behavior unchanged here and warn below when one of those
-                # unsupported contracts is actually captured.
+            def get_rotary_pos_emb(transformer_module, transformer_input, packed_seq):
                 uses_mla = self.config.multi_latent_attention
                 if getattr(transformer_module, "hybrid_layer_config_list", None) is not None:
                     # Config types select the layer implementation; copied flags may differ.
@@ -3006,23 +2579,26 @@ class TECudaGraphHelper:
                     rotary_seq_len = transformer_module.rotary_pos_emb.get_rotary_seq_len(
                         None, transformer_module.decoder, transformer_input, self.config, None
                     )
-                    if rotary_seq_len not in rotary_pos_emb_cache:
-                        rotary_pos_emb_cache[rotary_seq_len] = transformer_module.rotary_pos_emb(
-                            rotary_seq_len,
-                            packed_seq=getattr(self.config, "sequence_packing_scheduler", None)
-                            is not None,
+                    # THD packed sequences keep the full (un-CP-sliced) rotary table: the
+                    # models' forward passes packed_seq=True there, so the captured static
+                    # input must be built the same way or replay sees a table cp_size times
+                    # longer than the captured one.
+                    cache_key = (rotary_seq_len, packed_seq)
+                    if cache_key not in rotary_pos_emb_cache:
+                        rotary_pos_emb_cache[cache_key] = transformer_module.rotary_pos_emb(
+                            rotary_seq_len, packed_seq=packed_seq
                         )
-                    return rotary_pos_emb_cache[rotary_seq_len]
+                    return rotary_pos_emb_cache[cache_key]
                 else:
                     return None
 
             static_inputs = layer.get_layer_static_inputs(self.seq_length, self.micro_batch_size)
 
-            if self._needs_full_local_padding_mask(layer, chunk_of_the_layer, static_inputs):
-                local_slen = self.config.max_seqlen_per_dp_cp_rank
-                static_inputs["padding_mask"] = torch.zeros(
-                    1, local_slen, dtype=torch.bool, device=torch.cuda.current_device()
-                )
+            from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+                HyperConnectionHybridLayer,
+            )
+            from megatron.core.transformer.identity_op import IdentityOp
+            from megatron.core.transformer.transformer_layer import TransformerLayer
 
             # Hybrid mHC wraps the concrete TransformerLayer, but the wrapper is the
             # callable passed to TE. Inspect the inner layer when deciding whether
@@ -3039,61 +2615,20 @@ class TECudaGraphHelper:
                 )
             )
 
-            if contains_self_attn and not self.config.multi_latent_attention:
-                position_embedding_type = getattr(
-                    chunk_of_the_layer, 'position_embedding_type', None
-                )
-                is_thd = 'cu_seqlens_q' in static_inputs
-                context_parallel_size = self.config.context_parallel_size
-                unsupported_reasons = []
-                if position_embedding_type == 'yarn':
-                    unsupported_reasons.append(
-                        'Yarn rotary embeddings are not represented in the capture sample inputs'
-                    )
-                elif position_embedding_type == 'mrope':
-                    unsupported_reasons.append(
-                        'mRoPE rotary embeddings are not represented in the capture sample inputs'
-                    )
-                if position_embedding_type == 'rope' and is_thd and context_parallel_size > 1:
-                    unsupported_reasons.append(
-                        'THD with context parallelism captures a CP-sliced RoPE table, while '
-                        'runtime packed sequences use the full table'
-                    )
-
-                warning_key = (position_embedding_type, is_thd, context_parallel_size)
-                if unsupported_reasons and warning_key not in warned_rotary_sample_contracts:
-                    warned_rotary_sample_contracts.add(warning_key)
-                    reasons = '; '.join(unsupported_reasons)
-                    if position_embedding_type == 'mrope':
-                        affected_models = 'GPTModel'
-                    else:
-                        affected_models = 'GPTModel and HybridModel'
-                    log_on_each_pipeline_stage(
-                        logger=logger,
-                        tp_group=self.tp_group,
-                        dp_cp_group=self.dp_cp_group,
-                        level=logging.WARNING,
-                        msg='TE CUDA Graph self-attention capture does not preserve the runtime '
-                        f'rotary embedding contract for position_embedding_type='
-                        f'{position_embedding_type!r}, input_format='
-                        f'{"THD" if is_thd else "SBHD"}, context_parallel_size='
-                        f'{context_parallel_size}: {reasons}. CUDA Graph replay may omit or '
-                        'mis-shape rotary_pos_emb, so numerical results are not reliable. '
-                        'This is a pre-existing limitation in the sample-input path affecting '
-                        f'{affected_models}. Disable TE attention capture, or use regular '
-                        'RoPE with SBHD (any supported CP) or THD with CP=1, until the shared '
-                        'sample-input path is fixed.',
-                    )
-
             _sample_kwargs = {}
             if is_te_min_version("1.10.0"):
                 # te.make_graphed_callables() accepts keyword arguments since 1.10.0.
                 hidden_states = static_inputs.pop("hidden_states")
                 _sample_args = (hidden_states,)
-                # A layer may provide its own rotary input (e.g. batch-dependent mRoPE in VLMs that
-                # report "rope" for the language model); keep it instead of a static embedding.
+                # A layer may provide its own rotary input (the layout it received in the eager
+                # warmup steps, see TransformerLayer.get_layer_static_inputs; mRoPE, yarn and
+                # vision RoPE differ per microbatch); keep it instead of a static embedding.
+                # Without one, 'rope' samples share the model's table.
                 if contains_self_attn and "rotary_pos_emb" not in static_inputs:
-                    rotary_pos_emb = get_rotary_pos_emb(chunk_of_the_layer, hidden_states)
+                    # The THD static inputs (cu_seqlens) decide the table's contract.
+                    rotary_pos_emb = get_rotary_pos_emb(
+                        chunk_of_the_layer, hidden_states, "cu_seqlens_q" in static_inputs
+                    )
                     if rotary_pos_emb is not None:
                         static_inputs["rotary_pos_emb"] = rotary_pos_emb
                 _sample_kwargs = static_inputs
@@ -3123,12 +2658,6 @@ class TECudaGraphHelper:
         fwd_sample_queues = {}
         consumed_sample_queue = {}
         layer_sample_keys_cache = {}
-        last_retired_samples = {}
-        # Only _validate_mhc_static_hidden_inputs reads these, and it early-returns
-        # off the same predicate; recording them for every TE capture would be
-        # bookkeeping no one consumes.
-        track_mhc_intervals = self._uses_mhc_direct_write_arena()
-        self._mhc_sample_order_intervals = {}
         fwd_idx = [0] * self.num_model_chunks
         for idx, chunk_id in enumerate(order):
             model_chunk_idx = abs(ceil(chunk_id)) - 1
@@ -3214,35 +2743,23 @@ class TECudaGraphHelper:
                             )
                         )
                         model_chunk_idx = abs(chunk_id) - 1
-                    if track_mhc_intervals:
-                        self._mhc_sample_order_intervals[per_callable_fwd_idx] = [idx, None]
                 fwd_idx[model_chunk_idx] += 1
             elif ceil(chunk_id) == chunk_id:
                 num_consumed_samples = min(
                     len(fwd_sample_queues[model_chunk_idx]),
                     self.num_layers_per_chunk[model_chunk_idx],
                 )
-                last_retired_samples[model_chunk_idx] = []
                 for sample_keys, per_callable_fwd_idx in fwd_sample_queues[model_chunk_idx][
                     :num_consumed_samples
                 ]:
                     if sample_keys not in consumed_sample_queue:
                         consumed_sample_queue[sample_keys] = []
                     consumed_sample_queue[sample_keys].append(per_callable_fwd_idx)
-                    if track_mhc_intervals:
-                        self._mhc_sample_order_intervals[per_callable_fwd_idx][1] = idx
-                    last_retired_samples[model_chunk_idx].append(per_callable_fwd_idx)
                 fwd_sample_queues[model_chunk_idx] = fwd_sample_queues[model_chunk_idx][
                     num_consumed_samples:
                 ]
             else:
-                # Wgrad backward entries do not register static inputs, but they DO
-                # extend the liveness window of the samples whose dgrad just
-                # retired: a delayed wgrad graph replays after the dgrad graph and
-                # still reads the static input, so the window must end here.
-                if track_mhc_intervals:
-                    for per_callable_fwd_idx in last_retired_samples.get(model_chunk_idx, ()):
-                        self._mhc_sample_order_intervals[per_callable_fwd_idx][1] = idx
+                # skip register static inputs for wgrad backward graphs
                 continue
 
         return sample_args, sample_kwargs
@@ -3264,199 +2781,6 @@ class TECudaGraphHelper:
                 assert self.pg_collection.tp is not None
                 return self.pg_collection.tp
 
-    def _should_use_dynamic_microbatch_slots(self) -> bool:
-        """Whether to capture a bounded number of graph slots and reuse them by modulo."""
-        return bool(getattr(self.config, "cuda_graph_dynamic_microbatches", False))
-
-    def _needs_full_local_padding_mask(self, layer, chunk, static_inputs) -> bool:
-        """Whether this layer's static padding_mask needs full max_seqlen_per_dp_cp_rank.
-
-        Every non-pre_process PP/VPP chunk receives an already pipeline-local hidden-state tensor;
-        sequence-parallel preprocessing therefore does not scatter its padding mask. Its replay
-        buffer must use the full CP-local THD capacity, including intermediate VPP chunks that do
-        not own labels. First-stage chunks still use the default scattered static-input shape.
-        """
-        return (
-            hasattr(layer, "_is_thd_cuda_graph")
-            and layer._is_thd_cuda_graph()
-            and self.config.sequence_parallel
-            and not getattr(chunk, "pre_process", True)
-            and "padding_mask" in static_inputs
-        )
-
-    @staticmethod
-    def _get_required_num_microbatch_slots_from_order(order, num_model_chunks):
-        """Infer the minimum safe slot count from a PP/VPP order.
-
-        The slot count is defined as the maximum number of real microbatches whose forward has
-        happened but whose corresponding backward for the same chunk has not completed yet.
-        This is the exact liveness condition for whether a static buffer/graph slot can be reused.
-        """
-        outstanding = [0] * num_model_chunks
-        max_outstanding = [0] * num_model_chunks
-
-        for c_id in order:
-            if ceil(c_id) != c_id:
-                continue
-            model_chunk_idx = abs(int(ceil(c_id))) - 1
-            if c_id > 0:
-                outstanding[model_chunk_idx] += 1
-                max_outstanding[model_chunk_idx] = max(
-                    max_outstanding[model_chunk_idx], outstanding[model_chunk_idx]
-                )
-            else:
-                outstanding[model_chunk_idx] -= 1
-                assert outstanding[model_chunk_idx] >= 0, (
-                    "Invalid PP/VPP schedule: negative outstanding microbatches while "
-                    f"inferring CUDA graph slots for chunk {model_chunk_idx}."
-                )
-
-        assert all(count == 0 for count in outstanding), (
-            "Invalid PP/VPP schedule: outstanding microbatches did not drain to zero when "
-            f"inferring CUDA graph slots. outstanding={outstanding}"
-        )
-        return max(1, max(max_outstanding, default=1))
-
-    def _get_probe_num_microbatches_for_dynamic_slots(self):
-        """Return a topology-only probe microbatch count for slot inference."""
-        pipeline_parallel_size = parallel_state.get_pipeline_model_parallel_world_size()
-        if pipeline_parallel_size == 1 and not self.config.overlap_moe_expert_parallel_comm:
-            return 1
-
-        group_size = self.config.microbatch_group_size_per_vp_stage
-        if group_size is None:
-            group_size = pipeline_parallel_size
-
-        return max(
-            pipeline_parallel_size * max(1, self.num_model_chunks) * 4,
-            group_size * max(1, self.num_model_chunks) * 2,
-            1,
-        )
-
-    @staticmethod
-    def _get_dynamic_capture_num_microbatches(
-        runtime_num_microbatches, packed_num_microbatches_upper_bound, topology_num_slots
-    ):
-        """Select a capture count that cannot alias any still-live PP/VPP graph input.
-
-        The runtime and packing bounds cover the current data step.  The topology bound is
-        independent of the current global batch size and protects every fixed-GBS PP/VPP
-        schedule; a later source-GBS increase is rejected separately before capture.
-        """
-        return max(
-            runtime_num_microbatches, packed_num_microbatches_upper_bound, topology_num_slots
-        )
-
-    @staticmethod
-    def _get_dp_balanced_thd_max_num_microbatches(
-        global_batch_size,
-        dp_size,
-        cp_size,
-        max_seqlen_per_dp_cp_rank,
-        max_sequence_length,
-        microbatch_group_size_per_vp_stage=None,
-        max_num_seqs=None,
-    ):
-        """Return the packed-microbatch upper bound for dp_balanced THD packing."""
-        assert global_batch_size >= 1
-        assert dp_size >= 1
-        assert cp_size >= 1
-        assert max_seqlen_per_dp_cp_rank >= 1
-        assert max_sequence_length >= 1
-
-        max_seq_len_all_ranks = max_seqlen_per_dp_cp_rank * cp_size
-        seqs_per_pack = max(1, max_seq_len_all_ranks // max_sequence_length)
-        if max_num_seqs is not None:
-            seqs_per_pack = min(seqs_per_pack, max(1, int(max_num_seqs)))
-
-        num_packed_sequences = math.ceil(global_batch_size / seqs_per_pack)
-        multiple = dp_size * (
-            microbatch_group_size_per_vp_stage
-            if microbatch_group_size_per_vp_stage is not None
-            else 1
-        )
-        num_packed_sequences = math.ceil(num_packed_sequences / multiple) * multiple
-        return max(1, num_packed_sequences // dp_size)
-
-    def _get_thd_varlen_max_num_microbatches(
-        self, global_batch_size_upper_bound, microbatch_group_size_per_vp_stage
-    ):
-        """Return the run-level THD packing upper bound used for graph capture."""
-        dp_size = self.dp_group.size()
-        runtime_upper_bound = math.ceil(
-            global_batch_size_upper_bound / (self.micro_batch_size * dp_size)
-        )
-        if self.config.sequence_packing_scheduler != 'dp_balanced':
-            return runtime_upper_bound, "run_gbs_upper_bound"
-        if self.config.max_seqlen_per_dp_cp_rank is None:
-            return runtime_upper_bound, "run_gbs_upper_bound"
-
-        cp_size = self.dp_cp_group.size() // dp_size
-        # Use the dataset-produced padded sequence length upper bound when available.
-        # Do not use max_seqlen_per_dp_cp_rank here: under CP it is only the per-rank
-        # token budget, not the max length of one input sample before packing.
-        max_sequence_length = (
-            self.thd_sequence_length_upper_bound
-            if self.thd_sequence_length_upper_bound is not None
-            else self.seq_length
-        )
-
-        max_num_seqs = getattr(self.config, 'thd_max_packed_sequences', None)
-        if max_num_seqs is not None:
-            max_num_seqs = int(max_num_seqs)
-            if (
-                getattr(self.config, 'pad_packed_seq_alignment', None) is not None
-                and resolve_thd_tail_padding_policy(self.config) == 'append_dummy_seq'
-            ):
-                max_num_seqs -= 1
-
-        return (
-            self._get_dp_balanced_thd_max_num_microbatches(
-                global_batch_size_upper_bound,
-                dp_size,
-                cp_size,
-                int(self.config.max_seqlen_per_dp_cp_rank),
-                int(max_sequence_length),
-                microbatch_group_size_per_vp_stage=(
-                    None
-                    if self.config.virtual_pipeline_model_parallel_size is None
-                    else microbatch_group_size_per_vp_stage
-                ),
-                max_num_seqs=max_num_seqs,
-            ),
-            "thd_varlen_upper_bound",
-        )
-
-    def _get_dynamic_capture_plan(self, auto_num_slots, microbatch_group_size_per_vp_stage):
-        """Return run-level graph slot counts and their sizing diagnostics."""
-        runtime_num_microbatches = get_num_microbatches()
-        current_running_global_batch_size = get_current_running_global_batch_size()
-        run_global_batch_size_upper_bound = get_global_batch_size_upper_bound()
-        if run_global_batch_size_upper_bound > current_running_global_batch_size:
-            raise ValueError(
-                "cuda_graph_dynamic_microbatches does not support a "
-                "step_batch_size_schedule that increases the source global batch size after "
-                "CUDA graphs are captured. Capturing every future schedule slot can require an "
-                "unbounded number of graph instances; use a fixed global batch size or capture "
-                "after the schedule reaches its maximum."
-            )
-        packed_num_microbatches_upper_bound, capture_mode = (
-            self._get_thd_varlen_max_num_microbatches(
-                current_running_global_batch_size, microbatch_group_size_per_vp_stage
-            )
-        )
-        capture_num_microbatches = self._get_dynamic_capture_num_microbatches(
-            runtime_num_microbatches, packed_num_microbatches_upper_bound, auto_num_slots
-        )
-        return (
-            capture_num_microbatches,
-            runtime_num_microbatches,
-            current_running_global_batch_size,
-            run_global_batch_size_upper_bound,
-            packed_num_microbatches_upper_bound,
-            capture_mode,
-        )
-
     def _get_cuda_graph_input_data(self):
         """
         Create the CUDA Graph capturing input data.
@@ -3469,85 +2793,12 @@ class TECudaGraphHelper:
             get_schedule_table,
         )
 
-        microbatch_group_size_per_vp_stage = self.config.microbatch_group_size_per_vp_stage
-        if microbatch_group_size_per_vp_stage is None:
-            microbatch_group_size_per_vp_stage = (
-                parallel_state.get_pipeline_model_parallel_world_size()
-            )
-
         # If PP is not enabled, we only need to capture one microbatch.
         if self.pp_group.size() == 1 and not self.config.overlap_moe_expert_parallel_comm:
             assert (
                 self.num_model_chunks == 1
             ), "If PP is not enabled, there should be only one model chunk."
             self.num_microbatches = 1
-        elif self._should_use_dynamic_microbatch_slots():
-            probe_num_microbatches = self._get_probe_num_microbatches_for_dynamic_slots()
-            from megatron.core.pipeline_parallel.schedules import (
-                get_pp_rank_microbatches as _probe_get_pp,
-            )
-            from megatron.core.pipeline_parallel.schedules import (
-                get_schedule_table as _probe_get_st,
-            )
-
-            _, _, _probe_warmup, _ = _probe_get_pp(
-                probe_num_microbatches,
-                self.num_model_chunks,
-                microbatch_group_size_per_vp_stage,
-                False,
-                overlap_moe_expert_parallel_comm=self.config.overlap_moe_expert_parallel_comm,
-            )
-            _probe_st = _probe_get_st(
-                probe_num_microbatches, self.num_model_chunks, microbatch_group_size_per_vp_stage
-            )
-            _probe_order = convert_te_cuda_graph_schedule_table_to_order(
-                _probe_warmup, self.num_model_chunks, _probe_st
-            )
-            auto_num_slots = self._get_required_num_microbatch_slots_from_order(
-                _probe_order, self.num_model_chunks
-            )
-            pp_group = parallel_state.get_pipeline_model_parallel_group()
-            if pp_group is not None and pp_group.size() > 1:
-                auto_num_slots_tensor = torch.tensor(
-                    [auto_num_slots], dtype=torch.int32, device=torch.cuda.current_device()
-                )
-                torch.distributed.all_reduce(
-                    auto_num_slots_tensor, op=torch.distributed.ReduceOp.MAX, group=pp_group
-                )
-                auto_num_slots = int(auto_num_slots_tensor.item())
-            (
-                dynamic_capture_num_microbatches,
-                runtime_num_microbatches,
-                current_running_global_batch_size,
-                run_global_batch_size_upper_bound,
-                max_num_microbatches,
-                capture_mode,
-            ) = self._get_dynamic_capture_plan(auto_num_slots, microbatch_group_size_per_vp_stage)
-            if self.config.overlap_moe_expert_parallel_comm or self.config.delay_wgrad_compute:
-                self.num_microbatches = runtime_num_microbatches
-                capture_mode = "runtime"
-                fallback_reason = "overlap_moe_expert_parallel_comm/delay_wgrad_compute"
-            else:
-                # THD packing bounds the current data step, while auto_num_slots is the
-                # topology-only liveness floor that stays valid if a later step-batch-size
-                # schedule entry increases the runtime count after capture.
-                self.num_microbatches = dynamic_capture_num_microbatches
-                fallback_reason = None
-            log_on_each_pipeline_stage(
-                logger=logger,
-                tp_group=None,
-                dp_cp_group=None,
-                level=logging.INFO,
-                msg=f'Rank {torch.distributed.get_rank()}: dynamic CUDA graph slots '
-                f'enabled. runtime_num_microbatches={runtime_num_microbatches}, '
-                f'current_running_global_batch_size={current_running_global_batch_size}, '
-                f'run_global_batch_size_upper_bound={run_global_batch_size_upper_bound}, '
-                f'auto_num_slots={auto_num_slots}, '
-                f'max_num_microbatches={max_num_microbatches}, '
-                f'capture_num_microbatches={self.num_microbatches}, '
-                f'capture_mode={capture_mode}'
-                + (f', fallback_reason={fallback_reason}' if fallback_reason else ''),
-            )
         else:
             # Keep the source-batch bound when dp_balanced produces fewer packs.
             # With a fixed source batch and MBS=1, each aligned packed schedule is
@@ -3558,12 +2809,14 @@ class TECudaGraphHelper:
         _, _, num_warmup_microbatches, _ = get_pp_rank_microbatches(
             self.num_microbatches,
             self.num_model_chunks,
-            microbatch_group_size_per_vp_stage,
+            self.config.microbatch_group_size_per_vp_stage,
             forward_only=False,
             p2p_communicator=self.p2p_communicator,
         )
         schedule_table = get_schedule_table(
-            self.num_microbatches, self.num_model_chunks, microbatch_group_size_per_vp_stage
+            self.num_microbatches,
+            self.num_model_chunks,
+            self.config.microbatch_group_size_per_vp_stage,
         )
         order = convert_te_cuda_graph_schedule_table_to_order(
             num_warmup_microbatches, self.num_model_chunks, schedule_table
@@ -3632,16 +2885,8 @@ class TECudaGraphHelper:
                 # of layers per chunk.
                 kwargs['_num_layers_per_chunk'] = self.num_layers_per_chunk
             if is_te_min_version("2.7.0"):
-                # Starting from TE 2.7.0, make_graphed_callables() optimizes the graph memory
-                # usage by reusing input/output data buffers between graphs. The reuse pass
-                # rebinds ``sample_args`` entries in place, aliasing entries whose backward
-                # retired before the next same-signature forward in ``_order`` — the same
-                # [fwd, bwd]-window liveness model as MCore's consumed-sample reuse. All
-                # mHC direct-write accesses (forward write, replay read, barrier recompute
-                # write, attention-backward read) fall inside the owning entry's own
-                # window, so the reuse is safe with the arena;
-                # _validate_mhc_static_hidden_inputs() enforces the window-disjointness
-                # invariant after capture.
+                # Starting from TE 2.7.0, make_graphed_callables() optimizes the graph memory usage
+                # by reusing input/output data buffers between graphs.
                 kwargs['_reuse_graph_input_output_buffers'] = True
             if is_te_min_version("2.19.0"):
                 # MCore consumes parameter gradients through its accumulation hooks during each
@@ -3734,9 +2979,6 @@ class TECudaGraphHelper:
         for optimizer in self.optimizers:
             optimizer.zero_grad()
         get_moe_metrics_tracker().clear()
-        # TE executes real eager warmups before recording its graphs. Discard any metric writes
-        # while retaining the fixed storage and process-group metadata used by graph replay.
-        dsa_logging.DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
         reset_model_temporary_tensors(self.config, self.model)
 
     def _finish_capturing(self, start_time):
@@ -3759,7 +3001,6 @@ class TECudaGraphHelper:
             off_interface.reset()
         torch.cuda.synchronize()
         self._reset_after_capture()
-
         if FREEZE_GC:
             gc.unfreeze()
         gc.collect()
@@ -3767,33 +3008,12 @@ class TECudaGraphHelper:
 
         self._capture_finished = True
 
-    def _should_enable_paged_stash_capture(self) -> bool:
-        """Whether this rank captures a complete local MoE with paged stash."""
-
-        has_local_moe_layer = any(
-            getattr(module, "is_moe_layer", False)
-            for layer in self.flattened_callables
-            for module in layer.modules()
-        )
-        return (
-            self.config.moe_paged_stash
-            and is_whole_moe_cuda_graph_scope(self.config.cuda_graph_modules)
-            and has_local_moe_layer
-        )
-
     def create_cudagraphs(self):
         """
         Capture CUDA Graphs per TransformerLayer per microbatch.
         """
         from transformer_engine.pytorch.graph import make_graphed_callables
 
-        validate_moe_cuda_graph_support(self.config)
-        if self._captures_dsa_metric_writes:
-            dsa_metric_tracker = dsa_logging.DSAIndexerLossLoggingHelper.tracker
-            if dsa_metric_tracker.get("agreed_size") is None:
-                raise RuntimeError(
-                    "DSA metric tracker must be initialized before CUDA Graph capture."
-                )
         start_time = self._start_capturing()
 
         if not self.flattened_callables:
@@ -3805,27 +3025,14 @@ class TECudaGraphHelper:
         else:
             # Prepare CUDA Graph capturing input data and call `make_graphed_callables`.
             sample_args, kwargs = self._get_cuda_graph_input_data()
-            sample_kwargs = kwargs.get('sample_kwargs', [])
-            route_arenas = self._canonicalize_graph_dynamic_route_inputs(sample_kwargs)
             if self.config.sequence_parallel:
                 rng_context = get_cuda_rng_tracker().fork()
             else:
                 rng_context = nullcontext()
-            from megatron.core.transformer.moe.paged_stash import paged_stash_te_graph_capture
-
-            with (
-                rng_context,
-                capture_constants(self),
-                paged_stash_te_graph_capture(
-                    self._should_enable_paged_stash_capture(),
-                    order=kwargs['_order'],
-                    config=self.config,
-                ),
-            ):
+            with rng_context, capture_constants(self):
                 graphs = make_graphed_callables(
                     tuple(self.flattened_callables), sample_args, **kwargs
                 )
-            self._validate_mhc_static_hidden_inputs(sample_args)
 
             # The returned callables can outlive this helper. Share the capture's
             # constants with those actual graph owners instead of retaining them here.
@@ -3834,15 +3041,10 @@ class TECudaGraphHelper:
                 _CudagraphGlobalRecord.capture_constants[graph] = constants
 
             # Push the captured graphs to the corresponding TransformerBlock.
-            # Only the direct-write arena consumes these handles. Every other
-            # configuration would retain num_microbatches static input tensors
-            # per layer for nothing. Config-level, so hoisted out of both loops.
-            retain_static_inputs = self._uses_mhc_direct_write_arena()
             num_layers_accumulated = 0
             for layers in self.callables_per_chunk:
                 for layer_number, layer in enumerate(layers):
                     layer.te_cuda_graphs = []
-                    static_hidden_inputs = []
                     for batch_number in range(self.num_microbatches):
                         if self.config.overlap_moe_expert_parallel_comm:
                             graph_idx = (
@@ -3855,23 +3057,7 @@ class TECudaGraphHelper:
                                 + layer_number
                             )
                         layer.te_cuda_graphs.append(graphs[graph_idx])
-                        # TE may rebind sample inputs while optimizing
-                        # graph-buffer reuse, so retain the final fixed-address
-                        # surface only after make_graphed_callables() has
-                        # returned; the exact graph index keeps graph and input
-                        # slot in lockstep. _validate_mhc_static_hidden_inputs()
-                        # has asserted that aliased entries have disjoint
-                        # [fwd, bwd] liveness windows.
-                        if retain_static_inputs:
-                            static_hidden_inputs.append(sample_args[graph_idx][0])
-                    if retain_static_inputs:
-                        layer.set_te_cuda_graph_static_hidden_inputs(static_hidden_inputs)
                 num_layers_accumulated += len(layers)
-
-            # TE 2.7 may rebind general graph inputs after capture. Adopt the final common
-            # pair for each chunk/slot, while rejecting a split pair or cross-slot alias,
-            # before exposing the fixed addresses to eager block-level staging.
-            self._attach_graph_dynamic_route_arenas(sample_kwargs, route_arenas)
 
             self._graphs_created = True
 
@@ -3908,8 +3094,6 @@ class TECudaGraphHelper:
                         graphs_not_reset += 1
                 layer.te_cuda_graphs = []
                 layer.te_cuda_graph_manual_hooks = []
-                layer.clear_te_cuda_graph_static_hidden_inputs()
-        self._clear_graph_dynamic_route_arenas()
 
         log_on_each_pipeline_stage(
             logger=logger,
@@ -4058,59 +3242,6 @@ def get_te_cuda_graph_overlap_moe_expert_parallel_comm_order(
 
 
 # ---------------------------------------------------------------------------
-# set_current_microbatch: sets the generic per-layer microbatch index
-# ---------------------------------------------------------------------------
-
-
-def set_current_microbatch(model, microbatch_id):
-    """Set the current microbatch on decoder blocks and layers, then on TE graph layers.
-
-    ``current_microbatch`` is backend-independent: attention-residual VPP source caching
-    reads it from the first local layer, and the graph-dynamic TE CUDA Graph route-metadata
-    arenas read it from the owning block. It is therefore set on every decoder, MTP and
-    vision-decoder layer and on their blocks. This helper then calls
-    ``set_te_cuda_graph_current_microbatch`` so TE graph replay selects the same graph index.
-    It is called from the pipeline-parallel schedule before each forward step.
-    """
-    decoder_exists = True
-    model_with_decoder = None
-    try:
-        model_with_decoder = get_attr_wrapped_model(
-            model, "decoder", allow_none=False, return_model_obj=True
-        )
-    except RuntimeError:
-        decoder_exists = False
-    if decoder_exists and model_with_decoder is not None:
-        model_with_decoder.decoder.current_microbatch = microbatch_id
-        for layer in model_with_decoder.decoder.layers:
-            layer.current_microbatch = microbatch_id
-        if hasattr(model_with_decoder, 'mtp'):
-            for layer in model_with_decoder.mtp.layers:
-                assert hasattr(
-                    layer, 'mtp_model_layer'
-                ), f"MTP layer {layer} must have 'mtp_model_layer' attribute"
-                mtp_model_layer = layer.mtp_model_layer
-                mtp_model_layer.current_microbatch = microbatch_id
-                for inner_layer in getattr(mtp_model_layer, 'layers', []):
-                    inner_layer.current_microbatch = microbatch_id
-
-    try:
-        model_with_vision = get_attr_wrapped_model(
-            model, "vision_model", allow_none=True, return_model_obj=True
-        )
-    except RuntimeError:
-        model_with_vision = None
-    if model_with_vision is not None and hasattr(model_with_vision, 'vision_model'):
-        vision_model = model_with_vision.vision_model
-        if hasattr(vision_model, 'decoder') and hasattr(vision_model.decoder, 'layers'):
-            vision_model.decoder.current_microbatch = microbatch_id
-            for layer in vision_model.decoder.layers:
-                layer.current_microbatch = microbatch_id
-
-    set_te_cuda_graph_current_microbatch(model, microbatch_id)
-
-
-# ---------------------------------------------------------------------------
 # Vision encoder CUDA graph helpers
 # ---------------------------------------------------------------------------
 
@@ -4179,8 +3310,10 @@ class VisionTECudaGraphHelper(TECudaGraphHelper):
     * num_model_chunks is always 1 (vision has no virtual pipeline stages).
     * Batch dimension is always 1 (images are concatenated along the sequence
       dimension).
-    * Sample argument generation uses a simple loop (no rotary embeddings or
-      buffer-reuse optimization).
+    * Sample argument generation uses a simple loop (no buffer-reuse
+      optimization). A layer that received a rotary embedding in the eager
+      steps before the capture gets a rotary_pos_emb graph input
+      (TransformerLayer.get_layer_static_inputs).
     * _finish_capturing wraps captured graphs to filter None values that arise
       from vision encoder layers returning (output, None), and skips cleanup
       that is handled by the LM decoder helper.
@@ -4299,10 +3432,10 @@ class VisionTECudaGraphHelper(TECudaGraphHelper):
         """Generate sample arguments for vision encoder CUDA Graph capturing.
 
         Vision uses a simple per-layer-per-microbatch loop with batch_dim=1
-        and no rotary embeddings (unlike the parent's buffer-reuse
-        optimization). The order and chunk_id_list arguments are
-        unused because vision has num_model_chunks=1 and does not need
-        the pipeline-schedule-aware buffer lifecycle tracking.
+        (unlike the parent's buffer-reuse optimization). The order and
+        chunk_id_list arguments are unused because vision has
+        num_model_chunks=1 and does not need the pipeline-schedule-aware
+        buffer lifecycle tracking.
 
         Returns:
             Tuple of (sample_args, sample_kwargs) lists for each

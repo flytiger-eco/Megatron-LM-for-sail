@@ -26,6 +26,7 @@ from megatron.core.utils import (
     get_pg_rank,
     get_tensor_model_parallel_group_if_none,
     make_tp_sharded_tensor_for_checkpoint,
+    nvtx_decorator,
 )
 
 
@@ -111,6 +112,7 @@ class LanguageModule(MegatronModule):
         return False
 
     # pylint: disable=line-too-long
+    @nvtx_decorator(message="LM::loss")
     def compute_language_model_loss(
         self, labels: Tensor, logits: Tensor, return_argmax: bool = False
     ) -> Union[Tensor, Tuple[Tensor, Optional[Tensor]]]:
@@ -317,15 +319,6 @@ class LanguageModule(MegatronModule):
             return logits * self.config.mup_output_mult
         return logits
 
-    def _scale_fused_cross_entropy_input(self, hidden_states: Tensor) -> Tensor:
-        """Apply MuP output scaling for the fused linear + cross-entropy path.
-
-        The fused kernel never materialises the logits, so ``_scale_logits`` cannot be applied
-        to them. The output layer has no bias, so scaling its input by ``mup_output_mult`` yields
-        exactly the logits ``_scale_logits`` would have produced.
-        """
-        return self._scale_logits(hidden_states)
-
     def shared_embedding_or_output_weight(self) -> Tensor:
         """Gets the embedding weight or output logit weights when share embedding and output weights set to True
           or when use Multi-Token Prediction (MTP).
@@ -471,7 +464,7 @@ class LanguageModule(MegatronModule):
         sharded_state_dict: ShardedStateDict,
         output_layer_weight_key: str,
         first_stage_word_emb_key: str,
-        metadata: Optional[dict] = None,
+        metadata: dict = {},
     ) -> None:
         """Ties the embedding and output weights in a given sharded state dict.
 
@@ -481,11 +474,9 @@ class LanguageModule(MegatronModule):
                 This entry will be replaced with a tied version
             first_stage_word_emb_key (str): this must be the same as the
                 ShardedTensor.key of the first stage word embeddings.
-            metadata (Optional[Dict]): metadata controlling sharded state dict creation.
 
         Returns: None, acts in-place
         """
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
         if not self.post_process:
             # No output layer
             assert output_layer_weight_key not in sharded_state_dict, sharded_state_dict.keys()

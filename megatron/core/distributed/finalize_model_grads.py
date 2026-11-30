@@ -5,6 +5,7 @@ from typing import Callable, Dict, List, Optional, Union
 
 import torch
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
+from torch.distributed import _coalescing_manager
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
     uneven_dtensor_to_full_tensor,
@@ -368,16 +369,16 @@ def reset_model_temporary_tensors(config: TransformerConfig, model: List[torch.n
                 and module.expert_bias is not None
             ):
                 module.local_tokens_per_expert.zero_()
-            if getattr(module, 'qb_histogram', None) is not None:
-                module.qb_histogram.zero_()
-            if getattr(module, 'qb_beta_accum', None) is not None:
-                module.qb_beta_accum.zero_()
-                module.qb_beta_count.zero_()
             if (
                 config.moe_router_load_balancing_type == "global_aux_loss"
                 or "global_aux_loss" in config.moe_router_load_balancing_type
             ) and hasattr(module, 'reset_global_aux_loss_tracker'):
                 module.reset_global_aux_loss_tracker()
+            if getattr(module, 'qb_beta_accum', None) is not None:
+                module.qb_beta_accum.zero_()
+                module.qb_beta_count.zero_()
+            if getattr(module, 'qb_histogram', None) is not None:
+                module.qb_histogram.zero_()
 
 
 def _update_router_expert_bias(
@@ -436,11 +437,7 @@ def _update_router_qb_beta(
     qb_beta_count_list = []
     for model_chunk in model:
         for module in get_attr_wrapped_model(model_chunk, 'modules')():
-            if (
-                getattr(module, 'qb_beta_accum', None) is not None
-                and module.training
-                and not getattr(module, 'frozen_expert_bias', False)
-            ):
+            if getattr(module, 'qb_beta_accum', None) is not None and module.training:
                 qb_beta_list.append(module.qb_beta)
                 qb_beta_accum_list.append(module.qb_beta_accum)
                 qb_beta_count_list.append(module.qb_beta_count)
@@ -527,6 +524,7 @@ def _allreduce_non_tensor_model_parallel_grads(
     grads_sum = []
     params_avg = []
     grads_avg = []
+    grads_engram = []
 
     for model_chunk in model:
         ddp_config = model_chunk.ddp_config
@@ -555,12 +553,27 @@ def _allreduce_non_tensor_model_parallel_grads(
                     grad = getattr(param, grad_attr)
                     if grad is None:
                         continue
+                    if getattr(param, "is_engram_embedding", False):
+                        # EP-sharded Engram tables are orders of magnitude larger than
+                        # layernorm weights; reduce them in place instead of paying a
+                        # flatten/unflatten copy of the whole table.
+                        grads_engram.append(grad.data)
+                        continue
                     params_sum.append(param)
                     if ddp_config.use_megatron_fsdp:
                         grads_sum.append(grad._local_tensor.data)
                     else:
                         grad = _unshard_if_dtensor(grad)
                         grads_sum.append(grad.data)
+
+    if grads_engram:
+        # In-place coalesced sum over TP for the large Engram table gradients — no
+        # flatten/unflatten copies (same pattern as param_and_grad_buffer.py).
+        with _coalescing_manager(tp_group):
+            for grad in grads_engram:
+                torch.distributed.all_reduce(
+                    grad, op=torch.distributed.ReduceOp.SUM, group=tp_group
+                )
 
     # Loop grads and perform correct all-reduce
     for params, grads, all_reduce_op in zip(

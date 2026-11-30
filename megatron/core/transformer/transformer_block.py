@@ -3,10 +3,9 @@
 import logging
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple, Union, cast
+from typing import List, Optional, Set, Union, cast
 
 import torch
-import torch.nn as nn
 from torch import Tensor
 
 from megatron.core import parallel_state, tensor_parallel
@@ -25,43 +24,24 @@ from megatron.core.pipeline_parallel.utils import is_vp_first_stage, is_vp_last_
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_observation import observe_layer_residuals
-from megatron.core.tensor_parallel.random import MHCCheckpointManager
-from megatron.core.transformer.attention_residual import (
-    AttentionResidual,
-    AttnResStageSources,
-    is_attn_res_block_start,
-)
 from megatron.core.transformer.cuda_graphs import annotate_first_last_layer
 from megatron.core.transformer.enums import InferenceCudaGraphScope, LayerType
-from megatron.core.transformer.hyper_connection import (
-    HyperConnectionModule,
-    learned_output_contract,
-)
-from megatron.core.transformer.module import (
-    GraphableMegatronModule,
-    MegatronModule,
-    mark_keep_in_fp32,
-)
-from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
+from megatron.core.transformer.hyper_connection import HyperConnectionModule
+from megatron.core.transformer.module import GraphableMegatronModule, MegatronModule
+from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import (
     BaseTransformerLayer,
     get_transformer_layer_offset,
 )
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
+from megatron.core.transformer.utils import sharded_state_dict_default
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     WrappedTensor,
     deprecate_inference_params,
     get_pg_rank,
     make_viewless_tensor,
-    nvtx_range_pop,
-    nvtx_range_push,
 )
 
 try:
@@ -72,6 +52,7 @@ except ImportError:
     HAVE_APEX = False
 
 get_cpu_offload_context = None
+te_checkpoint = None
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import TENorm, get_cpu_offload_context
@@ -343,10 +324,9 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             self.offload_context, self.group_prefetch_offload_commit_async = nullcontext(), None
             self.config._cpu_offloading_context = None
 
-        self.num_residual_streams = config.num_residual_streams
         self.mhc_num_residual_streams = config.mhc_num_residual_streams
         self.mhc_recompute_enabled = (
-            config.enable_hyper_connections
+            config.enable_mhc_connections
             and config.recompute_granularity == 'selective'
             and 'mhc' in config.recompute_modules
         )
@@ -432,21 +412,6 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
             )
-            if self.config.enable_hyper_connections:
-                hc_mult = self.config.num_residual_streams
-                hc_dim = self.config.hidden_size * hc_mult
-                self.hc_head_fn = mark_keep_in_fp32(nn.Parameter(torch.randn(hc_mult, hc_dim)))
-                self.hc_head_base = mark_keep_in_fp32(nn.Parameter(torch.zeros(hc_mult)))
-                self.hc_head_scale = mark_keep_in_fp32(nn.Parameter(torch.ones(1)))
-                nn.init.xavier_uniform_(self.hc_head_fn)
-                if self.config.sequence_parallel:
-                    setattr(self.hc_head_fn, 'sequence_parallel', True)
-                    setattr(self.hc_head_base, 'sequence_parallel', True)
-                    setattr(self.hc_head_scale, 'sequence_parallel', True)
-            if self.config.enable_attention_residuals:
-                # Final AttnRes output head: aggregates all depth sources plus the
-                # trailing partial block right before the final layernorm.
-                self.final_attn_res = AttentionResidual(self.config)
         else:
             self.final_layernorm = None  # Either this or nn.Identity
 
@@ -456,6 +421,7 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
     def has_final_layernorm_in_this_stage(self):
         """
         Check if this vpp stage contains the final layernorm.
+
         Note:
             Final layernorm now has been moved from the post-process stage to the last decoder
             layer by using this function.
@@ -480,156 +446,6 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 and has_final_layernorm_in_this_stage
                 and self.post_layer_norm
             )
-
-    def preprocess_for_layer_schedule(self, hidden_states: Union[Tensor, WrappedTensor]) -> Tensor:
-        """Apply TransformerBlock entry processing for normal and scheduled forward paths.
-
-        On the first pipeline stage, this method uses the provided hidden states. On subsequent
-        stages, it uses the tensor supplied through :meth:`set_input_tensor`. The result is made
-        viewless and, on the first pipeline stage, expanded into mHC residual streams when mHC is
-        enabled.
-
-        Args:
-            hidden_states: Hidden states for the first pipeline stage, optionally wrapped for
-                deferred unwrapping.
-
-        Returns:
-            Viewless hidden states ready for layer execution. When mHC is enabled on the first
-            pipeline stage, the hidden dimension contains all residual streams.
-        """
-        # Delete the obsolete reference to the initial input tensor if necessary.
-        if isinstance(hidden_states, WrappedTensor):
-            hidden_states = hidden_states.unwrap()
-
-        if not self.pre_process:
-            # See set_input_tensor().
-            hidden_states = self.input_tensor
-
-        # Make the input viewless. This is usually redundant — embedding outputs and
-        # p2p_communication.py both produce viewless tensors — but make_viewless_tensor()
-        # is a negligible-overhead no-op on already-viewless inputs, so it is kept here
-        # defensively for mbs == 1 view-tensor and other corner cases.
-        hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
-
-        # Expand hidden states for hyper connections at the start of the block.
-        # Only expand at the first PP stage; subsequent stages receive n-stream from previous stage.
-        if self.config.enable_hyper_connections and self.pre_process:
-            hidden_states = HyperConnectionModule.input_expand(
-                hidden_states, self.num_residual_streams
-            )  # [s, b, C] -> [s, b, n*C]
-            # Embedding-only stages send this expanded view without executing a layer.
-            hidden_states = make_viewless_tensor(
-                inp=hidden_states, requires_grad=True, keep_graph=True
-            )
-
-        return hidden_states
-
-    def postprocess_for_layer_schedule(
-        self,
-        hidden_states: Tensor,
-        *,
-        extract_layer_indices: Optional[Set[int]] = None,
-        return_mhc_multistream: bool = False,
-        attn_res_state: Optional[AttnResStageSources] = None,
-    ) -> Union[Tensor, Tuple[Tensor, Optional[Tensor]]]:
-        """Apply TransformerBlock exit processing shared by normal and scheduled forward paths.
-
-        This method contracts mHC residual streams on the stage that owns the final layer norm,
-        applies the final layer norm, and preserves a distinct output node for empty pipeline
-        stages. With MTP, it can also return the pre-contraction mHC streams for the MTP input.
-        With attention residuals it aggregates (final stage) or packs (earlier stages) the
-        depth sources and, with MTP, hands the complete trunk source tuple back through the
-        same extra output slot mHC uses (the two modes are mutually exclusive).
-
-        Args:
-            hidden_states: Hidden states produced by the transformer layers.
-            extract_layer_indices: Requested feature-extraction layer indices. Nonempty feature
-                extraction is not supported when mHC and MTP are both enabled.
-            return_mhc_multistream: Whether to return the pre-contraction mHC streams together with
-                the processed hidden states.
-            attn_res_state: The stage's attention-residual depth-source state; required when
-                ``config.enable_attention_residuals`` is set.
-
-        Returns:
-            The processed hidden states. If ``return_mhc_multistream`` is true, returns a tuple of
-            the processed hidden states and the pre-contraction mHC streams. The second element is
-            ``None`` when no MTP mHC streams need to be preserved.
-
-        Raises:
-            AssertionError: If nonempty feature extraction is requested while mHC and MTP are both
-                enabled.
-        """
-        mhc_multistream = None
-        # Only contract if the final layer norm is in this stage.
-        if self.config.enable_hyper_connections and self.has_final_layernorm_in_this_stage():
-            # When MTP is enabled, save pre-contraction multi-stream for MTP input.
-            if self.config.mtp_num_layers is not None:
-                if extract_layer_indices is not None:
-                    assert (
-                        len(extract_layer_indices) == 0
-                    ), "Feature extraction is not supported with mHC + MTP."
-                mhc_multistream = hidden_states
-            # DSv4 introduced the new output contraction for mHC.
-            # [s, b, n*C] -> [s, b, C]
-            hidden_states = learned_output_contract(
-                hidden_states,
-                self.hc_head_fn,
-                self.hc_head_base,
-                self.hc_head_scale,
-                self.config.num_residual_streams,
-                self.config.layernorm_epsilon,
-            )
-
-        if self.config.enable_attention_residuals:
-            assert attn_res_state is not None, (
-                "enable_attention_residuals requires the caller to thread the depth-source "
-                "state into postprocess_for_layer_schedule; this execution path does not."
-            )
-            if extract_layer_indices is not None:
-                # The per-layer carried state is the intra-block partial sum, not a
-                # baseline-equivalent hidden state — extraction would be misleading.
-                assert (
-                    len(extract_layer_indices) == 0
-                ), "Feature extraction is not supported with attention residuals."
-            # The network end is a block boundary: the trailing partial sum always
-            # holds the last (possibly incomplete) depth block and is never in the
-            # source list, so it must be aggregated (and shipped) alongside them.
-            if self.has_final_layernorm_in_this_stage():
-                attn_res_values = attn_res_state.exit_aggregate_values(hidden_states)
-                if self.config.mtp_num_layers is not None:
-                    # Hand the full depth history to MTP through the same extra
-                    # output slot mHC uses for its multistream (mutually exclusive).
-                    mhc_multistream = tuple(attn_res_values)
-                nvtx_range_push(msg="attn_res.final_aggregate")
-                hidden_states = self.final_attn_res(attn_res_values)
-                nvtx_range_pop(msg="attn_res.final_aggregate")
-            else:
-                # Not the final stage: pack the pipeline payload (full prefix, or
-                # delta + padding under interleaved VPP), concatenated along the
-                # sequence dim.
-                nvtx_range_push(msg="attn_res.pack_payload")
-                hidden_states = attn_res_state.exit_pack(hidden_states)
-                nvtx_range_pop(msg="attn_res.pack_payload")
-
-        # Final layer norm.
-        if self.final_layernorm is not None:
-            hidden_states = apply_module(self.final_layernorm)(cast(Tensor, hidden_states))
-            # TENorm produces a "viewed" tensor. This will result in schedule.py's
-            # deallocate_output_tensor() throwing an error, so a viewless tensor is
-            # created to prevent this.
-            hidden_states = make_viewless_tensor(
-                inp=hidden_states, requires_grad=True, keep_graph=True
-            )
-
-        # If this TransformerBlock is empty, input and output hidden states will be the same
-        # node on the computational graph and will lead to unexpected errors in pipeline
-        # schedules.
-        if not self.pre_process and len(self.layers) == 0 and not self.final_layernorm:
-            hidden_states = hidden_states.clone()
-
-        if return_mhc_multistream:
-            return hidden_states, mhc_multistream
-        return hidden_states
 
     def _setup_fused_tp_communication(self):
         """Setup fused TP communication for all layers.
@@ -657,38 +473,6 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
 
     def _get_layer(self, layer_number: int):
         return self.layers[layer_number]
-
-    def _checkpointed_forward(
-        self,
-        hidden_states: Tensor,
-        attention_mask: Tensor,
-        context: Tensor,
-        context_mask: Tensor,
-        rotary_pos_emb: Tensor,
-        attention_bias: Tensor,
-        packed_seq_params: PackedSeqParams,
-        use_inner_quantization_context: bool,
-        padding_mask: Optional[Tensor] = None,
-        extract_layer_indices: Optional[Set[int]] = None,
-        layer_offset: int = 0,
-        input_ids: Optional[Tensor] = None,
-    ):
-        """Delegate to the common full-recompute path, including residual observations."""
-        return checkpointed_forward(
-            self,
-            hidden_states=hidden_states,
-            attention_mask=attention_mask,
-            context=context,
-            context_mask=context_mask,
-            rotary_pos_emb=rotary_pos_emb,
-            attention_bias=attention_bias,
-            packed_seq_params=packed_seq_params,
-            use_inner_quantization_context=use_inner_quantization_context,
-            padding_mask=padding_mask,
-            extract_layer_indices=extract_layer_indices,
-            layer_offset=layer_offset,
-            input_ids=input_ids,
-        )
 
     def set_input_tensor(self, input_tensor: Tensor):
         """Set input tensor to be used instead of forward()'s input.
@@ -732,36 +516,6 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             )
             return super().__call__(*args, **kwargs)[0]
         return super().__call__(*args, **kwargs)
-
-    def _build_mhc_recompute_layer_plan(
-        self, use_mhc_recompute: bool
-    ) -> Tuple[List[Optional[MHCCheckpointManager]], List[bool]]:
-        """Pre-build per-layer MHC recompute managers and block-end markers."""
-        num_layers = len(self.layers)
-        layer_managers: List[Optional[MHCCheckpointManager]] = [None] * num_layers
-        is_recompute_block_end: List[bool] = [False] * num_layers
-
-        if not use_mhc_recompute or num_layers == 0:
-            return layer_managers, is_recompute_block_end
-
-        mhc_recompute_layer_num = self.config.mhc_recompute_layer_num
-        mhc_manager = MHCCheckpointManager()
-
-        for l_no in range(num_layers):
-            is_last_in_transformer_block = l_no == num_layers - 1
-            is_last_in_recompute_block = is_last_in_transformer_block
-            if mhc_recompute_layer_num is not None:
-                is_last_in_recompute_block = is_last_in_transformer_block or (
-                    (l_no + 1) % mhc_recompute_layer_num == 0
-                )
-
-            layer_managers[l_no] = mhc_manager
-            is_recompute_block_end[l_no] = is_last_in_recompute_block
-
-            if is_last_in_recompute_block and not is_last_in_transformer_block:
-                mhc_manager = MHCCheckpointManager()
-
-        return layer_managers, is_recompute_block_end
 
     def forward(
         self,
@@ -832,7 +586,6 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
         """
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
-        packed_seq_params = self._stage_te_cuda_graph_route_metadata(packed_seq_params)
         # Remove 'dynamic_inference_decode_only' from kwargs if present
         # this is only used to uniquely identify decode and non-decode cuda graph
         # runners in the cuda graph manager
@@ -849,29 +602,42 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             self.config, self.vp_stage, get_pg_rank(pp_group)
         )
 
-        hidden_states = self.preprocess_for_layer_schedule(hidden_states)
+        # Delete the obsolete reference to the initial input tensor if necessary
+        if isinstance(hidden_states, WrappedTensor):
+            hidden_states = hidden_states.unwrap()
 
-        # Attention residuals: recover (depth sources, partial sum) for this stage.
-        # On the first stage the embedding output is the initial partial sum (it
-        # becomes depth source b_0 when layer 1 opens the first block); later
-        # stages unpack the seq-dim-concatenated payload from the previous stage.
-        # Under interleaved VPP the payload is a padded delta and the rest of
-        # the prefix comes from the rank-local source cache.
-        attn_res_state: Optional[AttnResStageSources] = None
-        if self.config.enable_attention_residuals:
-            current_microbatch = None
-            if self.config.virtual_pipeline_model_parallel_size is not None:
-                current_microbatch = (
-                    getattr(self.layers[0], 'current_microbatch', None) if self.layers else None
-                )
-            attn_res_state, hidden_states = AttnResStageSources.enter(
-                self.config,
-                hidden_states,
-                layers_before=layer_offset,
-                pp_rank=get_pg_rank(pp_group),
-                vp_stage=self.vp_stage,
-                microbatch_id=current_microbatch,
-                pre_process=self.pre_process,
+        if not self.pre_process:
+            # See set_input_tensor()
+            hidden_states = self.input_tensor
+
+        # Viewless tensor.
+        # - We only need to create a viewless tensor in the case of micro batch
+        #   size (mbs) == 1, since in this case, 'hidden_states.transpose()'
+        #   above creates a view tensor, and '.contiguous()' is a pass-through.
+        #   For mbs >= 2, '.contiguous()' creates a new tensor, eliminating
+        #   the need to make it viewless.
+        #
+        #   However, we don't explicitly check mbs == 1 here because
+        #   make_viewless_tensor() has negligible overhead when its input
+        #   is already viewless.
+        #
+        # - For the 'else' case above, calling make_viewless_tensor() here is
+        #   likely redundant, since p2p_communication.py (likely originator)
+        #   already creates viewless tensors. That said, make_viewless_tensor()
+        #   is called here to be future-proof and corner-case-proof.
+        hidden_states = make_viewless_tensor(inp=hidden_states, requires_grad=True, keep_graph=True)
+
+        # Expand hidden states for hyper connections at the start of the block
+        # Only expand at the first PP stage; subsequent stages receive n-stream from previous stage
+        if self.config.enable_mhc_connections and self.pre_process:
+            hidden_states = HyperConnectionModule.input_expand(
+                hidden_states, self.mhc_num_residual_streams
+            )  # [s, b, C] -> [s, b, n*C]
+            # An embedding-only stage sends this tensor without executing a
+            # layer. Expansion returns a view, which pipeline output
+            # deallocation cannot release; keep the autograd path viewless.
+            hidden_states = make_viewless_tensor(
+                inp=hidden_states, requires_grad=True, keep_graph=True
             )
 
         if self.config.sequence_parallel:
@@ -914,25 +680,19 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                 "recompute-block boundary, so gradients entering from an extracted "
                 "intermediate layer can reach discarded activations before they are restored."
             )
-        mhc_layer_managers, mhc_is_last_in_recompute_block = self._build_mhc_recompute_layer_plan(
-            use_mhc_recompute
+        mhc_layer_contexts = (
+            build_residual_stream_recompute_plan(
+                num_layers=len(self.layers), block_size=self.config.mhc_recompute_layer_num
+            )
+            if use_mhc_recompute
+            else [None] * len(self.layers)
         )
-        # Transport the shared residual-stream recompute contract, but keep the
-        # MHCCheckpointManager per block: its mHC arena backs the attention-only
-        # CUDA-graph split's direct-write aggregate slot.
-        mhc_layer_contexts: List[Optional[ResidualStreamRecomputeContext]] = [None] * len(
-            self.layers
-        )
-        for layer_index, mhc_manager in enumerate(mhc_layer_managers):
-            if mhc_manager is not None:
-                mhc_layer_contexts[layer_index] = ResidualStreamRecomputeContext(
-                    manager=mhc_manager, is_block_end=mhc_is_last_in_recompute_block[layer_index]
-                )
 
         with rng_context, outer_quantization_context:
             # Forward pass.
             if self.config.recompute_granularity == 'full' and self.training:
-                checkpointed_result = self._checkpointed_forward(
+                checkpointed_result = checkpointed_forward(
+                    self,
                     hidden_states=hidden_states,
                     attention_mask=attention_mask,
                     context=context,
@@ -944,7 +704,8 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     padding_mask=padding_mask,
                     extract_layer_indices=extract_layer_indices,
                     layer_offset=layer_offset,
-                    input_ids=input_ids,
+                    # Engram layers hash the token IDs inside the recomputed region.
+                    input_ids=input_ids if getattr(self.config, "engram_enabled", False) else None,
                 )
                 # Handle return value from _checkpointed_forward
                 if len(extract_layer_indices) > 0:
@@ -979,14 +740,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                         if mhc_context is not None
                         else {}
                     )
-                    if attn_res_state is not None:
-                        if is_attn_res_block_start(
-                            layer.layer_number, self.config.attn_res_block_layers
-                        ):
-                            # Block boundary: the completed partial sum becomes a
-                            # depth source; the layer starts a fresh partial sum.
-                            attn_res_state.append_block_start(hidden_states)
-                        extra_layer_kwargs["attn_res_sources"] = tuple(attn_res_state.graph_sources)
+                    # Engram needs the raw token IDs at every layer that owns a memory
+                    # module. Thread it only there: plain layers reject unrecognized
+                    # non-tensor kwargs in their CUDA-graph machinery.
+                    if input_ids is not None and getattr(layer, "engram", None) is not None:
+                        extra_layer_kwargs["input_ids"] = input_ids
                     with self.offload_context, inner_quantization_context:
                         hidden_states, context = layer(
                             hidden_states,
@@ -1002,7 +760,6 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                             packed_seq_params=packed_seq_params,
                             sequence_len_offset=sequence_len_offset,
                             padding_mask=padding_mask,
-                            input_ids=input_ids,
                             **extra_layer_kwargs,
                         )
                     observe_layer_residuals(layer, residual_accumulator, hidden_states)
@@ -1020,21 +777,29 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                     if (l_no + layer_offset) in extract_layer_indices:
                         intermediate_hidden_states.append(hidden_states)
 
-        hidden_states, mhc_multistream = self.postprocess_for_layer_schedule(
-            hidden_states,
-            extract_layer_indices=extract_layer_indices,
-            return_mhc_multistream=True,
-            attn_res_state=attn_res_state,
-        )
+        # Only contract if the final layer norm is in this stage
+        if self.config.enable_mhc_connections and self.has_final_layernorm_in_this_stage():
+            hidden_states = HyperConnectionModule.output_contract(
+                hidden_states, self.mhc_num_residual_streams
+            )  # [s, b, n*C] -> [s, b, C]
+
+        # Final layer norm.
+        if self.final_layernorm is not None:
+            hidden_states = apply_module(self.final_layernorm)(cast(Tensor, hidden_states))
+            # TENorm produces a "viewed" tensor. This will result in schedule.py's
+            # deallocate_output_tensor() throwing an error, so a viewless tensor is
+            # created to prevent this.
+            hidden_states = make_viewless_tensor(
+                inp=hidden_states, requires_grad=True, keep_graph=True
+            )
+
+        # If this TransformerBlock is empty, input and output hidden states will be the same node
+        # on the computational graph and will lead to unexpected errors in pipeline schedules.
+        if not self.pre_process and len(self.layers) == 0 and not self.final_layernorm:
+            hidden_states = hidden_states.clone()
 
         if len(extract_layer_indices) > 0:
             return hidden_states, intermediate_hidden_states
-
-        # When mHC + MTP, return both contracted [s,b,h] (for lm_head) and
-        # pre-contraction multi-stream [s,b,n*h] (for MTP input). With AttnRes +
-        # MTP the second element is the complete trunk depth-source tuple instead.
-        if mhc_multistream is not None:
-            return hidden_states, mhc_multistream
 
         return hidden_states
 
@@ -1076,6 +841,11 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             non_homogeneous_layers = True
 
         if self.config.heterogeneous_block_specs:
+            non_homogeneous_layers = True
+
+        # Engram is present only at selected global layers, so layer-numbered checkpoint keys
+        # avoid representing absent modules as holes in a homogeneous stacked tensor.
+        if getattr(self.config, "engram_enabled", False):
             non_homogeneous_layers = True
 
         singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
@@ -1126,24 +896,5 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
                         tp_group=self.tp_group,
                     )
                 )
-
-        # Save bare parameters/buffers that are direct attributes of this block
-        # (e.g. hyper-connection learned weights: hc_head_fn, hc_head_base,
-        # hc_head_scale). The named_children loop above would silently drop
-        # these since they are not nn.Module children. Mirrors the handling in
-        # MegatronModule.sharded_state_dict.
-        local_state_dict: dict = {}
-        self._save_to_state_dict(local_state_dict, '', keep_vars=True)
-        if local_state_dict:
-            metadata = ensure_metadata_has_dp_cp_group(metadata)
-            sharded_state_dict.update(
-                make_sharded_tensors_for_checkpoint(
-                    local_state_dict,
-                    prefix,
-                    sharded_offsets=sharded_offsets,
-                    tp_group=self.tp_group,
-                    dp_cp_group=metadata['dp_cp_group'],
-                )
-            )
 
         return sharded_state_dict

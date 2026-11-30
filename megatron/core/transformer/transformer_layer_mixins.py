@@ -13,7 +13,7 @@ from torch import Tensor
 
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.transformer.enums import AttnMaskType, CudaGraphModule
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.typed_torch import apply_module
@@ -34,6 +34,14 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         # Batch-first shape of the padding_mask input reserved by the TE CUDA graph of this layer;
         # set in get_layer_static_inputs at capture, None when the graph has no such input.
         self._te_cuda_graph_padding_mask_shape: Optional[tuple[int, ...]] = None
+        # (shape, dtype) of the rotary_pos_emb this layer received in eager training (the
+        # cuda_graph_warmup_steps), recorded in _forward_attention.
+        self._te_cuda_graph_rotary_pos_emb_seen: Optional[tuple[tuple[int, ...], torch.dtype]] = (
+            None
+        )
+        # Whether the TE CUDA graph of this layer takes rotary_pos_emb as an input; set when the
+        # graph is captured with the self-attention inside it, None otherwise.
+        self._te_cuda_graph_has_rotary_pos_emb: Optional[bool] = None
 
         # Check the compatibility of fine-grained activation offloading and cuda graph.
         if self.config.fine_grained_activation_offloading:
@@ -73,13 +81,14 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                     "Disabling mlp_norm offloading.",
                 )
         # Set the offload module in cuda graph flag.
-        # A shared Hybrid config can request an attention graph for a split layer
-        # whose attention branches are both IdentityOp. Require a real branch here
-        # as well as at the outer wrapper so this inner layer never advertises a
-        # graph/offload boundary that it cannot execute.
-        self.offload_module_in_cuda_graph = self.offload_scope_in_cuda_graph(
-            require_concrete_modules=True
-        )
+        self.offload_module_in_cuda_graph = False
+        cuda_graph_modules = self.config.cuda_graph_modules or []
+        if CudaGraphModule.attn in cuda_graph_modules:
+            if self.offload_core_attn or self.offload_attn_proj or self.offload_qkv_linear:
+                self.offload_module_in_cuda_graph = True
+        if not self.is_moe_layer and CudaGraphModule.mlp in cuda_graph_modules:
+            if self.offload_mlp_norm:
+                self.offload_module_in_cuda_graph = True
         if self.offload_module_in_cuda_graph:
             assert is_torch_min_version(
                 "2.9.0a0"
@@ -136,14 +145,39 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         return False
 
     def _forward_attention(self, *args, **kwargs):
-        """Observe the whole-layer mask for both normal and EP-overlap warmup calls."""
-        if (
-            self.config.cuda_graph_impl == "transformer_engine"
-            and self._te_cuda_graph_padding_mask_shape_seen is None
+        """Observe the whole-layer mask and the rotary embedding of the warmup calls."""
+        if self.config.cuda_graph_impl == "transformer_engine" and (
+            self._te_cuda_graph_padding_mask_shape_seen is None
+            or (self.training and self._te_cuda_graph_rotary_pos_emb_seen is None)
         ):
-            inputs = signature(super()._forward_attention).bind(*args, **kwargs)
-            self._te_cuda_graph_record_padding_mask_shape(inputs.arguments.get("padding_mask"))
+            inputs = signature(super()._forward_attention).bind(*args, **kwargs).arguments
+            self._te_cuda_graph_record_input_layouts(
+                inputs.get("rotary_pos_emb"), inputs.get("padding_mask")
+            )
         return super()._forward_attention(*args, **kwargs)
+
+    def _te_cuda_graph_record_input_layouts(
+        self, rotary_pos_emb: Optional[Tensor], padding_mask: Optional[Tensor]
+    ) -> None:
+        """Record the layouts of the optional inputs that TE CUDA graph capture must reserve.
+
+        Called on every forward path into the layer (``_forward_attention`` and the raw-branch
+        calls of the hybrid hyper-connection wrapper), so the eager warmup steps see them
+        whichever path runs. A no-op unless this layer registered TE graph state.
+        """
+        if self.config.cuda_graph_impl != "transformer_engine":
+            return
+        self._te_cuda_graph_record_padding_mask_shape(padding_mask)
+        if (
+            self.training
+            and isinstance(rotary_pos_emb, Tensor)
+            and self._te_cuda_graph_rotary_pos_emb_seen is None
+        ):
+            # Capture reserves a rotary_pos_emb input of this layout and dtype.
+            self._te_cuda_graph_rotary_pos_emb_seen = (
+                tuple(rotary_pos_emb.shape),
+                rotary_pos_emb.dtype,
+            )
 
     def _te_cuda_graph_record_padding_mask_shape(self, padding_mask):
         if padding_mask is not None and self._te_cuda_graph_padding_mask_shape_seen is None:
@@ -156,100 +190,85 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         Get the static inputs for the transformer layer. Besides the hidden_states that is
         generated in TECudaGraphMixin, we also add the attention_mask.
 
-        For THD + CUDA Graph: generates cu_seqlens and padding_mask static tensors
-        instead of attention_mask.
+        For THD + CUDA Graph: generates static cu_seqlens tensors instead of attention_mask.
 
         Returns:
             Dict[str, torch.Tensor]: A dictionary containing the static inputs for the layer.
         """
         static_inputs = super().get_layer_static_inputs(seq_length, micro_batch_size)
-        device = torch.cuda.current_device()
 
         # Captured forward needs attention-side static input only when this
         # layer's attention is inside the captured scope.
-        attn_in_graph = not isinstance(self.self_attention, IdentityOp) and (
-            not self.config.cuda_graph_modules
-            or CudaGraphModule.attn in self.config.cuda_graph_modules
-        )
-        # Linear-attention variants (e.g. GatedDeltaNet) sit in the self_attention slot but
-        # accept `attention_mask` only for signature compatibility and never read it, and
-        # they have no `attn_mask_type`. Building a mask for them costs a persistent
-        # [mbs, 1, slen, seq] buffer that is discarded, and probing attn_mask_type raises
-        # AttributeError. Note this must not fold into attn_in_graph: those layers still
-        # need the THD cu_seqlens static inputs below. Defaults to True so third-party
-        # attention modules keep the softmax-attention behaviour.
-        attn_uses_mask = getattr(self.self_attention, "uses_attention_mask", True)
+        attn_in_graph = self._attention_in_cuda_graph()
 
         if self._is_thd_cuda_graph():
             if attn_in_graph:
-                # Static cu_seqlens shaped [capacity + 1]. The capacity is
-                # thd_max_packed_sequences or cuda_graph_thd_max_packed_sequences; the
-                # config allows only one of them. We seed it as
+                # Static cu_seqlens shaped [cuda_graph_thd_max_packed_sequences + 1]. We seed it as
                 # one full-length sequence (covers the worst case at capture):
                 #   cu_seqlens = [0, max_T, max_T, ..., max_T]
                 # which represents a single packed sequence followed by zero-length
                 # entries. cu_seqlens_q / kv / *_padded all share this layout.
                 max_T = self.config.max_seqlen_per_dp_cp_rank * self.config.context_parallel_size
-                max_num_seqs = self.config.thd_max_packed_sequences
-                if max_num_seqs is None:
-                    max_num_seqs = self.config.cuda_graph_thd_max_packed_sequences
-                cu_seqlens = torch.zeros(max_num_seqs + 1, dtype=torch.int32, device=device)
-                cu_seqlens[1:] = max_T
-
-                static_inputs["cu_seqlens_q"] = cu_seqlens
-                static_inputs["cu_seqlens_kv"] = cu_seqlens.clone()
-                static_inputs["cu_seqlens_q_padded"] = cu_seqlens.clone()
-                static_inputs["cu_seqlens_kv_padded"] = cu_seqlens.clone()
-                if self._uses_graph_dynamic_dsa_route():
-                    from megatron.core.transformer.experimental_attention_variant import (
-                        cp_balanced_indexer,
-                    )
-
-                    cp_balanced_indexer.add_graph_dynamic_plan_static_inputs(
-                        static_inputs, cu_seqlens, self.pg_collection.cp, max_T
-                    )
-
-            slen_for_mask = self.config.max_seqlen_per_dp_cp_rank
-            if self.config.sequence_parallel:
-                slen_for_mask //= self.config.tensor_model_parallel_size
-            static_inputs["padding_mask"] = torch.zeros(
-                1, slen_for_mask, dtype=torch.bool, device=device
-            )
-        elif attn_in_graph and attn_uses_mask:
-            if not self.config.create_attention_mask_in_dataloader:
-                if self.self_attention.attn_mask_type not in (
-                    AttnMaskType.causal,
-                    AttnMaskType.no_mask,
-                    AttnMaskType.causal_bottom_right,
-                ):
-                    log_single_rank(
-                        logger,
-                        logging.WARNING,
-                        "TE CUDA graph capture is omitting attention_mask because "
-                        "create_attention_mask_in_dataloader is False, but "
-                        f"attn_mask_type={self.self_attention.attn_mask_type.name} may require "
-                        "an explicit mask. Ensure this is intended for the current workload.",
-                    )
-            else:
-                slen_per_cp = seq_length // self.config.context_parallel_size
-                static_inputs["attention_mask"] = (
-                    ~(torch.tril(torch.ones((slen_per_cp, seq_length))).bool())
-                    .to(device)
-                    .reshape(1, 1, slen_per_cp, seq_length)
-                    .tile(micro_batch_size, 1, 1, 1)
+                cu_seqlens = torch.zeros(
+                    self.config.cuda_graph_thd_max_packed_sequences + 1,
+                    dtype=torch.int32,
+                    device=static_inputs["hidden_states"].device,
                 )
-
-        # Add input_ids for hash-based MoE routing under CUDA graphs.
-        # Only add for layers that actually use hash routing,
-        # since other layers (e.g. on later PP stages) receive input_ids=None.
-        if self.is_moe_layer and getattr(self.mlp.router, 'is_hash_layer', False):
-            input_ids_shape = (
-                (1, self.config.max_seqlen_per_dp_cp_rank)
-                if self._is_thd_cuda_graph()
-                else (micro_batch_size, static_inputs["hidden_states"].shape[0])
+                cu_seqlens[1:] = max_T
+                for name in (
+                    'cu_seqlens_q',
+                    'cu_seqlens_kv',
+                    'cu_seqlens_q_padded',
+                    'cu_seqlens_kv_padded',
+                ):
+                    static_inputs[name] = cu_seqlens.clone()
+        elif attn_in_graph:
+            slen_per_cp = seq_length // self.config.context_parallel_size
+            static_inputs["attention_mask"] = (
+                ~(torch.tril(torch.ones((slen_per_cp, seq_length))).bool())
+                .to(torch.cuda.current_device())
+                .reshape(1, 1, slen_per_cp, seq_length)
+                .tile(micro_batch_size, 1, 1, 1)
             )
+        # TE copies only the captured inputs into the graph at replay and ignores any other
+        # keyword argument, so a rotary embedding that is not a graph input never reaches the
+        # graphed attention. Reserve one with the layout and dtype that the eager warmup steps
+        # passed to this layer, sized to the graph's sequence: its own buffer per (layer,
+        # microbatch), since e.g. multimodal RoPE ('mrope') or a vision encoder's 2D RoPE
+        # changes with every batch.
+        if attn_in_graph and self._te_cuda_graph_rotary_pos_emb_seen is not None:
+            # Rows per graph: packed THD sequences keep the rotary table of the whole packed
+            # capacity (the models skip the context-parallel slice for them, as cu_seqlens above),
+            # every other layout is sliced to the CP-local sequence length.
+            if self._is_thd_cuda_graph():
+                rotary_rows = (
+                    self.config.max_seqlen_per_dp_cp_rank * self.config.context_parallel_size
+                )
+            else:
+                rotary_rows = seq_length // self.config.context_parallel_size
+            rotary_shape, rotary_dtype = self._te_cuda_graph_rotary_pos_emb_seen
+            rotary_shape = list(rotary_shape)
+            mrope_section = getattr(self.config, "mrope_section", None)
+            if (
+                mrope_section is not None
+                and len(rotary_shape) == 4
+                and rotary_shape[0] == 3
+                and rotary_shape[-1] == sum(mrope_section)
+            ):
+                # Raw per-axis mRoPE frequencies [3, b, s, d / 2] (fused mRoPE path):
+                # the sequence is axis 2.
+                rotary_shape[2] = rotary_rows
+            else:
+                rotary_shape[0] = rotary_rows
+            static_inputs["rotary_pos_emb"] = torch.zeros(
+                rotary_shape, dtype=rotary_dtype, device=torch.cuda.current_device()
+            )
+        if self.is_moe_layer and getattr(self.mlp.router, 'is_hash_layer', False):
+            # [batch, seq] of the static hidden states; THD graphs use a single packed row.
             static_inputs["input_ids"] = torch.zeros(
-                input_ids_shape, dtype=torch.long, device=torch.cuda.current_device()
+                (static_inputs["hidden_states"].shape[1], static_inputs["hidden_states"].shape[0]),
+                dtype=torch.long,
+                device=torch.cuda.current_device(),
             )
 
         # Reserve a padding_mask graph input when the eager warmup steps before capture gave this
@@ -258,35 +277,14 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         # chunking), which is also what replay passes. TE fixes the kwarg set at capture, so
         # replays must then always pass a mask; see _te_cuda_graph_replay for the all-False default.
         self._te_cuda_graph_padding_mask_shape = None
-        if self._moe_router_in_cuda_graph():
+        if self._padding_mask_in_cuda_graph():
             mask_shape = self._te_cuda_graph_padding_mask_shape_seen
             if mask_shape is not None:
                 self._te_cuda_graph_padding_mask_shape = tuple(mask_shape)
                 static_inputs["padding_mask"] = torch.zeros(
                     mask_shape, dtype=torch.bool, device=torch.cuda.current_device()
                 )
-        # THD reserves this input even for attention-only capture. Replay must
-        # preserve every captured kwarg, not only masks observed by a MoE router.
-        if "padding_mask" in static_inputs:
-            self._te_cuda_graph_padding_mask_shape = tuple(static_inputs["padding_mask"].shape)
         return static_inputs
-
-    def _uses_graph_dynamic_dsa_route(self):
-        """Whether this layer's captured attention consumes the opt-in route inputs."""
-        core_attention = getattr(self.self_attention, "core_attention", None)
-        has_dsa_indexer = (
-            getattr(self.self_attention, "indexer", None) is not None
-            or getattr(core_attention, "indexer", None) is not None
-        )
-        return (
-            getattr(self.config, "dsa_cp_balance_indexer_graph_dynamic_packs", False)
-            and not isinstance(self.self_attention, IdentityOp)
-            and (
-                not self.config.cuda_graph_modules
-                or CudaGraphModule.attn in self.config.cuda_graph_modules
-            )
-            and has_dsa_indexer
-        )
 
     def _te_cuda_graph_padding_mask(
         self, padding_mask: Optional[Tensor], device: torch.device
@@ -300,7 +298,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         """
         graph_mask_shape = self._te_cuda_graph_padding_mask_shape
         if graph_mask_shape is None:
-            if padding_mask is not None and self._moe_router_in_cuda_graph():
+            if padding_mask is not None and self._padding_mask_in_cuda_graph():
                 raise RuntimeError(
                     "padding_mask was passed to a TE CUDA graph that was captured without a "
                     "padding_mask input: no mask reached this layer during "
@@ -316,9 +314,6 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         self, hidden_states: Tensor, *, padding_mask: Optional[Tensor] = None, **kwargs
     ):
         """Adapt padding and attention masks, then prepare tensor inputs for TE."""
-        # Validation is Python control flow for eager forward/capture. Eager attention
-        # has already consumed this flag when it runs outside the captured scope.
-        kwargs.pop("strict_runtime_validation", None)
         kwargs = {k: v for k, v in kwargs.items() if v is not None or k == "attention_mask"}
         # Attention inputs are absent when attention ran eagerly before the graph.
         if (
@@ -373,16 +368,11 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 'attention_mask' in cudagraph_kwargs and cudagraph_kwargs['attention_mask'] is None
             ):
                 # The attention_mask can be None when there is no padding to the input sequence.
-                # If the dataloader never creates masks, the TE CUDA graph was captured without
-                # this kwarg. Preserve that signature instead of allocating a synthetic
-                # [local_seq, global_seq] zero mask.
-                if self._is_thd_cuda_graph() or not self.config.create_attention_mask_in_dataloader:
-                    # THD captures sequence boundaries instead of a dense mask, regardless
-                    # of the dataloader setting. Do not allocate an unused quadratic mask.
+                # However, an attention_mask Tensor must be passed into cudagraph for replay, so
+                # we create an equivalent zero Tensor as the attention_mask.
+                if self._is_thd_cuda_graph():
                     cudagraph_kwargs.pop("attention_mask")
                 else:
-                    # The graph was captured with an attention_mask tensor, so replay needs a
-                    # tensor input with the same semantic value as no padding.
                     cudagraph_kwargs["attention_mask"] = get_zero_attention_mask(
                         hidden_states.size(0), hidden_states.size(1)
                     )
@@ -417,6 +407,37 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             return True
         return False
 
+    def _attention_in_cuda_graph(self) -> bool:
+        """Whether this layer's attention is inside the configured capture scope."""
+        return not isinstance(self.self_attention, IdentityOp) and (
+            not self.config.cuda_graph_modules
+            or CudaGraphModule.attn in self.config.cuda_graph_modules
+        )
+
+    def _moe_cuda_graph_outputs_shared_expert(self) -> bool:
+        """Whether a ``moe_router`` partial CUDA graph of this MoE layer outputs the shared
+        expert's result (see TEPartialCaptureMoEMixin._te_cuda_graph_outputs_shared_expert)."""
+        return self.mlp._te_cuda_graph_outputs_shared_expert()
+
+    def _padding_mask_in_cuda_graph(self) -> bool:
+        """Return True when a graphed part of this layer reads the padding mask.
+
+        The MoE router does (masked routing, z-loss, expert bias), and so does an attention
+        module that reads ``PackedSeqParams.padding_mask`` under static packed (THD) inputs
+        (``consumes_packed_padding_mask``, e.g. QSA's indexer loss): the graph rebuilds
+        PackedSeqParams from tensor inputs, so the mask has to be one of them. The layer's mask
+        covers the whole local sequence only without sequence parallelism (with it, the layer
+        receives the SP-scattered mask), so the attention case is limited to that.
+        """
+        if self._moe_router_in_cuda_graph():
+            return True
+        return (
+            self._attention_in_cuda_graph()
+            and self._is_thd_cuda_graph()
+            and not self.config.sequence_parallel
+            and getattr(self.self_attention, "consumes_packed_padding_mask", False)
+        )
+
     def _moe_router_in_cuda_graph(self) -> bool:
         """Return True when this layer's MoE router runs inside the TE CUDA graph."""
         return self.is_moe_layer and (
@@ -435,7 +456,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             and is_graph_capturing()
             and CudaGraphModule.moe_router in self.config.cuda_graph_modules
         ):
-            if self.recompute_pre_mlp_layernorm and self.pre_mlp_norm_checkpoint is not None:
+            if self.recompute_pre_mlp_layernorm:
                 # Register the recompute hooks to all the cudagraph output tensors, because some
                 # tensors are in parallel execution paths and they all need pre_mlp_layernorm to be
                 # recomputed in backward pass. For example, the router path and the shared expert
@@ -467,10 +488,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             submodules += [self.pre_mlp_layernorm, self.mlp]
         elif self.is_moe_layer and CudaGraphModule.moe_router in self.config.cuda_graph_modules:
             submodules += [self.pre_mlp_layernorm, self.mlp.router]
-            if (
-                self.config.moe_shared_expert_intermediate_size is not None
-                and not self.config.moe_shared_expert_overlap
-            ):
+            if self._moe_cuda_graph_outputs_shared_expert():
                 submodules += [self.mlp.shared_experts]
         return submodules
 
@@ -481,36 +499,22 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         tensor fields from PackedSeqParams into individual kwargs. max_seqlen_q/kv
         are omitted because they are static and reading them from a CUDA tensor is
         forbidden during graph capture. They are restored from config in
-        _reconstruct_packed_graph_inputs.
+        _reconstruct_packed_seq_params_from_kwargs.
         """
         packed_seq_params = kwargs.pop('packed_seq_params', None)
         if packed_seq_params is None:
             return
-        kwargs['cu_seqlens_q'] = packed_seq_params.cu_seqlens_q
-        kwargs['cu_seqlens_kv'] = packed_seq_params.cu_seqlens_kv
-        kwargs['cu_seqlens_q_padded'] = packed_seq_params.cu_seqlens_q_padded
-        kwargs['cu_seqlens_kv_padded'] = packed_seq_params.cu_seqlens_kv_padded
-        from megatron.core.transformer.experimental_attention_variant import cp_balanced_indexer
-
-        if self._uses_graph_dynamic_dsa_route():
-            cp_group = self.pg_collection.cp
-            if cp_group is None or cp_group.size() != self.config.context_parallel_size:
-                raise RuntimeError(
-                    "graph-dynamic balanced CP route requires the layer's explicit CP group "
-                    f"to have size {self.config.context_parallel_size}"
+        for name, offsets in self._thd_graph_cu_seqlens_kwargs(packed_seq_params).items():
+            if (
+                offsets is None
+                or offsets.numel() != self.config.cuda_graph_thd_max_packed_sequences + 1
+            ):
+                raise ValueError(
+                    "Packed CUDA graph inputs must use the configured metadata capacity."
                 )
-            cp_balanced_indexer.validate_graph_dynamic_plan_contract(
-                packed_seq_params,
-                self.config.context_parallel_size,
-                cp_group.rank(),
-                self.config.max_seqlen_per_dp_cp_rank,
-            )
-            cp_balanced_indexer.add_graph_dynamic_plan_to_kwargs(
-                packed_seq_params, kwargs, required=True
-            )
-            self._set_te_cuda_graph_route_replay_state(packed_seq_params)
+            kwargs[name] = offsets
 
-    def _reconstruct_packed_graph_inputs(self, kwargs):
+    def _reconstruct_packed_seq_params_from_kwargs(self, kwargs):
         """Reconstruct PackedSeqParams from individual tensor kwargs (CUDA graph path).
 
         During CUDA graph capture/replay, PackedSeqParams fields are decomposed into
@@ -523,14 +527,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         if 'cu_seqlens_q' not in kwargs:
             return
         max_seqlen = self.config.max_seqlen_per_dp_cp_rank * self.config.context_parallel_size
-        from megatron.core.transformer.experimental_attention_variant import cp_balanced_indexer
-
-        graph_dynamic_plan = cp_balanced_indexer.pop_graph_dynamic_plan_from_kwargs(
-            kwargs, self.config.context_parallel_size, self.config.max_seqlen_per_dp_cp_rank
-        )
-        packed_seq_params = PackedSeqParams(
+        kwargs['packed_seq_params'] = PackedSeqParams(
             qkv_format='thd',
-            cp_partition_mode=self.config.cp_partition_mode,
             cu_seqlens_q=kwargs.pop('cu_seqlens_q'),
             cu_seqlens_kv=kwargs.pop('cu_seqlens_kv'),
             cu_seqlens_q_padded=kwargs.pop('cu_seqlens_q_padded'),
@@ -543,14 +541,10 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             # tensor comparison during capture. This restricts TE backend
             # selection for THD to cuDNN fused attention.
             pad_between_seqs=True,
+            # Graph input only when get_layer_static_inputs reserved it. The layer's mask is the
+            # whole local sequence only without sequence parallelism (with it, it is SP-scattered).
+            padding_mask=None if self.config.sequence_parallel else kwargs.get('padding_mask'),
         )
-        if graph_dynamic_plan is not None:
-            cp_balanced_indexer.attach_graph_dynamic_plan(packed_seq_params, graph_dynamic_plan)
-        elif self._uses_graph_dynamic_dsa_route():
-            raise RuntimeError(
-                "TE CUDA graph input is missing graph-dynamic balanced CP route metadata."
-            )
-        kwargs['packed_seq_params'] = packed_seq_params
 
     def _te_cuda_graph_capture_forward(self, hidden_states: Tensor, *args, **kwargs):
         """
@@ -567,7 +561,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             positional_inputs.pop("hidden_states")
             kwargs = dict(**positional_inputs, **kwargs)
         kwargs.setdefault("attention_mask", None)
-        self._reconstruct_packed_graph_inputs(kwargs)
+        self._reconstruct_packed_seq_params_from_kwargs(kwargs)
         kwargs = {k: v for k, v in kwargs.items() if v is not None or k == "attention_mask"}
 
         context = None
@@ -575,6 +569,9 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             not self.config.cuda_graph_modules
             or CudaGraphModule.attn in self.config.cuda_graph_modules
         ):
+            if not isinstance(self.self_attention, IdentityOp):
+                # Replays must pass a rotary embedding exactly when the graph takes one.
+                self._te_cuda_graph_has_rotary_pos_emb = kwargs.get("rotary_pos_emb") is not None
             hidden_states, context = self._forward_attention(hidden_states, **kwargs)
 
         if (
@@ -602,20 +599,6 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             cuda_graph_outputs.append(context)
         return tuple(cuda_graph_outputs)
 
-    def _te_cuda_graph_capture_impl(self, *args, **kwargs):
-        """Capture this layer's graph-safe body without offload boundary events.
-
-        The public capture entry owns the graph boundary. Outer graphable wrappers
-        may call this implementation when they capture the TransformerLayer body as
-        part of a larger callable, avoiding nested events in the middle of that graph.
-        ``packed_seq_params`` must already be reconstructed by the boundary owner.
-        """
-        assert 'cu_seqlens_q' not in kwargs, (
-            "TransformerLayer CUDA graph capture body received raw THD sequence tensors. "
-            "The outer capture boundary must reconstruct PackedSeqParams first."
-        )
-        return self._te_cuda_graph_capture_forward(*args, **kwargs)
-
     def _te_cuda_graph_prepare_replay(self, hidden_states: Tensor, *args, **kwargs):
         """Run the eager prefix and bind this call's graph and continuation inputs."""
         if args:
@@ -641,25 +624,9 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             if input_ids is not None:
                 kwargs["input_ids"] = input_ids
 
-        packed = kwargs.get("packed_seq_params")
-        if packed is not None and self.config.sequence_packing_scheduler is not None:
+        packed = kwargs.get('packed_seq_params')
+        if packed is not None and self._is_thd_cuda_graph():
             kwargs = dict(kwargs)
-            # The static cu_seqlens capacity is thd_max_packed_sequences or
-            # cuda_graph_thd_max_packed_sequences; the config allows only one of them.
-            max_num_seqs = self.config.thd_max_packed_sequences
-            if max_num_seqs is None:
-                max_num_seqs = self.config.cuda_graph_thd_max_packed_sequences
-            for name in (
-                "cu_seqlens_q",
-                "cu_seqlens_kv",
-                "cu_seqlens_q_padded",
-                "cu_seqlens_kv_padded",
-            ):
-                offsets = getattr(packed, name)
-                if offsets is None or offsets.numel() != max_num_seqs + 1:
-                    raise ValueError(
-                        "Packed CUDA graph inputs must use the configured metadata capacity."
-                    )
             self._decompose_packed_seq_params_to_kwargs(kwargs)
 
         assert (kwargs.get('inference_context') is None) and (
@@ -669,6 +636,19 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             "inference_context and packed_seq_params are excluded from input list. "
             "For inference cuda graph, please use cuda_graph_impl=local instead."
         )
+        # TE ignores keyword arguments that a graph was not captured with, so a rotary embedding
+        # passed to a graph without that input would silently not be applied.
+        passes_rotary_pos_emb = kwargs.get("rotary_pos_emb") is not None
+        if self._te_cuda_graph_has_rotary_pos_emb not in (None, passes_rotary_pos_emb):
+            raise RuntimeError(
+                f"TransformerLayer {self.layer_number}: rotary_pos_emb was passed to a TE CUDA "
+                "graph that was captured without a rotary_pos_emb input and would ignore it. The "
+                "input is reserved only when the eager steps before the capture "
+                "(cuda_graph_warmup_steps) pass a rotary embedding to the layer."
+                if passes_rotary_pos_emb
+                else f"TransformerLayer {self.layer_number}: the TE CUDA graph was captured with a "
+                "rotary_pos_emb input, but the replay passes none."
+            )
 
         kwargs.pop("inference_context", None)
         kwargs.pop("packed_seq_params", None)
@@ -745,15 +725,8 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
                 )
 
             # CUDA Graph does not capture the MLP/MoE part at all.
-            # The first CUDA Graph output is hidden_states for the uncaptured
-            # MLP path. Pass padding_mask as a keyword so it is not consumed as
-            # a positional output.
-            assert (
-                len(cuda_graph_output) >= 1
-            ), "expected at least hidden_states in cuda_graph_output"
-            hidden_states = cuda_graph_output[0]
             output = self._forward_mlp(
-                hidden_states,
+                *cuda_graph_output,
                 padding_mask=padding_mask,
                 input_ids=input_ids,
                 packed_seq_params=packed_seq_params,

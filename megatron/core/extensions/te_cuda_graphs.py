@@ -9,6 +9,7 @@ from weakref import WeakKeyDictionary, proxy
 
 import torch
 
+from megatron.core.transformer.cuda_graph_config import cuda_graph_uses_static_thd_inputs
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.utils import get_attr_wrapped_model
 
@@ -108,10 +109,8 @@ class TECudaGraphOffloadingInterface:
 class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
     """Synchronize TE CUDA graph backward with activation reloads.
 
-    Forward is an identity. Backward queues a GraphTask-tail callback that records the
-    graph synchronization event and waits for the offload manager's H2D stream. It marks a
-    Transformer Engine per-callable capture boundary; MCore local and full-iteration CUDA
-    graph runners do not use this callback-based boundary.
+    Forward is an identity. Backward records the graph synchronization event
+    and waits for the offload manager's H2D stream before passing gradients through.
     """
 
     @staticmethod
@@ -124,30 +123,16 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        """Queue the event and H2D join at the current TE callable's GraphTask tail."""
+        """Record the backward event and wait for the h2d stream on cuda graph stream."""
         from megatron.core.pipeline_parallel.fine_grained_activation_offload import debug_rank
 
         debug_rank("TECudaGraphBackwardReloadSyncFunction backward")
-
-        def record_backward_completion():
-            off_interface = TECudaGraphOffloadingInterface.get_instance()
-            mgr = off_interface._manager
-            current_stream = torch.cuda.current_stream()
-            # TE uses this external event to synchronize the main stream after
-            # replay. Record it only after the entire GraphTask, including all
-            # requested parameter and input gradients, has completed. The following
-            # H2D join remains after the event so next-group reload can overlap
-            # main-stream work while still belonging to the captured graph.
-            current_stream.record_event(off_interface.cuda_graph_event())
-            current_stream.wait_stream(mgr.h2d_stream)
-
-        # TE warms up and captures every callable with a separate autograd.backward(),
-        # so this callback runs before that callable's backward capture context closes.
-        # Its CUDA commands become the tail of that callable's backward graph; normal
-        # training replay calls bwd_graph.replay() and does not run this Python callback
-        # again. Keep backward_record's node on this outer per-callable boundary: moving
-        # it into a reentrant checkpoint would instead target the inner GraphTask tail.
-        torch.autograd.Variable._execution_engine.queue_callback(record_backward_completion)
+        off_interface = TECudaGraphOffloadingInterface.get_instance()
+        mgr = off_interface._manager
+        # This event connects TE's graph stream with the reload stream so
+        # backward consumers do not race H2D reloads launched outside the graph.
+        torch.cuda.current_stream().record_event(off_interface.cuda_graph_event())
+        torch.cuda.current_stream().wait_stream(mgr.h2d_stream)
         return (grad_output,)
 
 
@@ -212,13 +197,6 @@ class TECudaGraphMixin:
         # script with the graphs returned by make_graphed_callables API before the first
         # training step.
         self.te_cuda_graphs = []
-        # Positional hidden-state inputs used as TE's fixed CUDA Graph input
-        # surfaces, indexed exactly like ``te_cuda_graphs``.  Most layers do not
-        # need to retain these handles.  They are exposed for eager producers
-        # whose recompute must restore bytes at the address captured by a
-        # downstream graph (for example, mHC aggregation feeding attention).
-        self._te_cuda_graph_static_hidden_inputs = ()
-        self._te_cuda_graph_static_hidden_input_ptrs = ()
         # List to store forward pre-hooks. Forward pre-hooks are not captured into CUDA
         # graphs. Those hooks and args are collected in this list and should be manually
         # triggered before CUDA Graph running. This is required to ensure the correct param
@@ -245,90 +223,6 @@ class TECudaGraphMixin:
     def is_graphable_for_scope(self, modules):
         """Whether this module covers one of the requested graph scopes."""
         return not modules
-
-    def _set_te_cuda_graph_route_replay_state(self, packed_seq_params):
-        """Pin replay to the graph slot retained by a checkpointed packed invocation."""
-        from megatron.core.transformer.module import (
-            _TE_CUDA_GRAPH_ROUTE_MICROBATCH_ATTR,
-            _TE_CUDA_GRAPH_ROUTE_SLOT_ATTR,
-        )
-
-        microbatch_idx = getattr(packed_seq_params, _TE_CUDA_GRAPH_ROUTE_MICROBATCH_ATTR, None)
-        slot = getattr(packed_seq_params, _TE_CUDA_GRAPH_ROUTE_SLOT_ATTR, None)
-        if microbatch_idx is None and slot is None:
-            self._te_cuda_graph_route_replay_state = None
-            return
-        if (
-            not getattr(self.config, "dsa_cp_balance_indexer_graph_dynamic_packs", False)
-            or not isinstance(microbatch_idx, int)
-            or isinstance(microbatch_idx, bool)
-            or microbatch_idx < 0
-            or not self.te_cuda_graphs
-            or slot != microbatch_idx % len(self.te_cuda_graphs)
-        ):
-            raise RuntimeError(
-                "TE CUDA Graph replay received malformed staged route-slot metadata: "
-                f"microbatch={microbatch_idx!r}, slot={slot!r}"
-            )
-        self._te_cuda_graph_route_replay_state = (microbatch_idx, slot)
-
-    def _te_cuda_graph_replay_microbatch(self):
-        """Return the microbatch whose graph slot the next replay must use."""
-        replay_state = getattr(self, "_te_cuda_graph_route_replay_state", None)
-        if replay_state is not None:
-            # Match the slot retained by a checkpointed packed invocation that is
-            # revisited after the schedule's current microbatch has advanced.
-            return replay_state[0]
-        return getattr(self, 'te_cuda_graph_current_microbatch', 0)
-
-    def set_te_cuda_graph_static_hidden_inputs(self, inputs):
-        """Retain TE's fixed hidden-state input surface for each graph slot.
-
-        ``TECudaGraphHelper`` calls this only after ``make_graphed_callables``
-        returns because TE may rebind sample inputs while optimizing graph-buffer
-        reuse.  Different slots are allowed to alias when their schedule
-        lifetimes do not overlap.
-        """
-        inputs = tuple(inputs)
-        if len(inputs) != len(self.te_cuda_graphs):
-            raise ValueError(
-                "TE CUDA Graph static-input count must match graph count: "
-                f"got {len(inputs)} inputs and {len(self.te_cuda_graphs)} graphs"
-            )
-        if not all(isinstance(tensor, torch.Tensor) and tensor.is_cuda for tensor in inputs):
-            raise TypeError("TE CUDA Graph static hidden inputs must be CUDA tensors")
-
-        self._te_cuda_graph_static_hidden_inputs = inputs
-        self._te_cuda_graph_static_hidden_input_ptrs = tuple(tensor.data_ptr() for tensor in inputs)
-
-    def get_te_cuda_graph_static_hidden_input(self, microbatch_idx=None):
-        """Return the fixed hidden-state input for a TE CUDA Graph slot."""
-        if not self._te_cuda_graph_static_hidden_inputs:
-            raise RuntimeError("TE CUDA Graph static hidden inputs have not been attached")
-
-        if microbatch_idx is None:
-            microbatch_idx = self._te_cuda_graph_replay_microbatch()
-        graph_index = microbatch_idx % len(self._te_cuda_graph_static_hidden_inputs)
-        tensor = self._te_cuda_graph_static_hidden_inputs[graph_index]
-        expected_ptr = self._te_cuda_graph_static_hidden_input_ptrs[graph_index]
-        if tensor.data_ptr() != expected_ptr:
-            raise RuntimeError(
-                f"TE CUDA Graph static hidden input {graph_index} changed address: "
-                f"expected {expected_ptr}, got {tensor.data_ptr()}"
-            )
-        return tensor
-
-    def clear_te_cuda_graph_static_hidden_inputs(self):
-        """Release retained TE static-input handles when graphs are deleted."""
-        self._te_cuda_graph_static_hidden_inputs = ()
-        self._te_cuda_graph_static_hidden_input_ptrs = ()
-
-    def _is_thd_cuda_graph(self):
-        """Check if THD format with CUDA Graph is being used."""
-        return (
-            getattr(self.config, 'sequence_packing_scheduler', None) is not None
-            and self.config.cuda_graph_impl != "none"
-        )
 
     def set_te_cuda_graph_backward_dw_wrapper(self):
         """Replace the backward_dw callable with dw cuda graph."""
@@ -364,6 +258,48 @@ class TECudaGraphMixin:
             return
         self.te_cuda_graphs[cg_index].backward_dw()
 
+    def _is_thd_cuda_graph(self):
+        """Check if THD format with CUDA Graph is being used."""
+        return cuda_graph_uses_static_thd_inputs(self.config)
+
+    def _attention_in_cuda_graph(self) -> bool:
+        """Whether this layer's captured graph contains attention (consumes THD metadata)."""
+        return False
+
+    def _thd_graph_cu_seqlens_kwargs(self, packed_seq_params) -> dict:
+        """Return the THD sequence-boundary tensors a captured graph is replayed with.
+
+        A graph that contains attention must have been captured with static THD inputs to be
+        replayed on packed data. Otherwise its attention was captured in the SBHD layout, and
+        Transformer Engine silently drops replay kwargs it did not capture, so every pack
+        would be treated as a single sequence. That is refused here rather than at capture
+        time because only the replay sees the packed batch.
+
+        A missing ``*_padded`` boundary means the pack has no padding between sequences, so
+        the unpadded boundaries are substituted: the captured graph takes all four as inputs.
+        """
+        if not self._is_thd_cuda_graph() and self._attention_in_cuda_graph():
+            raise RuntimeError(
+                "Packed (THD) inputs reached a CUDA graph whose attention was captured with "
+                "SBHD static inputs, which would treat every pack as one sequence. Set "
+                "--cuda-graph-thd-max-packed-sequences (with --pad-packed-seq-alignment max) so the "
+                "graph is captured with static THD inputs."
+            )
+        cu_seqlens_q = packed_seq_params.cu_seqlens_q
+        cu_seqlens_kv = packed_seq_params.cu_seqlens_kv
+        cu_seqlens_q_padded = packed_seq_params.cu_seqlens_q_padded
+        cu_seqlens_kv_padded = packed_seq_params.cu_seqlens_kv_padded
+        return {
+            'cu_seqlens_q': cu_seqlens_q,
+            'cu_seqlens_kv': cu_seqlens_kv,
+            'cu_seqlens_q_padded': (
+                cu_seqlens_q if cu_seqlens_q_padded is None else cu_seqlens_q_padded
+            ),
+            'cu_seqlens_kv_padded': (
+                cu_seqlens_kv if cu_seqlens_kv_padded is None else cu_seqlens_kv_padded
+            ),
+        }
+
     def get_layer_static_inputs(self, seq_length, micro_batch_size):
         """
         Get the static inputs for the layer.
@@ -387,31 +323,24 @@ class TECudaGraphMixin:
             assert (
                 self.config.max_seqlen_per_dp_cp_rank is not None
             ), "max_seqlen_per_dp_cp_rank must be set when using THD format with CUDA Graph."
-            slen_full = self.config.max_seqlen_per_dp_cp_rank
+            slen_per_cp = self.config.max_seqlen_per_dp_cp_rank
             batch = 1
         else:
             # SBHD path: per-rank seq is split by CP and (optionally) by TP under SP.
-            slen_full = seq_length // context_parallel_size
+            slen_per_cp = seq_length // context_parallel_size
             batch = micro_batch_size
-        slen_per_cptp = slen_full // tensor_model_parallel_size if sequence_parallel else slen_full
+        slen_per_cptp = (
+            slen_per_cp // tensor_model_parallel_size if sequence_parallel else slen_per_cp
+        )
 
-        # Static input dtype must match the runtime activation dtype that flows
-        # through the captured graph.
-        if self.config.bf16:
-            dtype = torch.bfloat16
-        elif self.config.fp16:
-            dtype = torch.float16
-        else:
-            dtype = torch.float32
-
-        return {
-            "hidden_states": torch.ones(
-                (slen_per_cptp, batch, self.config.hidden_size),
-                dtype=dtype,
-                requires_grad=True,
-                device=torch.cuda.current_device(),
-            )
-        }
+        static_inputs = {}
+        static_inputs["hidden_states"] = torch.ones(
+            (slen_per_cptp, batch, self.config.hidden_size),
+            dtype=torch.bfloat16,
+            requires_grad=True,
+            device=torch.cuda.current_device(),
+        )
+        return static_inputs
 
     def setup_manual_hooks(self, make_hook_func):
         """
@@ -464,31 +393,27 @@ class TECudaGraphMixin:
 
     def _te_cuda_graph_replay(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Replay the graph and run its continuation with shared offload ordering."""
-        try:
-            replay_graph, after_replay = self._te_cuda_graph_prepare_replay(
-                hidden_states, *args, **kwargs
-            )
-            off_interface = self.get_offload_interface()
-            delay_offload_until_cuda_graph = (
-                off_interface is not None and self.config.delay_offload_until_cuda_graph
-            )
-            if delay_offload_until_cuda_graph:
-                off_interface.enter_replay()
+        replay_graph, after_replay = self._te_cuda_graph_prepare_replay(
+            hidden_states, *args, **kwargs
+        )
+        off_interface = self.get_offload_interface()
+        delay_offload_until_cuda_graph = (
+            off_interface is not None and self.config.delay_offload_until_cuda_graph
+        )
+        if delay_offload_until_cuda_graph:
+            off_interface.enter_replay()
 
-            try:
-                cuda_graph_output = replay_graph()
-                # Flush delayed offload groups from previous layers after graph replay.
-                # The CPU is idle during the sync between graph replay and a2a comm,
-                # so we use that time to execute the delayed offload operations.
-                if delay_offload_until_cuda_graph:
-                    off_interface.flush_delayed_groups()
-                return after_replay(cuda_graph_output)
-            finally:
-                if delay_offload_until_cuda_graph:
-                    off_interface.exit_replay()
+        try:
+            cuda_graph_output = replay_graph()
+            # Flush delayed offload groups from previous layers after graph replay.
+            # The CPU is idle during the sync between graph replay and a2a comm,
+            # so we use that time to execute the delayed offload operations.
+            if delay_offload_until_cuda_graph:
+                off_interface.flush_delayed_groups()
+            return after_replay(cuda_graph_output)
         finally:
-            # A staged route slot pins exactly one replay.
-            self._te_cuda_graph_route_replay_state = None
+            if delay_offload_until_cuda_graph:
+                off_interface.exit_replay()
 
     def _te_cuda_graph_prepare_replay(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Bind tensor inputs for graph replay and its eager continuation."""
@@ -509,13 +434,11 @@ class TECudaGraphMixin:
 
     def _te_cuda_graph_replay_graph(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Prepare tensor inputs and replay this microbatch's graph."""
-        microbatch_idx = self._te_cuda_graph_replay_microbatch()
+        microbatch_idx = getattr(self, 'te_cuda_graph_current_microbatch', 0)
         cg_index = self._te_cuda_graph_index(microbatch_idx)
         cudagraph_args, cudagraph_kwargs = self._get_te_cuda_graph_replay_args(
             hidden_states, *args, **kwargs
         )
-        if 'is_first_microbatch' in cudagraph_kwargs:
-            cudagraph_kwargs['is_first_microbatch'] = microbatch_idx == 0
 
         for hook, hook_args in self.te_cuda_graph_manual_hooks:
             hook(*hook_args)
@@ -590,12 +513,8 @@ def set_te_cuda_graph_current_microbatch(model, microbatch_id):
                 assert hasattr(
                     layer, 'mtp_model_layer'
                 ), f"MTP layer {layer} must have 'mtp_model_layer' attribute"
-                mtp_model_layer = layer.mtp_model_layer
-                # Hybrid MTP captures TE graphs on the stack's inner layers, and their
-                # backend can differ from the stack's own.
-                for graph_layer in (mtp_model_layer, *getattr(mtp_model_layer, "layers", ())):
-                    if graph_layer.config.cuda_graph_impl == "transformer_engine":
-                        graph_layer.te_cuda_graph_current_microbatch = microbatch_id
+                if layer.mtp_model_layer.config.cuda_graph_impl == "transformer_engine":
+                    layer.mtp_model_layer.te_cuda_graph_current_microbatch = microbatch_id
 
     # Also set current_microbatch on vision encoder layers so that
     # _te_cuda_graph_replay selects the correct graph index. Without this,

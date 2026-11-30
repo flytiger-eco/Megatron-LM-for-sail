@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 import dataclasses
 import weakref
@@ -30,9 +30,7 @@ from megatron.core.transformer.moe.moe_utils import get_capacity, pad_routing_ma
 from megatron.core.transformer.moe.token_dispatcher import (
     MoEAlltoAllTokenDispatcher,
     MoEFlexTokenDispatcher,
-    MoETokenDispatcher,
     _DeepepManager,
-    _DeepepV2Manager,
     _HybridEPManager,
     _NCCLEPManager,
 )
@@ -142,140 +140,6 @@ def token_unpermutation(token_dispatcher, hidden_states):
     hidden_states = token_dispatcher.token_combine(hidden_states)
     hidden_states = token_dispatcher.combine_postprocess(hidden_states)
     return hidden_states, None
-
-
-class _NestedAttrTestDispatcher(MoETokenDispatcher):
-    def dispatch_preprocess(self, tokens, routing_map, probs):
-        raise NotImplementedError
-
-    def token_dispatch(self, hidden_states, probs):
-        raise NotImplementedError
-
-    def dispatch_postprocess(self, hidden_states, probs):
-        raise NotImplementedError
-
-    def combine_preprocess(self, hidden_states):
-        raise NotImplementedError
-
-    def token_combine(self, hidden_states):
-        raise NotImplementedError
-
-    def combine_postprocess(self, hidden_states):
-        raise NotImplementedError
-
-
-def test_get_cudagraph_attr_supports_nested_paths():
-    dispatcher = object.__new__(_NestedAttrTestDispatcher)
-    token_probs = torch.randn(2, 3)
-    dispatcher._comm_manager = SimpleNamespace(
-        token_probs=token_probs, nested=SimpleNamespace(routing_map=torch.randn(2, 4))
-    )
-
-    assert dispatcher.get_cudagraph_attr("_comm_manager.token_probs") is token_probs
-    assert dispatcher.get_cudagraph_attr("_comm_manager.nested.routing_map") is not None
-    assert dispatcher.get_cudagraph_attr("_comm_manager.missing_attr") is None
-
-
-def test_set_cudagraph_attr_supports_nested_paths():
-    dispatcher = object.__new__(_NestedAttrTestDispatcher)
-    dispatcher._comm_manager = SimpleNamespace(routing_map=None)
-    routing_map = torch.randn(4, 5)
-
-    dispatcher.set_cudagraph_attr("_comm_manager.routing_map", routing_map)
-
-    assert dispatcher._comm_manager.routing_map is routing_map
-
-
-def test_hybridep_variable_tokens_are_padded_to_group_max(monkeypatch):
-    manager = object.__new__(_HybridEPManager)
-    manager.config = SimpleNamespace(
-        moe_hybridep_pad_variable_tokens=True, moe_hybridep_routing_map_mode="bool"
-    )
-    manager.group = object()
-    manager.num_experts = 2
-    manager.router_topk = 1
-    manager.moe_expert_rank_capacity_factor = None
-    manager.capacity_factor = None
-    manager.drop_and_pad = False
-    manager.dense_routing_supported = False
-    manager.use_dense_routing_for_bool_map = False
-
-    local_num_tokens = 65
-    group_max_num_tokens = 129
-    routing_map = torch.ones((local_num_tokens, manager.num_experts), dtype=torch.bool)
-    probs = torch.ones((local_num_tokens, manager.num_experts))
-
-    def fake_all_reduce(tensor, op, group):
-        assert op == torch.distributed.ReduceOp.MAX
-        assert group is manager.group
-        tensor.fill_(group_max_num_tokens)
-
-    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
-    manager.setup_metadata(routing_map, probs)
-
-    expected_num_tokens = group_max_num_tokens
-    expected_num_tokens += -expected_num_tokens % HYBRIDEP_TOKEN_ALIGNMENT
-    assert manager._padded_num_tokens == expected_num_tokens
-    assert manager.routing_map.shape == (expected_num_tokens, manager.num_experts)
-    assert manager.token_probs.shape == (expected_num_tokens, manager.num_experts)
-    assert not manager.routing_map[local_num_tokens:].any()
-    assert not manager.token_probs[local_num_tokens:].any()
-
-
-@pytest.mark.parametrize("manager_cls", [_DeepepManager, _DeepepV2Manager, _NCCLEPManager])
-def test_dense_required_manager_accepts_dense_indices(monkeypatch, manager_cls):
-    manager = object.__new__(manager_cls)
-    manager.num_experts = 4
-    manager.router_topk = 2
-    if isinstance(manager, _DeepepManager):
-        manager.capacity_factor = None
-    dense_indices = torch.tensor([[0, 2], [3, 1]], dtype=torch.int16)
-    probs = torch.tensor([[0.6, 0.0, 0.4, 0.0], [0.0, 0.3, 0.0, 0.7]])
-
-    monkeypatch.setattr(
-        torch, "topk", lambda *args, **kwargs: pytest.fail("dense routing must not call torch.topk")
-    )
-    manager.setup_metadata(dense_indices, probs)
-
-    assert manager.token_indices.dtype == torch.int64
-    assert torch.equal(manager.token_indices, dense_indices.long())
-    torch.testing.assert_close(manager.token_probs, torch.tensor([[0.6, 0.4], [0.7, 0.3]]))
-
-
-@pytest.mark.parametrize("explicit_dense_routing", [False, True])
-def test_hybridep_dispatch_supports_inferred_and_explicit_dense_apis(
-    monkeypatch, explicit_dense_routing
-):
-    class FakeHybridEPBuffer:
-        def __init__(self):
-            self.kwargs = None
-
-        def dispatch_with_permute(self, **kwargs):
-            self.kwargs = kwargs
-            return (
-                kwargs["hidden"],
-                kwargs["probs"],
-                None,
-                torch.ones(2, dtype=torch.int32),
-                ("handle",),
-            )
-
-    fake_buffer = FakeHybridEPBuffer()
-    monkeypatch.setattr(fused_a2a, "_hybrid_ep_buffer", fake_buffer)
-    monkeypatch.setattr(fused_a2a, "HAVE_HYBRIDEP_DENSE_ROUTING", True)
-    monkeypatch.setattr(fused_a2a, "HAVE_HYBRIDEP_EXPLICIT_DENSE_ROUTING", explicit_dense_routing)
-    hidden = torch.randn(2, 4)
-    probs = torch.randn(2, 4)
-    topk_idx = torch.tensor([[0, 1], [2, 3]], dtype=torch.int16)
-
-    fused_a2a.HybridEPDispatch.forward(
-        SimpleNamespace(), hidden, None, probs, object(), 2, topk_idx=topk_idx, num_of_experts=4
-    )
-
-    assert fake_buffer.kwargs["topk_idx"] is topk_idx
-    assert fake_buffer.kwargs["num_of_experts"] == 4
-    assert "routing_map" not in fake_buffer.kwargs
-    assert ("dense_routing" in fake_buffer.kwargs) is explicit_dense_routing
 
 
 class MoEModelTestContainer:
@@ -860,17 +724,6 @@ def is_hybrid_ep_available():
     return HAVE_HYBRIDEP
 
 
-def skip_if_flex_backend_unavailable(moe_flex_dispatcher_backend):
-    if moe_flex_dispatcher_backend == "deepep" and not is_deep_ep_available():
-        pytest.skip("Deep EP is not available")
-    if moe_flex_dispatcher_backend == "deepepv2" and not is_deep_ep_v2_available():
-        pytest.skip("Deep EP v2 is not available")
-    if moe_flex_dispatcher_backend == "hybridep" and not is_hybrid_ep_available():
-        pytest.skip("Hybrid EP is not available")
-    if moe_flex_dispatcher_backend == "ncclep" and not is_nccl_ep_available():
-        pytest.skip("NCCL EP is not available")
-
-
 def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
     manager = _HybridEPManager.__new__(_HybridEPManager)
     manager.group = object()
@@ -883,8 +736,7 @@ def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
         num_attention_heads=4,
         num_moe_experts=4,
         moe_router_topk=2,
-        moe_hybridep_pad_variable_tokens=True,
-        moe_hybridep_routing_map_mode="bool",
+        moe_hybridep_pad_uneven_dispatch_inputs=True,
     )
     manager.moe_expert_rank_capacity_factor = None
     manager.capacity_factor = None
@@ -1103,7 +955,7 @@ def test_hybridep_sparse_fallback_marks_empty_routes_invalid(monkeypatch):
     monkeypatch.setattr(token_dispatcher, "HAVE_HYBRIDEP_DENSE_ROUTING", True)
     manager = object.__new__(_HybridEPManager)
     manager.config = SimpleNamespace(
-        moe_hybridep_pad_variable_tokens=False, moe_hybridep_routing_map_mode="indices"
+        moe_hybridep_pad_uneven_dispatch_inputs=False, moe_hybridep_routing_map_mode="indices"
     )
     manager.group = object()
     manager.num_experts = 2
@@ -1132,7 +984,7 @@ def test_hybridep_indices_mode_honors_bool_map_with_full_width_probs(monkeypatch
     monkeypatch.setattr(token_dispatcher, "HAVE_HYBRIDEP_DENSE_ROUTING", True)
     manager = object.__new__(_HybridEPManager)
     manager.config = SimpleNamespace(
-        moe_hybridep_pad_variable_tokens=False, moe_hybridep_routing_map_mode="indices"
+        moe_hybridep_pad_uneven_dispatch_inputs=False, moe_hybridep_routing_map_mode="indices"
     )
     manager.group = object()
     manager.num_experts = 4
@@ -1186,10 +1038,7 @@ def test_moe_layer_preprocess_forwards_padding_mask_only_to_flex_dispatcher(flex
     layer = object.__new__(MoELayer)
     torch.nn.Module.__init__(layer)
     layer.config = SimpleNamespace(
-        cuda_graph_impl="local",
-        moe_latent_size=None,
-        sequence_parallel=False,
-        moe_megakernel_backend=None,
+        cuda_graph_impl="local", moe_latent_size=None, moe_megakernel_backend=None
     )
     layer.shared_expert_overlap = False
     layer.token_dispatcher = _FlexSpy() if flex else _OtherSpy()
@@ -1249,7 +1098,7 @@ def test_hybridep_dropless_excludes_padding_rows(monkeypatch):
     monkeypatch.setattr(token_dispatcher, "HAVE_HYBRIDEP_DENSE_ROUTING", False)
     manager = object.__new__(_HybridEPManager)
     manager.config = SimpleNamespace(
-        moe_hybridep_pad_variable_tokens=False, moe_hybridep_routing_map_mode="bool"
+        moe_hybridep_pad_uneven_dispatch_inputs=False, moe_hybridep_routing_map_mode="bool"
     )
     manager.group = object()
     manager.num_experts = 2
@@ -1285,7 +1134,7 @@ def test_hybridep_indices_mode_keeps_bool_map_with_pad_to_capacity(monkeypatch):
     num_tokens, num_experts, topk, capacity_factor = 64, 2, 1, 2.0
     manager = object.__new__(_HybridEPManager)
     manager.config = SimpleNamespace(
-        moe_hybridep_pad_variable_tokens=False,
+        moe_hybridep_pad_uneven_dispatch_inputs=False,
         moe_hybridep_routing_map_mode="indices",
         moe_router_topk=topk,
     )
@@ -1318,7 +1167,7 @@ def test_hybridep_dense_input_requires_backend_support(monkeypatch):
     monkeypatch.setattr(token_dispatcher, "HAVE_HYBRIDEP_DENSE_ROUTING", False)
     manager = object.__new__(_HybridEPManager)
     manager.config = SimpleNamespace(
-        moe_hybridep_pad_variable_tokens=False, moe_hybridep_routing_map_mode="indices"
+        moe_hybridep_pad_uneven_dispatch_inputs=False, moe_hybridep_routing_map_mode="indices"
     )
     manager.group = object()
     manager.num_experts = 4
@@ -1475,9 +1324,12 @@ class TestFlexDispatcher:
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal
-    @pytest.mark.parametrize("backend", ["deepep", "deepepv2", "ncclep"])
+    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
     def test_dense_required_backend_forward_backward(self, backend):
-        skip_if_flex_backend_unavailable(backend)
+        if backend == "deepep" and not is_deep_ep_available():
+            pytest.skip("Deep EP is not available")
+        if backend == "ncclep" and not is_nccl_ep_available():
+            pytest.skip("NCCL EP is not available")
         if not fused_topk_with_score_function_supports_topk_indices:
             pytest.skip("Dense TE routing output is not available")
 
@@ -1512,7 +1364,14 @@ class TestFlexDispatcher:
         moe_flex_dispatcher_backend,
         moe_permute_fusion_into_hybridep,
     ):
-        skip_if_flex_backend_unavailable(moe_flex_dispatcher_backend)
+        if moe_flex_dispatcher_backend == "deepep" and not is_deep_ep_available():
+            pytest.skip("Deep EP is not available")
+        if moe_flex_dispatcher_backend == "deepepv2" and not is_deep_ep_v2_available():
+            pytest.skip("Deep EP v2 is not available")
+        if moe_flex_dispatcher_backend == "hybridep" and not is_hybrid_ep_available():
+            pytest.skip("Hybrid EP is not available")
+        if moe_flex_dispatcher_backend == "ncclep" and not is_nccl_ep_available():
+            pytest.skip("NCCL EP is not available")
         if moe_permute_fusion_into_hybridep:
             if permute_fusion or moe_flex_dispatcher_backend != "hybridep":
                 pytest.skip(

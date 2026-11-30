@@ -1,6 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -41,42 +40,6 @@ from tests.unit_tests.transformer.test_attention import _test_parallel_attention
 pytestmark = pytest.mark.launch_on_gb200
 
 
-@pytest.fixture(autouse=True)
-def fresh_gdn_compile_cache(request, monkeypatch):
-    """Isolate compiler state and the reduction algorithm used in layout comparisons."""
-    # Parameter-vs-Tensor CP views and shape variants can exhaust Dynamo's default
-    # recompile budget across cases. A later SBHD/THD pair would then compare eager
-    # with compiled BF16 arithmetic. Keep the default limit and share the cache
-    # within each comparison, without disabling compilation or relaxing tolerances.
-    torch.compiler.reset()
-    if request.node.originalname in (
-        "test_gpu_forward_thd_correctness",
-        "test_gpu_forward_thd_padding_correctness",
-    ):
-        from fla.modules.l2norm import l2norm_fwd_kernel
-
-        # Inductor specializes the FLA call for each layout. Independent tuning
-        # choices can change BF16 tie rounding on Blackwell. Compare layouts with
-        # one supported reduction configuration; leave production tuning alone.
-        config = next(
-            config
-            for config in l2norm_fwd_kernel.configs
-            if config.kwargs.get("BT") == 32 and config.num_warps == 4
-        )
-        monkeypatch.setattr(l2norm_fwd_kernel, "configs", [config])
-        monkeypatch.setattr(l2norm_fwd_kernel, "cache", {})
-        monkeypatch.setattr(
-            l2norm_fwd_kernel,
-            "best_config",
-            getattr(l2norm_fwd_kernel, "best_config", None),
-            raising=False,
-        )
-    try:
-        yield
-    finally:
-        torch.compiler.reset()
-
-
 def _assert_relative_rms_close(
     actual: torch.Tensor, expected: torch.Tensor, tolerance: float, name: str
 ) -> None:
@@ -99,28 +62,29 @@ class _GDNVariantStub(SimpleNamespace):
     _validate_runtime_cp_size = GatedDeltaNet._validate_runtime_cp_size
 
 
-def _make_gdn_variant_stub(backend: str, *, deterministic_mode: bool = False) -> _GDNVariantStub:
+def _make_gdn_variant_stub(
+    backend: str, *, deterministic_mode: bool = False, chunkwise_context_parallel: bool = False
+) -> _GDNVariantStub:
     """Build the minimal state needed to exercise GDN backend selection."""
     stub = _GDNVariantStub(
         config=SimpleNamespace(
             deterministic_mode=deterministic_mode,
             gdn_kernel_backend=backend,
             gdn_pre_gated_delta_rule_fusion=False,
-            linear_cp_mode="headwise",
-            dynamic_context_parallel=False,
         ),
         num_value_heads=2,
         qk_dim_local_tp=64,
         v_dim_local_tp=128,
         tp_size=1,
-        cp_size=1,
+        cp_size=2 if chunkwise_context_parallel else 1,
+        chunkwise_context_parallel=chunkwise_context_parallel,
+        cp_size_headwise=1,
         num_k_heads_local_tp=1,
         num_v_heads_local_tp=2,
         key_head_dim=64,
         value_head_dim=64,
         layer_number=1,
     )
-    stub._get_feat_dim_split = partial(GatedDeltaNet._get_feat_dim_split, stub)
     return stub
 
 
@@ -179,6 +143,28 @@ def test_gdn_selects_explicit_torch_backend():
     assert gdn.gated_delta_rule is torch_chunk_gated_delta_rule
 
 
+@pytest.mark.parametrize("backend", ["transformer_engine", "torch"])
+def test_gdn_chunkwise_cp_requires_fla_backend(backend):
+    """Chunkwise CP runs FLA kernels with a CP context; other backends are rejected."""
+    gdn = _make_gdn_variant_stub(
+        backend, deterministic_mode=backend == "torch", chunkwise_context_parallel=True
+    )
+
+    with pytest.raises(ValueError, match="requires gdn_kernel_backend='fla'"):
+        GatedDeltaNet._setup_variant_attrs(gdn)
+
+
+@pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
+def test_gdn_chunkwise_cp_keeps_heads_local():
+    """Chunkwise CP selects FLA and does not split the post-projection features over CP."""
+    gdn = _make_gdn_variant_stub("fla", chunkwise_context_parallel=True)
+
+    GatedDeltaNet._setup_variant_attrs(gdn)
+
+    assert gdn.gdn_backend == "fla"
+    assert gdn.feat_dim_split == (64 * 2 + 128, 128, 2, 2)
+
+
 @pytest.mark.parametrize("backend", ["transformer_engine", "fla"])
 def test_gdn_rejects_nondeterministic_backend_in_deterministic_mode(backend):
     """Deterministic mode must not silently replace the configured backend."""
@@ -234,7 +220,6 @@ def _make_gdn_config(**overrides):
         "activation_func": F.silu,
         "bf16": True,
         "experimental_attention_variant": "gated_delta_net",
-        "linear_cp_mode": "headwise",
         "linear_attention_freq": [1],
         "transformer_impl": "transformer_engine",
     }
@@ -253,7 +238,7 @@ def test_gdn_pre_gated_delta_rule_fusion_accepts_gdn_variant():
 
 
 def test_gdn_pre_gated_delta_rule_fusion_requires_gdn_variant():
-    with pytest.raises(ValueError, match="experimental_attention_variant='gdn'"):
+    with pytest.raises(ValueError, match="experimental_attention_variant='gated_delta_net'"):
         _make_gdn_config(
             experimental_attention_variant=None,
             linear_attention_freq=None,
@@ -269,7 +254,7 @@ def test_gdn_pre_gated_delta_rule_fusion_requires_gdn_variant():
 @pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
 @pytest.mark.internal
 class TestGatedDeltaNet(GatedDeltaNetModuleTestCases):
-    """GDN assertions shared with the separately scheduled GDN2 wrapper."""
+    """GDN module correctness across the original parallel layouts."""
 
 
 @pytest.mark.skipif(not HAVE_FLA, reason="FLA is not installed.")
@@ -354,8 +339,8 @@ class TestFusedPreGatedDeltaRule:
                 qkvzba[start:end],
                 batch=1,
                 seq_len=end - start,
-                cp_size_headwise=gdn.cp_size,
-                cp_group_headwise=gdn.pg_collection.cp,
+                cp_size=gdn.cp_size,
+                cp_group=gdn.pg_collection.cp,
             )
             for output_list, output in zip(segment_outputs, outputs):
                 output_list.append(output)
@@ -1083,7 +1068,6 @@ def test_parallel_gated_delta_net_correctness(
         bf16=True,
         experimental_attention_variant="gated_delta_net",
         gdn_kernel_backend=gdn_kernel_backend,
-        linear_cp_mode="headwise",
         linear_attention_freq=[1],
         transformer_impl="transformer_engine",
     )

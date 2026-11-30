@@ -322,10 +322,12 @@ def get_hybrid_layer_counts(pattern: str) -> Dict[str, int]:
 
     Examples:
         >>> get_hybrid_layer_counts("M*M*")
-        {'*': 2, 'C': 0, 'D': 0, 'G': 0, 'H': 0, 'K': 0, 'M': 2, '+': 0, '-': 0, 'E': 0, 'W': 0}
+        {'*': 2, 'C': 0, 'D': 0, 'G': 0, 'H': 0, 'M': 2, '+': 0, '-': 0, 'E': 0, 'Q': 0,
+         'W': 0}
 
         >>> get_hybrid_layer_counts("M-M-|M-M*-/MM/MM")
-        {'*': 1, 'C': 0, 'D': 0, 'G': 0, 'H': 0, 'K': 0, 'M': 8, '+': 0, '-': 4, 'E': 0, 'W': 0}
+        {'*': 1, 'C': 0, 'D': 0, 'G': 0, 'H': 0, 'M': 8, '+': 0, '-': 4, 'E': 0, 'Q': 0,
+         'W': 0}
     """
     parsed = parse_hybrid_pattern(pattern)
     counts = {symbol: 0 for symbol in Symbols.name_sorted_valid_layer_symbols()}
@@ -448,9 +450,7 @@ def _validate_pattern(pattern: str, allow_pipe: bool = False) -> None:
         )
 
 
-def validate_segment_layers(
-    segment: str, config: Optional[TransformerConfig] = None
-) -> List[TransformerConfig] | List[str]:
+def validate_segment_layers(segment: str, config: TransformerConfig) -> List[TransformerConfig]:
     """Validate and convert a single pipeline segment pattern to layer configs.
 
     This is used after the main pattern has been split by '|' into segments.
@@ -461,8 +461,7 @@ def validate_segment_layers(
 
     Args:
         segment: A single pipeline segment pattern string (e.g., "M-M*-")
-        config: Normalized stack-level config to copy for each layer. When omitted,
-            preserve the legacy validation/inspection API returning the symbol list.
+        config: Normalized stack-level config to copy for each layer.
 
     Returns:
         List of independent per-layer configs.
@@ -471,10 +470,6 @@ def validate_segment_layers(
         ValueError: If segment contains invalid layer symbols.
     """
     _validate_pattern(segment)
-    if config is None:
-        # Legacy inspection API returns symbols. All model constructors pass config
-        # and use independent per-layer configs as their source of truth.
-        return list(segment)
 
     layer_configs: list[TransformerConfig] = []
     for layer_symbol in segment:

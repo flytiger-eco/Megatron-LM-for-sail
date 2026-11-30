@@ -1,5 +1,6 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -43,7 +44,7 @@ def _composition_reference(x, parameters, config):
         output = output * torch.rsqrt(
             output.square().mean(-1, keepdim=True) + config.layernorm_epsilon
         )
-        output = output * parameters["fc2_latent_proj.layer_norm_weight"]
+        output = output * parameters["fc2_norm.weight"]
         output = F.linear(output, parameters["fc2_latent_proj.weight"])
     if config.moe_shared_expert_intermediate_size:
         output = output + _shared_composition_reference(
@@ -107,7 +108,8 @@ def _mok_composition_layer(
         moe_ffn_hidden_size=64,
         moe_shared_expert_intermediate_size=shared,
         moe_latent_size=latent,
-        moe_latent_up_projection_rmsnorm=latent is not None,
+        moe_use_norm_before_up_proj=latent is not None,
+        normalization="RMSNorm",
         tensor_model_parallel_size=tp,
         sequence_parallel=tp > 1,
         expert_tensor_parallel_size=1,
@@ -146,13 +148,15 @@ def _mok_composition_layer(
             values = torch.arange(param.numel(), device=param.device).reshape(param.shape)
             param.copy_(
                 torch.ones_like(param)
-                if "layer_norm_weight" in name
+                if "layer_norm_weight" in name or name == "fc2_norm.weight"
                 else 0.04 * torch.sin(values * 0.37 + index + 1)
             )
     parameters = {
         name: param
         for name, param in layer.named_parameters()
-        if name.startswith(("router.", "shared_experts.", "fc1_latent_proj.", "fc2_latent_proj."))
+        if name.startswith(
+            ("router.", "shared_experts.", "fc1_latent_proj.", "fc2_norm.", "fc2_latent_proj.")
+        )
     }
     reference = {
         name: param.detach().clone().requires_grad_() for name, param in parameters.items()
@@ -164,6 +168,144 @@ def _mok_composition_layer(
 
 
 class TestMoELayerInit:
+
+    def test_default_moe_backends(self):
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            model_parallel_cuda_manual_seed(123)
+            config = TransformerConfig(
+                num_layers=1,
+                hidden_size=128,
+                num_attention_heads=4,
+                num_moe_experts=2,
+                add_bias_linear=False,
+                use_cpu_initialization=True,
+            )
+            submodules = get_submodules(
+                get_gpt_layer_with_transformer_engine_submodules(num_experts=2).mlp
+            )
+            layer = MoELayer(config, submodules)
+            assert isinstance(layer.experts, TEGroupedMLP)
+            assert isinstance(layer.token_dispatcher, MoEAlltoAllTokenDispatcher)
+        finally:
+            Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("already_sharded", [False, True])
+    def test_mok_route_aligns_sequence_parallel_metadata(self, already_sharded):
+        Utils.initialize_model_parallel(2, 1)
+        try:
+            layer = object.__new__(MoELayer)
+            torch.nn.Module.__init__(layer)
+            layer.config = SimpleNamespace(
+                moe_megakernel_backend="mok", sequence_parallel=True, cuda_graph_impl="none"
+            )
+            layer.tp_group = parallel_state.get_tensor_model_parallel_group()
+            layer.token_dispatcher = None
+            layer.router = torch.nn.Module()
+            layer.router.forward = Mock(return_value=(None, None))
+            hidden = torch.zeros(3, 2, 8, device="cuda")
+            token_ids = torch.arange(12, device="cuda").view(2, 6)
+            mask = token_ids % 3 == 0
+            start = layer.tp_group.rank() * 3
+            expected_ids = token_ids[:, start : start + 3]
+            expected_mask = mask[:, start : start + 3]
+            if already_sharded:
+                token_ids, mask = expected_ids, expected_mask
+
+            layer.route(hidden, mask, token_ids)
+
+            args, kwargs = layer.router.forward.call_args
+            assert args[0] is hidden
+            torch.testing.assert_close(args[1], expected_mask.T)
+            torch.testing.assert_close(kwargs["input_ids"], expected_ids)
+        finally:
+            Utils.destroy_model_parallel()
+
+    @pytest.mark.skipif(
+        not is_te_min_version("1.7.0.dev0"),
+        reason="Expert with TE Linear is only supported in TE 1.7.0 and later.",
+    )
+    @pytest.mark.parametrize("latent,shared_size", [(None, 128), (64, 256), (None, None)])
+    def test_megakernel_skips_native_token_dispatcher_construction(
+        self, monkeypatch, latent, shared_size
+    ):
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            config = TransformerConfig(
+                num_layers=1,
+                hidden_size=128,
+                num_attention_heads=4,
+                num_moe_experts=1,
+                moe_ffn_hidden_size=128,
+                moe_shared_expert_intermediate_size=shared_size,
+                moe_latent_size=latent,
+                moe_router_topk=1,
+                moe_router_pre_softmax=True,
+                moe_grouped_gemm=True,
+                gated_linear_unit=True,
+                activation_func=torch.nn.functional.silu,
+                gradient_accumulation_fusion=True,
+                moe_megakernel_backend="mok",
+                add_bias_linear=False,
+                bf16=True,
+                use_cpu_initialization=True,
+            )
+            submodules = get_submodules(
+                get_gpt_layer_with_transformer_engine_submodules(
+                    num_experts=1, moe_grouped_gemm=True
+                ).mlp
+            )
+            backend = torch.nn.Identity()
+
+            def fail_if_constructed(*args, **kwargs):
+                del args, kwargs
+                pytest.fail("megakernel path must not construct a native token dispatcher")
+
+            monkeypatch.setattr(moe_layer_module, "MoEAlltoAllTokenDispatcher", fail_if_constructed)
+
+            def build_backend(**kwargs):
+                assert (kwargs["shared_experts"] is not None) == (
+                    latent is None and shared_size == 128
+                )
+                return backend
+
+            monkeypatch.setattr(moe_layer_module, "build_megakernel_backend", build_backend)
+
+            layer = MoELayer(config, submodules)
+
+            assert layer.token_dispatcher is None
+            assert layer.megakernel_experts is backend
+            if latent is None and shared_size == 128:
+                hidden = torch.zeros((3, 2, config.hidden_size), dtype=torch.bfloat16)
+                padding_mask = torch.tensor([[0, 0, 1], [0, 1, 1]])
+                input_ids = torch.arange(6).view(2, 3)
+                probs = torch.ones((6, 1))
+                routing_map = torch.ones((6, 1), dtype=torch.bool)
+                router_forward = Mock(return_value=(probs, routing_map))
+                backend_forward = Mock(return_value=hidden)
+                monkeypatch.setattr(layer.router, "forward", router_forward)
+                monkeypatch.setattr(backend, "forward", backend_forward)
+
+                output, bias = layer(hidden, padding_mask=padding_mask, input_ids=input_ids)
+
+                assert output is hidden and bias is None
+                router_forward.assert_called_once()
+                assert router_forward.call_args.args[0] is hidden
+                torch.testing.assert_close(router_forward.call_args.args[1], padding_mask.T.bool())
+                assert router_forward.call_args.kwargs["input_ids"] is input_ids
+                backend_forward.assert_called_once_with(hidden, probs, routing_map)
+
+            if latent is None:
+                hidden = torch.zeros(2, 1, config.hidden_size)
+                monkeypatch.setattr(
+                    layer.router, "forward", lambda *args, **kwargs: (hidden, hidden)
+                )
+                probs, routing_map = layer.route(hidden)
+                prepared, _ = layer.preprocess(hidden, probs, routing_map)
+                assert prepared is hidden
+                assert layer.postprocess(hidden, None) is hidden
+        finally:
+            Utils.destroy_model_parallel()
 
     @pytest.mark.skipif(not is_te_min_version("1.7.0.dev0"), reason="Composition test requires TE")
     @pytest.mark.parametrize(
@@ -246,100 +388,12 @@ class TestMoELayerInit:
         finalize_model_grads([model])
         torch.testing.assert_close(x.grad, ref_x.grad.chunk(2)[tp_rank], rtol=2e-4, atol=2e-6)
         for name, param in params.items():
-            if name.startswith(("fc1_latent_proj.", "fc2_latent_proj.")):
+            if name.startswith(("fc1_latent_proj.", "fc2_norm.", "fc2_latent_proj.")):
                 assert param.sequence_parallel and reference[name].grad.abs().max() > 0
                 assert param.main_grad.abs().max() > 0, name
                 torch.testing.assert_close(
                     param.main_grad, reference[name].grad, rtol=3e-4, atol=2e-5
                 )
-
-    def test_default_moe_backends(self):
-        Utils.initialize_model_parallel(1, 1)
-        try:
-            model_parallel_cuda_manual_seed(123)
-            config = TransformerConfig(
-                num_layers=1,
-                hidden_size=128,
-                num_attention_heads=4,
-                num_moe_experts=2,
-                add_bias_linear=False,
-                use_cpu_initialization=True,
-            )
-            submodules = get_submodules(
-                get_gpt_layer_with_transformer_engine_submodules(num_experts=2).mlp
-            )
-            layer = MoELayer(config, submodules)
-            assert isinstance(layer.experts, TEGroupedMLP)
-            assert isinstance(layer.token_dispatcher, MoEAlltoAllTokenDispatcher)
-        finally:
-            Utils.destroy_model_parallel()
-
-    @pytest.mark.skipif(
-        not is_te_min_version("1.7.0.dev0"),
-        reason="Expert with TE Linear is only supported in TE 1.7.0 and later.",
-    )
-    def test_megakernel_skips_native_token_dispatcher_construction(self, monkeypatch):
-        Utils.initialize_model_parallel(1, 1)
-        try:
-            config = TransformerConfig(
-                num_layers=1,
-                hidden_size=128,
-                num_attention_heads=4,
-                num_moe_experts=1,
-                moe_ffn_hidden_size=128,
-                moe_shared_expert_intermediate_size=128,
-                moe_router_topk=1,
-                moe_router_pre_softmax=True,
-                moe_grouped_gemm=True,
-                gated_linear_unit=True,
-                activation_func=torch.nn.functional.silu,
-                gradient_accumulation_fusion=True,
-                moe_megakernel_backend="mok",
-                add_bias_linear=False,
-                bf16=True,
-                use_cpu_initialization=True,
-            )
-            submodules = get_submodules(
-                get_gpt_layer_with_transformer_engine_submodules(
-                    num_experts=1, moe_grouped_gemm=True
-                ).mlp
-            )
-            backend = torch.nn.Identity()
-
-            def fail_if_constructed(*args, **kwargs):
-                del args, kwargs
-                pytest.fail("megakernel path must not construct a native token dispatcher")
-
-            monkeypatch.setattr(moe_layer_module, "MoEAlltoAllTokenDispatcher", fail_if_constructed)
-            monkeypatch.setattr(
-                moe_layer_module, "build_megakernel_backend", lambda **kwargs: backend
-            )
-
-            layer = MoELayer(config, submodules)
-
-            assert layer.token_dispatcher is None
-            assert layer.megakernel_experts is backend
-
-            hidden = torch.zeros((3, 2, config.hidden_size), dtype=torch.bfloat16)
-            padding_mask = torch.tensor([[0, 0, 1], [0, 1, 1]])
-            input_ids = torch.arange(6).view(2, 3)
-            probs = torch.ones((6, 1))
-            routing_map = torch.ones((6, 1), dtype=torch.bool)
-            router_forward = Mock(return_value=(probs, routing_map))
-            backend_forward = Mock(return_value=hidden)
-            monkeypatch.setattr(layer.router, "forward", router_forward)
-            monkeypatch.setattr(backend, "forward", backend_forward)
-
-            output, bias = layer(hidden, padding_mask=padding_mask, input_ids=input_ids)
-
-            assert output is hidden and bias is None
-            router_forward.assert_called_once()
-            assert router_forward.call_args.args[0] is hidden
-            torch.testing.assert_close(router_forward.call_args.args[1], padding_mask.T.bool())
-            assert router_forward.call_args.kwargs["input_ids"] is input_ids
-            backend_forward.assert_called_once_with(hidden, probs, routing_map)
-        finally:
-            Utils.destroy_model_parallel()
 
     def setup_method(self, method):
         pass
