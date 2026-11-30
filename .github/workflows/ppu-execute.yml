@@ -139,6 +139,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() && steps.public-configure-131.outcome == 'success' }}
         with:
+          overwrite: true
           name: ${{ inputs.artifact_prefix }}ppu-plan
           path: .ppu-public/configure-131/
           include-hidden-files: true
@@ -185,6 +186,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() && steps.public-functional-assets-166.outcome == 'success' }}
         with:
+          overwrite: true
           name: ${{ inputs.artifact_prefix }}ppu-functional-assets
           path: .ppu-public/functional-assets-166/
           if-no-files-found: error
@@ -214,8 +216,7 @@ jobs:
     needs: [configure, admit-build]
     if: >-
       always() && !cancelled() && needs.configure.result == 'success' &&
-      needs.admit-build.result == 'success' && needs.configure.outputs.build == 'true' &&
-      (needs.configure.outputs.manual_pr != 'true' || github.run_attempt == 1)
+      needs.admit-build.result == 'success' && needs.configure.outputs.build == 'true'
     runs-on: ubuntu-latest
     environment: ppu-ci
     timeout-minutes: 210
@@ -312,6 +313,7 @@ jobs:
         run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
       - uses: actions/upload-artifact@v4
         with:
+          overwrite: true
           name: ${{ inputs.artifact_prefix }}ppu-runtime-environment
           path: ${{ runner.temp }}/ppu-runtime-export/
           compression-level: 0
@@ -322,8 +324,7 @@ jobs:
     if: >-
       always() && !cancelled() && needs.configure.result == 'success' &&
       needs.admit-build.result == 'success' && needs.runtime-environment.result == 'success' &&
-      needs.configure.outputs.build == 'true' &&
-      (needs.configure.outputs.manual_pr != 'true' || github.run_attempt == 1)
+      needs.configure.outputs.build == 'true'
     runs-on: k8s-runner-group-cpu-flytiger
     environment: ppu-ci
     container:
@@ -332,8 +333,14 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ github.token }}
     timeout-minutes: 210
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
     outputs:
       bundle_digest: ${{ steps.bundle.outputs.bundle_digest }}
+      bundle_attempt: ${{ github.run_attempt }}
       environment_digest: ${{ needs.runtime-environment.outputs.environment_digest }}
       runtime_image_digest: ${{ needs.runtime-environment.outputs.runtime_image_digest }}
       base_image_digest: ${{ needs.runtime-environment.outputs.base_image_digest }}
@@ -354,6 +361,10 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix }}ppu-runtime-environment
           path: ${{ runner.temp }}/ppu-runtime-export
+      - name: Revalidate the PR before staging or requesting PPU
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
       - name: Verify and stage the runtime bundle on NAS
         env:
           PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
@@ -448,6 +459,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() && steps.public-build-305.outcome == 'success' }}
         with:
+          overwrite: true
           name: ${{ inputs.artifact_prefix }}ppu-bundle
           path: .ppu-public/build-305/
           include-hidden-files: true
@@ -458,8 +470,12 @@ jobs:
     needs: [configure, build]
     if: >-
       always() && !cancelled() && needs.configure.result == 'success' &&
-      needs.build.result == 'success' && needs.configure.outputs.unit_test == 'true' &&
-      (needs.configure.outputs.manual_pr != 'true' || github.run_attempt == 1)
+      needs.build.result == 'success' && needs.configure.outputs.unit_test == 'true'
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
     uses: ./.github/workflows/ppu-ut.yml
     secrets:
       PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
@@ -471,6 +487,7 @@ jobs:
       artifact_prefix: ${{ inputs.artifact_prefix }}
       matrix: ${{ needs.configure.outputs.unit_matrix }}
       bundle_digest: ${{ needs.build.outputs.bundle_digest }}
+      bundle_attempt: ${{ needs.build.outputs.bundle_attempt }}
       environment_digest: ${{ needs.build.outputs.environment_digest }}
       runtime_image_digest: ${{ needs.build.outputs.runtime_image_digest }}
       base_image_digest: ${{ needs.build.outputs.base_image_digest }}
@@ -503,6 +520,7 @@ jobs:
       artifact_prefix: ${{ inputs.artifact_prefix }}
       matrix: ${{ needs.configure.outputs.functional_matrix }}
       bundle_digest: ${{ needs.build.outputs.bundle_digest }}
+      bundle_attempt: ${{ needs.build.outputs.bundle_attempt }}
       environment_digest: ${{ needs.build.outputs.environment_digest }}
       runtime_image_digest: ${{ needs.build.outputs.runtime_image_digest }}
       base_image_digest: ${{ needs.build.outputs.base_image_digest }}
