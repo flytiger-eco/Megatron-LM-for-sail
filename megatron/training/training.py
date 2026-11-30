@@ -3498,10 +3498,7 @@ def training_log(
 ):
     """Log training information such as losses, timing, ...."""
     callback_manager = normalize_callbacks(callback_manager)
-    args = get_args()
     train_state = get_train_state()
-    # Temporary args/config duplication during the training-loop refactor:
-    # migrated settings use config; remaining settings still use legacy args.
     cfg = get_run_config()
     sequence_length = cfg.model.transformer.max_seq_length_per_sample
     timers = get_timers()
@@ -3670,11 +3667,16 @@ def training_log(
     if cfg.model.transformer.num_moe_experts is not None:
         moe_loss_scale = 1 / (num_microbatches or get_num_microbatches())
         track_names = []
-        if "aux_loss" in cfg.model.transformer.moe_router_load_balancing_type:
+        # A single load-balancing type is stored as a plain string; a substring test would
+        # then match "aux_loss" inside "seq_aux_loss" and "global_aux_loss".
+        load_balancing_types = cfg.model.transformer.moe_router_load_balancing_type
+        if isinstance(load_balancing_types, str):
+            load_balancing_types = [load_balancing_types]
+        if "aux_loss" in load_balancing_types:
             track_names.append("load_balancing_loss")
-        if "seq_aux_loss" in cfg.model.transformer.moe_router_load_balancing_type:
+        if "seq_aux_loss" in load_balancing_types:
             track_names.append("seq_load_balancing_loss")
-        if "global_aux_loss" in cfg.model.transformer.moe_router_load_balancing_type:
+        if "global_aux_loss" in load_balancing_types:
             track_names.append("global_load_balancing_loss")
         if cfg.model.transformer.moe_z_loss_coeff is not None:
             track_names.append("z_loss")
