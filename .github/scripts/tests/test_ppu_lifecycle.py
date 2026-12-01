@@ -79,6 +79,26 @@ def test_ready_events_acquire_current_pending(github, action):
 
 
 @pytest.mark.parametrize(
+    "status,conclusion,expected",
+    [
+        ("queued", None, True),
+        ("in_progress", None, True),
+        ("queued", "cancelled", False),
+        ("completed", "success", False),
+        ("completed", "cancelled", False),
+        ("waiting", None, False),
+    ],
+)
+def test_matrix_run_status_preserves_current_job_ownership(github, status, conclusion, expected):
+    result = pending(github)
+    github.run.update(status=status, conclusion=conclusion)
+    assert auth.execution_guard(result, github) is expected
+    assert auth.publish_status(result, "success", "Finished", github) == (
+        "published" if expected else "stale"
+    )
+
+
+@pytest.mark.parametrize(
     "decision,state",
     [
         ("draft", "pending"),
@@ -256,8 +276,10 @@ def test_terminal_updates_are_idempotent_and_cannot_reopen_pending(github, state
     "mutation",
     ["no_status", "wrong_base", "new_attempt", "run_attempt", "foreign", "merge", "parents"],
 )
-def test_success_requires_matching_pending_and_merge(github, mutation):
+@pytest.mark.parametrize("run_status", ["in_progress", "queued"])
+def test_success_requires_matching_pending_and_merge(github, mutation, run_status):
     result = pending(github)
+    github.run["status"] = run_status
     if mutation == "no_status":
         github.statuses = []
     elif mutation == "wrong_base":
