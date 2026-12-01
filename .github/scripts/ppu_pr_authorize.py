@@ -468,7 +468,8 @@ def valid_lifecycle(pr: dict, decision: str) -> bool:
 
 def run_is_current(authorization: dict, api, cancelled: bool = False) -> bool:
     run = api(f"actions/runs/{authorization['run_id']}")
-    active = run["status"] == "in_progress" and run.get("conclusion") is None
+    # GitHub can report queued while a matrix job is already executing.
+    active = run["status"] in ("queued", "in_progress") and run.get("conclusion") is None
     cancelled_run = run["status"] == "completed" and run.get("conclusion") == "cancelled"
     return run["run_attempt"] == authorization.get("run_attempt", 1) and (
         active or cancelled and cancelled_run
