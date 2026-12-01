@@ -221,7 +221,10 @@ def test_pr_number_only_dispatch_resolves_and_authorizes_the_current_snapshot(gi
 
 
 @pytest.mark.parametrize("change", [None, "head", "base", "scope", "newer_run", "permission"])
-def test_failed_job_retry_reuses_only_a_current_authorization(github, monkeypatch, change):
+@pytest.mark.parametrize("run_status", ["in_progress", "queued"])
+def test_failed_job_retry_reuses_only_a_current_authorization(
+    github, monkeypatch, change, run_status
+):
     original = pending(github)
     assert auth.publish_status(original, "failure", "Build failed", github) == "published"
     saved = copy.deepcopy(original)
@@ -237,6 +240,7 @@ def test_failed_job_retry_reuses_only_a_current_authorization(github, monkeypatc
     elif change == "permission":
         github.permission = "read"
     github.run["run_attempt"] = 2
+    github.run["status"] = run_status
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "maintainer")
     if change == "permission":
