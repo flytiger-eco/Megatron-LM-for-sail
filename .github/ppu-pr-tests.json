@@ -12,7 +12,7 @@
     {
       "id": "dev-pr-01",
       "name": "data-tp-ddp",
-      "minutes": 5,
+      "minutes": 7,
       "coverage": "Data, RNG restoration, TP8 forward/backward, parallel cross-entropy, DDP gradient synchronization",
       "selectors": [
         "tests/unit_tests/data/test_gpt_dataset.py",
@@ -38,7 +38,7 @@
     {
       "id": "dev-pr-03",
       "name": "transformer-moe",
-      "minutes": 8,
+      "minutes": 6,
       "coverage": "GPT outputs, chunked MLP, EP/TP all-to-all, capacity/padding, FP16/BF16/FP8 recomputation",
       "selectors": [
         "tests/unit_tests/models/test_gpt_model.py::TestGPTModel::test_post_process_forward",
