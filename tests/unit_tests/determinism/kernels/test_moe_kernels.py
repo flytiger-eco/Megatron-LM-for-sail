@@ -2182,7 +2182,10 @@ class TestMoEModules:
         tuned = []
         if config.moe_deepep_autotune:
             from megatron.core.transformer.moe import deepep_autotune
+            from megatron.core.tuning import policy
 
+            # Let this case opt into tuning despite the kernel suite's global pinning.
+            monkeypatch.setattr(policy, "_deterministic_override", None)
             tune = deepep_autotune._tune
 
             def record(*args, **kwargs):
