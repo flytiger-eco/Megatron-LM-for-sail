@@ -262,6 +262,24 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Elementwise; weighted variants reduce the per-token weight grad over ffn (Inductor tree reduction).",
     ),
     KernelEntry(
+        name="sail_swiglu_cuda_c",
+        sources=(
+            "megatron/core/ops/activation/kernels/swiglu.cpp",
+            "megatron/core/ops/activation/kernels/swiglu.cu",
+            "megatron/core/ops/activation/swiglu_cudac.py",
+        ),
+        tests=(K + "test_fused_activations.py",),
+        kind="cuda-ext",
+        notes="890P dense and weighted forward/backward replay, native strict-mode fallback.",
+    ),
+    KernelEntry(
+        name="fla_vocab_parallel_cross_entropy",
+        sources=("megatron/core/ops/loss/fla_cross_entropy.py",),
+        tests=(K + "test_fused_activations.py",),
+        kind="external-lib",
+        notes="FLA Triton CE forward/backward replay and native cross-entropy reference.",
+    ),
+    KernelEntry(
         name="fused_bias_geglu",
         sources=("megatron/core/fusions/fused_bias_geglu.py",),
         tests=(K + "test_fused_activations.py", R + 'test_activation_replay.py'),

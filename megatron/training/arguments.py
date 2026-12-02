@@ -1927,6 +1927,9 @@ def validate_args(args, defaults={}):
     if args.deterministic_mode:
         from megatron.training.determinism import apply_determinism_to_args
 
+        if args.cross_entropy_loss_fusion and args.cross_entropy_fusion_impl == 'fla':
+            warn_rank_0('FLA cross entropy fusion is disabled in deterministic mode.')
+            args.cross_entropy_loss_fusion = False
         apply_determinism_to_args(args)
 
     # Update the printed args to reflect that `apply_query_key_layer_scaling` also controls `attention_softmax_in_fp32`
