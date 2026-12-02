@@ -24,8 +24,8 @@ proxy-artifact-base = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_in
 [ci]
 # Existing PPU CI tools missing from the selected community extras/groups.
 requirements = ["aiobotocore", "boto3", "google-api-python-client>=2", "pyzmq", "scikit-learn", "pytest-timeout", "google-crc32c", "wheel", "pybind11"]
-# 1.4.0 fixes the FileLock <4 metadata cap; retain upstream's allowed <2 range.
-constraints = ["multi-storage-client>=1.4.0"]
+# Ordinary package versions follow the target revision, including older dev branches.
+constraints = []
 
 [tools]
 requirements = ["uv==0.13.12", "tomlkit==0.13.3", "pip"]
