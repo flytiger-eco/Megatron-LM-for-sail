@@ -49,7 +49,9 @@ VALID_EVENTS: frozenset[str] = frozenset(
     {
         "on_setup_start",
         "on_data_init_start",
+        "on_pytorch_profiler_setup",
         "on_train_start",
+        "on_train_iteration_boundary",
         "on_train_step_start",
         "on_train_step_end",
         "on_log",
@@ -92,6 +94,8 @@ class CallbackContext:
         throughput: TFLOP/s per GPU over the log interval, or None when not logged. In on_log.
         durable_iteration: Iteration of the durable checkpoint. In on_checkpoint_saved.
         checkpointing_context: The loop's checkpointing context. From on_setup_start onwards.
+        pytorch_profiler_trace_handler: Default trace handler, replaceable in
+            on_pytorch_profiler_setup.
     """
 
     model: list[MegatronModule] | None
@@ -114,6 +118,7 @@ class CallbackContext:
     throughput: float | None = None
     durable_iteration: int | None = None
     checkpointing_context: dict | None = None
+    pytorch_profiler_trace_handler: Callable[[torch.profiler.profile], None] | None = None
 
 
 class Callback:
@@ -149,8 +154,20 @@ class Callback:
         """
         pass
 
+    def on_pytorch_profiler_setup(self, context: CallbackContext) -> None:
+        """Called before the PyTorch profiler starts, only on profiled ranks."""
+        pass
+
     def on_train_start(self, context: CallbackContext) -> None:
         """Called after model.train(), before training loop begins."""
+        pass
+
+    def on_train_iteration_boundary(self, context: CallbackContext) -> None:
+        """Called at the top of each iteration and once after the loop, before teardown.
+
+        Skipped iterations have a boundary too. The final notification uses the current
+        iteration even when an early exit prevents the counter from advancing.
+        """
         pass
 
     def on_train_step_start(self, context: CallbackContext) -> None:

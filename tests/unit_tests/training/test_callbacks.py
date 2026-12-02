@@ -533,7 +533,9 @@ class TestValidEvents:
         expected = {
             "on_setup_start",
             "on_data_init_start",
+            "on_pytorch_profiler_setup",
             "on_train_start",
+            "on_train_iteration_boundary",
             "on_train_step_start",
             "on_train_step_end",
             "on_log",
