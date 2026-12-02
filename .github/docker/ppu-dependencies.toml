@@ -33,17 +33,4 @@ extras = ["dev", "training", "te", "ssm"]
 groups = ["test", "testmon", "build", "ppu", "ppu-ci-support"]
 # Bootstrap the proxy-capable uv binary from a mirror of the official PyPI wheel.
 # The runtime uv package is subsequently installed from the adapted lock.
-uv-wheel = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/packages/packages/a7/96/b45e5b4fe983d24d331b0466184ac7047d2498e666731606322408f5cf09/uv-0.13.12-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
-uv-sha256 = "b474962e22ab0a1ee00921698763df427e944c166e27b0699c7f87db4dc80f7a"
-
-[sources]
-# Revisions remain owned by the target pyproject.toml and resolved by uv.
-git = ["https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git", "https://github.com/NVIDIA-NeMo/Run.git", "https://github.com/NVIDIA-NeMo/Lens.git"]
-
-[[metadata-exceptions]]
-package = "torchx"
-version = "0.7.0"
-dependency = "urllib3"
-specifier = ">=1.21.1,<1.27"
-# Apply only while the target explicitly carries this upstream override.
-upstream-override = "urllib3>=2.6.3"
+uv-bootstrap = "uv @ https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/packages/packages/a7/96/b45e5b4fe983d24d331b0466184ac7047d2498e666731606322408f5cf09/uv-0.13.12-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl#sha256=b474962e22ab0a1ee00921698763df427e944c166e27b0699c7f87db4dc80f7a"

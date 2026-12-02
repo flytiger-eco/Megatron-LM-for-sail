@@ -49,12 +49,6 @@ def runtime_export(root, *, control=CONTROL, target=TARGET):
         'packaging-install.json',
         'build-tools-install.json',
         'source-package-install.json',
-        'ppu-dependencies/uv.lock',
-        'ppu-dependencies/pyproject.toml',
-        'ppu-dependencies/profile.toml',
-        'ppu-dependencies/upstream.toml',
-        'ppu-dependencies/installed.json',
-        'ppu-dependencies/check.py',
         'functional-tools/yq',
         'functional-tools/envsubst',
     ):
@@ -150,7 +144,6 @@ def test_cache_is_dependency_based_but_build_inputs_bind_full_identities(build_i
         args.source_root / 'pyproject.toml',
         args.source_root / 'uv.lock',
         args.control_root / '.github/docker/ppu-dependencies.toml',
-        args.control_root / '.github/docker/ppu_dependencies.py',
         args.control_root / '.github/docker/Dockerfile.ppu-ci',
     ):
         path.write_text(path.read_text() + '\n# changed\n')

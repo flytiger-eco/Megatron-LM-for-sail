@@ -46,9 +46,9 @@ def tool_environment(tmp_path, monkeypatch):
         ],
     }
     (bundle / "functional-package-install.json").write_text(json.dumps(installation))
-    (bundle / "ppu-dependencies").mkdir()
-    (bundle / "ppu-dependencies/installed.json").write_text(json.dumps(RESOLVED))
-    (bundle / "ppu-dependencies/uv.lock").write_text('package = []\n')
+    (bundle / "installed-packages.json").write_text(
+        json.dumps([{"name": name, "version": version} for name, version in RESOLVED.items()])
+    )
     envsubst = tmp_path / "envsubst"
     envsubst.write_text("Mock GNU gettext")
     content = b"Attested mock yq"
@@ -96,9 +96,7 @@ def tool_environment(tmp_path, monkeypatch):
         lambda args: str(site) if args[0] == sys.executable else versions[args[0]],
     )
     monkeypatch.setattr(
-        environment.importlib.metadata,
-        "version",
-        lambda name: RESOLVED.get(name, "fixture"),
+        environment.importlib.metadata, "version", lambda name: RESOLVED.get(name, "fixture")
     )
     training_modules = {
         name: SimpleNamespace(

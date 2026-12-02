@@ -10,7 +10,6 @@ import os
 import platform
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 NAMESPACE_PTH = "00-ppu-functional-google-namespace.pth"
@@ -85,7 +84,10 @@ def check_training_dependencies(bundle: Path) -> dict:
     ImportError is not enough to pass.
     """
     packages = {}
-    resolved = json.loads((bundle / "ppu-dependencies/installed.json").read_text())
+    resolved = {
+        item["name"].lower().replace("_", "-"): item["version"]
+        for item in json.loads((bundle / "installed-packages.json").read_text())
+    }
     for name in TRAINING_PACKAGES:
         expected = resolved[name]
         installed = importlib.metadata.version(name)
@@ -114,21 +116,16 @@ def check_training_dependencies(bundle: Path) -> dict:
     installation = json.loads((bundle / "functional-package-install.json").read_text())
     if installation.get("version") != "1" or not isinstance(installation.get("install"), list):
         raise ValueError("Invalid functional package installation report")
-    # Native pip receipts are actual downloads. uv sources describe the resolved lock,
-    # and are deliberately not presented as download receipts.
+    # This pip report covers native packages only; other packages are installed by uv.
     sources = {
         item["metadata"]["name"].lower().replace("_", "-"): item["download_info"]
         for item in installation["install"]
         if item["metadata"]["name"].lower().replace("_", "-") in TRAINING_PACKAGES
     }
-    lock = tomllib.loads((bundle / "ppu-dependencies/uv.lock").read_text())
     return {
         "packages": packages,
         "imports": imports,
         "native_download_sources": sources,
-        "resolved_sources": {
-            p["name"]: p["source"] for p in lock["package"] if p["name"] in packages
-        },
         "emerging_optimizers_enabled": True,
         "apex_layer_norm": layer_norm,
     }

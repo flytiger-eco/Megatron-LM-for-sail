@@ -477,7 +477,7 @@ def test_runtime_shell_wrapper_archives_and_preserves_failure(
 import os, signal, sys, time
 from pathlib import Path
 args = sys.argv[1:]
-if args == ["-I", "/opt/ppu-ci-venv/ppu-dependencies/check.py", "check"]:
+if args[0] == "-m":
     raise SystemExit(0)
 if args[1].endswith("ppu_functional_environment.py"):
     output = Path(args[args.index("--output") + 1])

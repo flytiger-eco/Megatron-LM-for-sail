@@ -27,7 +27,6 @@ DOCKER_FILES = (
     'Dockerfile.ppu-ci',
     'Dockerfile.ppu-ci.dockerignore',
     'export_environment.py',
-    'ppu_dependencies.py',
     'ppu-dependencies.toml',
 )
 
@@ -151,12 +150,6 @@ def verify_export(directory, trusted_digest, control_sha, target_sha, *, subset=
         'packaging-install.json',
         'build-tools-install.json',
         'source-package-install.json',
-        'ppu-dependencies/uv.lock',
-        'ppu-dependencies/pyproject.toml',
-        'ppu-dependencies/profile.toml',
-        'ppu-dependencies/upstream.toml',
-        'ppu-dependencies/installed.json',
-        'ppu-dependencies/check.py',
         'functional-tools/yq',
         'functional-tools/envsubst',
     )
@@ -678,7 +671,7 @@ def execution_checks(source):
         }
     )
     checks = [
-        ['/opt/ppu-ci-venv/bin/python', '-I', '/opt/ppu-ci-venv/ppu-dependencies/check.py', 'check'],
+        ['/opt/ppu-ci-venv/bin/python', '-I', '-m', 'ppu_environment', 'check'],
         [
             '/opt/ppu-ci-venv/bin/python',
             '-I',
