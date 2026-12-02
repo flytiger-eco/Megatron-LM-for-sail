@@ -26,10 +26,15 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from megatron.core.extensions.transformer_engine import TENorm
-from megatron.core.models.common.vision_module.vision_module import VisionModule
+from megatron.core.models.common.vision_module.vision_module import (
+    VisionModule,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
+from megatron.core.tensor_parallel.layers import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+)
+from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -317,8 +322,9 @@ class Qwen35VLVisionEncoder(VisionModule):
 
         # --- Transformer blocks ---
         if transformer_layer_spec is None:
-            from examples.multimodal_dev.models.qwen35_vl.specs import get_qwen35_vl_vision_spec
-
+            from examples.multimodal_dev.models.qwen35_vl.specs import (
+                get_qwen35_vl_vision_spec,
+            )
             transformer_layer_spec = get_qwen35_vl_vision_spec()
 
         self.decoder = TransformerBlock(
@@ -363,8 +369,8 @@ class Qwen35VLVisionEncoder(VisionModule):
         n = self.num_grid_per_side
         interpolation_device = self._position_interpolation_device()
 
-        idx_list: List[List[Tensor]] = [[] for _ in range(4)]
-        weight_list: List[List[Tensor]] = [[] for _ in range(4)]
+        idx_list: List[List[int]] = [[] for _ in range(4)]
+        weight_list: List[List[float]] = [[] for _ in range(4)]
 
         for t, h, w in grid_thw_list:
             t, h, w = int(t), int(h), int(w)
@@ -396,16 +402,16 @@ class Qwen35VLVisionEncoder(VisionModule):
             ]
 
             for i in range(4):
-                idx_list[i].append(indices[i])
-                weight_list[i].append(weights[i])
+                idx_list[i].extend(indices[i].tolist())
+                weight_list[i].extend(weights[i].tolist())
 
-        # Keep interpolation metadata on the device. Converting every patch
-        # index and weight to Python lists serializes the full image grid on CPU.
-        idx_tensor = torch.stack([torch.cat(parts) for parts in idx_list]).to(
-            device=device, dtype=torch.long
+        idx_tensor = torch.tensor(
+            idx_list, dtype=torch.long, device=device,
         )
-        weight_tensor = torch.stack([torch.cat(parts) for parts in weight_list]).to(
-            device=device, dtype=self.pos_embed.weight.dtype
+        weight_tensor = torch.tensor(
+            weight_list,
+            dtype=self.pos_embed.weight.dtype,
+            device=device,
         )
         pos_embeds = (
             self.pos_embed(idx_tensor).to(device)
@@ -436,10 +442,6 @@ class Qwen35VLVisionEncoder(VisionModule):
             result.append(pe)
 
         return torch.cat(result)
-
-    def _position_interpolation_device(self):
-        """Use PyTorch's default device for position interpolation coordinates."""
-        return None
 
     # ---------------------------------------------------------------
     # 2D Vision RoPE
@@ -611,3 +613,7 @@ class Qwen35VLVisionEncoder(VisionModule):
             rotary_pos_emb=rotary_pos_emb,
             packed_seq_params=self._build_packed_seq_params(grid_thw),
         ).squeeze(1)
+
+    def _position_interpolation_device(self):
+        """Use PyTorch's default device for position interpolation coordinates."""
+        return None
