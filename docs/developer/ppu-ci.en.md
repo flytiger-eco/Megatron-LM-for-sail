@@ -48,14 +48,15 @@ the pinned target SHA.
 
 ## Retrying and manually testing a PR
 
-PPU Build, UT, and FT use `timeout_scope: execution`: queueing has no action-level
-deadline, and the execution budget starts when the first worker is scheduled,
-including image startup and initialization.
-Manual cancellation still cleans up resources. The six Quick UT groups receive
-10, 8, 16, 8, 14, and 14 minutes (70 total), with a 120-minute execution budget.
-Self-hosted job timeouts use GitHub's five-day platform maximum. Platform limits
-and credential expiry still apply; indefinite waiting with successful post-processing
-cannot be guaranteed.
+PPU Build, UT, and FT receive a 1410-minute (23.5-hour) cluster-task budget,
+including resource queueing, startup, and execution. The outer self-hosted job
+allows 1440 minutes (24 hours), leaving room for preparation and finalization.
+The shared action still counts queueing against its overall deadline; these larger
+budgets mitigate queue timeouts without requiring a new action interface.
+Each of the six Quick UT groups receives 60 minutes (360 total). Full UT and FT
+retain their existing per-case execution budgets. CPU image and cache builds allow
+360 minutes, the GitHub-hosted runner limit. GitHub job tokens expire after at most
+24 hours, so jobs are not extended to five days. Manual cancellation still cleans up resources.
 
 For transient infrastructure failures, use GitHub's **Re-run failed jobs** to reuse successful builds.
 **Re-run all jobs** revalidates the PR and plans against the current target branch and scope labels.

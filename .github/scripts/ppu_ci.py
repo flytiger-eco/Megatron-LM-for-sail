@@ -255,8 +255,8 @@ def unit_cases(config: dict) -> dict:
                 "environment": environment,
                 "cards": cards,
                 "minutes": minutes,
-                "action_minutes": minutes + 15,
-                "job_minutes": 7200,
+                "action_minutes": 1410,
+                "job_minutes": 1440,
                 "repeat": config["repeat"],
                 "args": [target] + [f"--ignore={path}" for path in sorted(files & ignored)],
                 "files": sorted(files - ignored),
@@ -345,7 +345,7 @@ def quick_cases(config: dict) -> dict:
                 )
             if any(old != selector and selector_matches(old, selector) for old in excluded):
                 raise ValueError(f"Overlapping exclusion selectors: {selector}")
-        minutes = positive(group["minutes"], "quick group timeout", 70)
+        minutes = positive(group["minutes"], "quick group timeout", 360)
         cases[case_id] = {
             "id": case_id,
             "bucket": group["name"],
@@ -359,8 +359,8 @@ def quick_cases(config: dict) -> dict:
             "files": sorted(files),
             "strict_selection": True,
         }
-    if sum(case["minutes"] for case in cases.values()) > 70:
-        raise ValueError("The total quick test budget must not exceed 70 minutes")
+    if sum(case["minutes"] for case in cases.values()) > 360:
+        raise ValueError("The total quick test budget must not exceed 360 minutes")
     return cases
 
 
@@ -422,8 +422,8 @@ def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
                 "environment": "dev",
                 "bucket": "PR representative suite",
                 "cards": 8,
-                "action_minutes": 120,
-                "job_minutes": 7200,
+                "action_minutes": 1410,
+                "job_minutes": 1440,
             }
         ]
     else:

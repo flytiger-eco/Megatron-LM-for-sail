@@ -187,13 +187,13 @@ def test_quick_selection_and_single_job(tmp_path, monkeypatch):
     assert manifest["identity"] == IDENTITY
     assert list(manifest["unit"]) == [f"dev-pr-{i:02d}" for i in range(1, 7)]
     cases = list(manifest["unit"].values())
-    assert sum(c["minutes"] for c in cases) == 70
+    assert sum(c["minutes"] for c in cases) == 360
     assert sum(len(c["args"]) for c in cases) == 28
     assert len({path for c in cases for path in c["files"]}) == 22
     assert all(c["cards"] == 8 and c["repeat"] == 1 and c["environment"] == "dev" for c in cases)
     rows = json.loads(output["unit_matrix"])["include"]
     assert len(rows) == 1 and rows[0]["id"] == "quick"
-    assert rows[0]["action_minutes"] == 120 and rows[0]["job_minutes"] == 7200
+    assert rows[0]["action_minutes"] == 1410 and rows[0]["job_minutes"] == 1440
     assert set(cases[-1]["excluded"]) == {EXCLUDED_UT}
     assert all(not case["excluded"] for case in cases[:-1])
     for case in cases:
