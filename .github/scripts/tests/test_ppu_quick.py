@@ -193,7 +193,7 @@ def test_quick_selection_and_single_job(tmp_path, monkeypatch):
     assert all(c["cards"] == 8 and c["repeat"] == 1 and c["environment"] == "dev" for c in cases)
     rows = json.loads(output["unit_matrix"])["include"]
     assert len(rows) == 1 and rows[0]["id"] == "quick"
-    assert rows[0]["action_minutes"] == 1410 and rows[0]["job_minutes"] == 1440
+    assert rows[0]["action_minutes"] == 7140 and rows[0]["job_minutes"] == 7200
     assert set(cases[-1]["excluded"]) == {EXCLUDED_UT}
     assert all(not case["excluded"] for case in cases[:-1])
     for case in cases:

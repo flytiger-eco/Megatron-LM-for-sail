@@ -483,8 +483,8 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         "launcher_internal_max_restarts": 3 if launcher == "ft_launcher" else 0,
         "tokenizer_dependencies": tokenizer_dependencies(root, model_config, entries[0]),
         "budget_seconds": seconds,
-        "action_minutes": 1410,
-        "job_minutes": 1440,
+        "action_minutes": 7140,
+        "job_minutes": 7200,
         "max_attempts": 3,
         "assets": input_assets(model_config),
     }

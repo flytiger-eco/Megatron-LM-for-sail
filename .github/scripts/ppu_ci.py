@@ -255,8 +255,8 @@ def unit_cases(config: dict) -> dict:
                 "environment": environment,
                 "cards": cards,
                 "minutes": minutes,
-                "action_minutes": 1410,
-                "job_minutes": 1440,
+                "action_minutes": 7140,
+                "job_minutes": 7200,
                 "repeat": config["repeat"],
                 "args": [target] + [f"--ignore={path}" for path in sorted(files & ignored)],
                 "files": sorted(files - ignored),
@@ -422,8 +422,8 @@ def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
                 "environment": "dev",
                 "bucket": "PR representative suite",
                 "cards": 8,
-                "action_minutes": 1410,
-                "job_minutes": 1440,
+                "action_minutes": 7140,
+                "job_minutes": 7200,
             }
         ]
     else:

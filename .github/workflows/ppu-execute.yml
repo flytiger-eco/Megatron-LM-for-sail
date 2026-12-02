@@ -332,7 +332,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    timeout-minutes: 1440
+    timeout-minutes: 7200
     permissions:
       contents: read
       pull-requests: read
@@ -398,7 +398,7 @@ jobs:
           host_volumes: ${{ secrets.PPU_HOST_VOLUMES }}
           source_dir: /opt/megatron-lm
           artifact_paths: .ppu-ci
-          timeout_minutes: 1410
+          timeout_minutes: 7140
           cleanup_policy: always
           dmesg_policy: on_failure
           container_options: |
