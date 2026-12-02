@@ -85,8 +85,16 @@ combined UT/FT 共用已暂存的 bundle。
 
 Bundle 将源码和编译产物还原到 `/opt/ppu-ci-source`，将 Python 环境还原到
 `/opt/ppu-ci-venv`，与 cluster-task 工作区 `/opt/megatron-lm` 分开。
-依赖来自被测 `pyproject.toml` 的 project/test/training 配置及 SAIL 原生包约束，
-当前不直接消费 NVIDIA `uv.lock`。依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
+依赖由 uv 读取被测提交的 `pyproject.toml` 和 `uv.lock`，叠加
+`.github/docker/ppu-dependencies.toml` 中的 PPU 固定版本、ABI 约束、CI 工具及来源配置，
+生成适配后的锁文件并精确安装。普通依赖（包括 Git 来源的 emerging-optimizers）沿用社区声明，
+不另写版本提取规则。PyPI 包通过 Flytiger 下载代理获取，仍由 uv 校验锁文件中的哈希。
+依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
+
+Bundle 保留适配项目、锁文件、上游声明和实际安装清单。构建后和测试前均校验同一环境，
+依赖缓存指纹也包含上游锁文件与 PPU 适配配置。额外包、版本偏差或新的依赖冲突会失败。
+唯一明确保留的声明冲突是 TorchX 0.7.0 的 `urllib3<1.27`：只有被测源码仍显式覆盖
+`urllib3>=2.6.3`，且实际版本满足覆盖时才接受，并在日志中列出。此例外不代表其他 TorchX 后端已验证。
 准备阶段检查依赖和 UT tokenizer 缓存；各 UT bucket 验证共享运行环境、数据交付及设备可见性后运行。
 
 CPU 控制环境由 `Dockerfile.ppu-control` 构建，经 Docker 官方 build-push action 发布；

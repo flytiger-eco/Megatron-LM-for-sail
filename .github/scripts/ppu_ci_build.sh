@@ -24,7 +24,7 @@ export PATH="/opt/ppu-ci-venv/bin:$PATH"
 export VIRTUAL_ENV=/opt/ppu-ci-venv UV_PROJECT_ENVIRONMENT=/opt/ppu-ci-venv
 export PYTHONNOUSERSITE=1 UV_NO_SYNC=1 UV_PYTHON_DOWNLOADS=never
 export TORCH_CPP_LOG_LEVEL=ERROR
-python -m pip check
+python -I /opt/ppu-ci-venv/ppu-dependencies/check.py check
 python -I - <<'PY'
 import importlib
 import importlib.metadata as md

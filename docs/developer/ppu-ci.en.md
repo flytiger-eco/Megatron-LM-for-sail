@@ -100,10 +100,22 @@ their planned device topology. Combined UT/FT runs share the same staged bundle.
 
 The bundle restores source and compiled artifacts to `/opt/ppu-ci-source` and the
 Python environment to `/opt/ppu-ci-venv`, separate from the cluster-task workspace
-at `/opt/megatron-lm`. Dependencies come from the tested `pyproject.toml` project,
-test, and training configuration plus SAIL native-package constraints; the build
-does not directly consume NVIDIA's `uv.lock`. Dependency installation and source
-compilation happen on CPU during the build, not inside device workers.
+at `/opt/megatron-lm`. uv reads the tested revision's `pyproject.toml` and `uv.lock`,
+then applies PPU pins, ABI constraints, CI tools, and source settings from
+`.github/docker/ppu-dependencies.toml`. It resolves an adapted lock and installs
+that environment exactly. Ordinary dependencies, including Git-sourced
+emerging-optimizers, follow upstream declarations without a separate version parser.
+PyPI artifacts use the Flytiger download proxy while retaining uv's locked hash checks.
+Dependency installation and source compilation happen on CPU during the build,
+not inside device workers.
+
+The bundle retains the adapted project, lock, upstream declarations, and installed
+inventory. Post-build and pre-test checks validate the same environment; cache
+fingerprints include the upstream lock and PPU profile. Extra packages, version
+drift, and new dependency conflicts fail validation. One documented metadata
+exception remains: TorchX 0.7.0 declares `urllib3<1.27`. It is accepted and logged
+only while the tested source explicitly overrides `urllib3>=2.6.3` and the installed
+version satisfies that override. This exception does not validate every TorchX backend.
 Preparation checks dependencies and the UT tokenizer cache; each UT bucket checks
 the shared runtime, data delivery, and device visibility before execution.
 
