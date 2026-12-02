@@ -23,7 +23,12 @@ TOOL_BIN = Path('/usr/local/bin')
 ARCHIVE = 'environment.tar.gz'
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
-DOCKER_FILES = ('Dockerfile.ppu-ci', 'Dockerfile.ppu-ci.dockerignore', 'export_environment.py')
+DOCKER_FILES = (
+    'Dockerfile.ppu-ci',
+    'Dockerfile.ppu-ci.dockerignore',
+    'export_environment.py',
+    'ppu-dependencies.toml',
+)
 
 
 class ValidationError(ValueError):
@@ -317,7 +322,8 @@ def build_identity(args):
         inputs[name] = digest(path)
     source = no_links(args.source_root)
     checked_git(source, args.target_sha)
-    inputs['pyproject.toml'] = digest(no_links(source / 'pyproject.toml'))
+    for name in ('pyproject.toml', 'uv.lock'):
+        inputs[name] = digest(no_links(source / name))
     # Only inputs consumed by the dependency stage belong in its cache key.
     # Source/control SHAs and orchestration helpers still bind the final export.
     dependency_key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -429,8 +435,9 @@ def build(args):
             inputs[name] = digest(source)
         source = no_links(args.source_root)
         checked_git(source, args.target_sha)
-        shutil.copyfile(source / 'pyproject.toml', context / 'pyproject.toml')
-        inputs['pyproject.toml'] = digest(context / 'pyproject.toml')
+        for name in ('pyproject.toml', 'uv.lock'):
+            shutil.copyfile(source / name, context / name)
+            inputs[name] = digest(context / name)
         if not cache_only:
             (context / 'source').mkdir()
             names = command(
@@ -664,7 +671,7 @@ def execution_checks(source):
         }
     )
     checks = [
-        ['/opt/ppu-ci-venv/bin/python', '-I', '-m', 'pip', 'check'],
+        ['/opt/ppu-ci-venv/bin/python', '-I', '-m', 'ppu_environment', 'check'],
         [
             '/opt/ppu-ci-venv/bin/python',
             '-I',

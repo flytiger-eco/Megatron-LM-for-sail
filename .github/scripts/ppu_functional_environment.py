@@ -16,16 +16,16 @@ NAMESPACE_PTH = "00-ppu-functional-google-namespace.pth"
 # Build a complete PEP 420 namespace first so inherited nspkg startup hooks cannot pin
 # google to the system directory.
 NAMESPACE_BOOTSTRAP = "import importlib; importlib.invalidate_caches(); import google\n"
-TRAINING_PACKAGES = {
-    "nvidia-resiliency-ext": "0.6.0",
-    "pla": "1.0.0+v0.1.0.ppu2.2.0",
-    "mamba-ssm": "2.3.1+v0.1.0.ppu2.2.0",
-    "causal-conv1d": "1.7.0+v0.1.0.ppu2.2.0",
-    "flash-linear-attention": "0.4.1+v0.1.0.ppu2.2.0",
-    "fla-core": "0.4.1+v0.1.0.ppu2.2.0",
-    "emerging-optimizers": "0.3.0",
-    "apex": "24.4.1+v0.1.0.ppu2.2.0",
-}
+TRAINING_PACKAGES = (
+    "nvidia-resiliency-ext",
+    "pla",
+    "mamba-ssm",
+    "causal-conv1d",
+    "flash-linear-attention",
+    "fla-core",
+    "emerging-optimizers",
+    "apex",
+)
 TRAINING_IMPORTS = {
     "nvidia_resiliency_ext": (),
     "pla": (),
@@ -84,7 +84,12 @@ def check_training_dependencies(bundle: Path) -> dict:
     ImportError is not enough to pass.
     """
     packages = {}
-    for name, expected in TRAINING_PACKAGES.items():
+    resolved = {
+        item["name"].lower().replace("_", "-"): item["version"]
+        for item in json.loads((bundle / "installed-packages.json").read_text())
+    }
+    for name in TRAINING_PACKAGES:
+        expected = resolved[name]
         installed = importlib.metadata.version(name)
         if installed != expected:
             raise ValueError(
@@ -111,8 +116,7 @@ def check_training_dependencies(bundle: Path) -> dict:
     installation = json.loads((bundle / "functional-package-install.json").read_text())
     if installation.get("version") != "1" or not isinstance(installation.get("install"), list):
         raise ValueError("Invalid functional package installation report")
-    # The raw pip report is sealed with the bundle; no entry only means it was already satisfied,
-    # never a fabricated download source.
+    # This pip report covers native packages only; other packages are installed by uv.
     sources = {
         item["metadata"]["name"].lower().replace("_", "-"): item["download_info"]
         for item in installation["install"]
@@ -121,8 +125,7 @@ def check_training_dependencies(bundle: Path) -> dict:
     return {
         "packages": packages,
         "imports": imports,
-        "download_sources": sources,
-        "satisfied_before_install": sorted(packages.keys() - sources.keys()),
+        "native_download_sources": sources,
         "emerging_optimizers_enabled": True,
         "apex_layer_norm": layer_norm,
     }

@@ -85,8 +85,11 @@ combined UT/FT 共用已暂存的 bundle。
 
 Bundle 将源码和编译产物还原到 `/opt/ppu-ci-source`，将 Python 环境还原到
 `/opt/ppu-ci-venv`，与 cluster-task 工作区 `/opt/megatron-lm` 分开。
-依赖来自被测 `pyproject.toml` 的 project/test/training 配置及 SAIL 原生包约束，
-当前不直接消费 NVIDIA `uv.lock`。依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
+依赖由 uv 读取被测提交的 `pyproject.toml` 和 `uv.lock`，叠加
+`.github/docker/ppu-dependencies.toml` 中的 PPU 固定版本、ABI 约束和 CI 工具后锁定并安装。
+普通依赖沿用社区声明；PyPI 包通过 Flytiger 下载代理获取，保留 uv 的锁文件哈希校验。
+依赖缓存包含上游锁文件和适配配置，测试前由 uv 检查安装版本与适配锁文件是否一致。
+依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
 准备阶段检查依赖和 UT tokenizer 缓存；各 UT bucket 验证共享运行环境、数据交付及设备可见性后运行。
 
 CPU 控制环境由 `Dockerfile.ppu-control` 构建，经 Docker 官方 build-push action 发布；

@@ -115,7 +115,8 @@ def build_inputs(tmp_path, monkeypatch):
         shutil.copyfile(ROOT / '.github/docker' / name, docker / name)
     for name in ('ppu_ci_container.py', 'ppu_functional_pytest.py'):
         shutil.copyfile(SCRIPTS / name, scripts / name)
-    shutil.copyfile(ROOT / 'pyproject.toml', source / 'pyproject.toml')
+    for name in ('pyproject.toml', 'uv.lock'):
+        shutil.copyfile(ROOT / name, source / name)
     monkeypatch.setattr(container, 'preflight', lambda root: None)
     monkeypatch.setattr(container, 'checked_git', lambda *args: None)
     tracked = ''.join(f'.github/scripts/{path.name}\0' for path in scripts.glob('*.py'))
@@ -141,6 +142,8 @@ def test_cache_is_dependency_based_but_build_inputs_bind_full_identities(build_i
     assert container.build_identity(args)[2] == first_key
     for path in (
         args.source_root / 'pyproject.toml',
+        args.source_root / 'uv.lock',
+        args.control_root / '.github/docker/ppu-dependencies.toml',
         args.control_root / '.github/docker/Dockerfile.ppu-ci',
     ):
         path.write_text(path.read_text() + '\n# changed\n')
