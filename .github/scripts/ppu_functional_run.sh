@@ -44,7 +44,7 @@ export VIRTUAL_ENV=/opt/ppu-ci-venv UV_PROJECT_ENVIRONMENT=/opt/ppu-ci-venv
 export PYTHONSAFEPATH=1 PYTHONPATH="$PPU_SOURCE_ROOT"
 export PYTHONNOUSERSITE=1 UV_NO_SYNC=1 UV_PYTHON_DOWNLOADS=never
 unset WORLD_SIZE RANK LOCAL_RANK
-python -m pip check
+python -m ppu_environment check
 make -q -C megatron/core/datasets
 python -I "$PPU_CONTROL_DIR/ppu_functional_environment.py" \
     --bundle "$PPU_ARTIFACT_DIR" --output "$setup_dir"

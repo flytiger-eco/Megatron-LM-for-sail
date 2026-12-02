@@ -9,7 +9,8 @@ ENV PIP_INDEX_URL=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/s
     PIP_NO_INPUT=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 \
     DEBIAN_FRONTEND=noninteractive TORCH_CPP_LOG_LEVEL=ERROR MAX_JOBS=16
 COPY docker/export_environment.py /build/export_environment.py
-COPY pyproject.toml /build/pyproject.toml
+COPY docker/ppu-dependencies.toml /build/
+COPY pyproject.toml uv.lock /build/
 RUN <<'PPU_DEPENDENCIES'
 set -euo pipefail
 apt-get update
@@ -18,57 +19,30 @@ python3 -m pip uninstall --yes megatron-core cloud-tpu-client protobuf
 python3 /build/export_environment.py isolate
 [[ -f /build/export_environment.py && -f /build/pyproject.toml ]]
 export VIRTUAL_ENV=/opt/ppu-ci-venv
-export PATH="$VIRTUAL_ENV/bin:$PATH"
+export PATH="/build/uv-bootstrap/bin:$VIRTUAL_ENV/bin:$PATH"
 cd /build
-python - <<'PY'
-import importlib.metadata as md
+# Bootstrap only the adapter and uv; all runtime/build dependencies are then synced by uv.
+python -m pip install --index-url "$PIP_INDEX_URL" --report /build/packaging-install.json \
+    'packaging>=24.2' 'tomlkit==0.13.3'
+python -m pip install --index-url "$PIP_INDEX_URL" --report /build/build-tools-install.json \
+    'setuptools>=80' wheel ninja
+python - <<'PY_NATIVE'
 import tomllib
 from pathlib import Path
-
-from packaging.requirements import Requirement
-
-native = [
-    'transformer-engine==2.16+v0.1.0.ppu2.2.0',
-    'flash-attn==2.8.2+v0.2.0.ppu2.2.0',
-    'mamba-ssm==2.3.1+v0.1.0.ppu2.2.0',
-    'causal-conv1d==1.7.0+v0.1.0.ppu2.2.0',
-    'pla==1.0.0+v0.1.0.ppu2.2.0',
-    'fla-core==0.4.1+v0.1.0.ppu2.2.0',
-    'flash-linear-attention==0.4.1+v0.1.0.ppu2.2.0',
-    'emerging-optimizers==0.3.0',
-    'apex==24.4.1+v0.1.0.ppu2.2.0',
-    'nvidia-resiliency-ext==0.6.0',
-]
-base = []
-for name in ('torch', 'torchvision', 'triton', 'scipy', 'scikit-learn'):
-    try:
-        base.append(f'{name}=={md.version(name)}')
-    except md.PackageNotFoundError:
-        if name in ('torch', 'triton'):
-            raise RuntimeError('Required vendor runtime is missing') from None
-Path('ppu-requirements.txt').write_text('\n'.join(native) + '\n')
-Path('constraints.txt').write_text('\n'.join(base + native + ['numpy==1.26.4', 'pyarrow==21.0.0']) + '\n')
-project = tomllib.loads(Path('pyproject.toml').read_text())
-requirements = (project['project']['dependencies'] + project['dependency-groups']['test']
-                + project['project']['optional-dependencies']['training'])
-for requirement in requirements:
-    if not isinstance(requirement, str) or '\n' in requirement or '\r' in requirement:
-        raise RuntimeError('Dependency requirements must be single-line package specifications')
-    if Requirement(requirement).url is not None:
-        raise RuntimeError('Direct dependency URLs bypass the fixed package index')
-Path('test-requirements.txt').write_text('\n'.join(requirements) + '\n')
-PY
-export PIP_CONSTRAINT=/build/constraints.txt
-python -m pip install --index-url "$PIP_INDEX_URL" --report /build/packaging-install.json --upgrade 'packaging>=24.2'
-python -m pip install --index-url "$PIP_INDEX_URL" --report /build/build-tools-install.json \
-    'setuptools>=80' wheel pybind11 ninja click pyyaml numpy
-python -m pip install --index-url "$PIP_INDEX_URL" --no-build-isolation \
-    --report /build/functional-package-install.json \
-    -r /build/test-requirements.txt -r /build/ppu-requirements.txt \
-    pytest-timeout click wrapt requests tensorstore scipy scikit-learn \
-    'pydantic<2.14' boto3 'multi-storage-client~=0.50' 'einops~=0.8' 'uv==0.13.0' \
-    'google-api-python-client>=2' pyzmq msgpack 'openai[aiohttp]' fastapi uvicorn datasets \
-    'nvidia-modelopt==0.45.0' 'tensorboard==2.20.0' 'google-crc32c==1.7.1' 'pyyaml==6.0.3'
+profile = tomllib.loads(Path('/build/ppu-dependencies.toml').read_text())
+Path('/build/uv-bootstrap.txt').write_text(profile['tools']['uv-bootstrap'] + '\n')
+Path('/build/ppu-requirements.txt').write_text(
+    '\n'.join(f'{name}=={version}' for name, version in profile['versions'].items()) + '\n'
+)
+PY_NATIVE
+python -m pip install --no-deps --target /build/uv-bootstrap -r /build/uv-bootstrap.txt
+# Read metadata from the actual PPU distributions; do not let pip resolve ordinary dependencies.
+python -m pip install --index-url "$PIP_INDEX_URL" --no-deps --no-build-isolation \
+    --report /build/functional-package-install.json -r /build/ppu-requirements.txt
+python /build/export_environment.py prepare
+python /build/export_environment.py install
+install -m 0644 /build/export_environment.py \
+    "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/ppu_environment.py"
 python -I - <<'PY'
 import hashlib
 import importlib.metadata as md
@@ -140,7 +114,7 @@ site = Path(sysconfig.get_path('purelib'))
     'import importlib; importlib.invalidate_caches(); import google\n'
 )
 PY
-python -m pip check
+python -m ppu_environment check
 python - <<'PY'
 import hashlib
 import urllib.request
@@ -177,7 +151,7 @@ RUN --network=none test "${#TARGET_SHA}" = 40 && test "${#CONTROL_SHA}" = 40 \
     && make -q -C megatron/core/datasets \
     && python -m pip install --no-index --no-deps --ignore-installed \
         --report /build/source-package-install.json /build/wheels/*.whl \
-    && python -m pip check \
+    && python -m ppu_environment check \
     && python /build/export_environment.py runtime \
     && mv /build/source /opt/ppu-ci-source \
     && tar -C /opt \

@@ -20,6 +20,10 @@ on:
       matrix:
         type: string
         required: true
+      bundle_attempt:
+        description: Attempt that produced the reusable NAS build and runtime bundle
+        type: string
+        required: true
       bundle_digest:
         type: string
         required: true
@@ -58,10 +62,14 @@ defaults:
     shell: bash
 jobs:
   test:
-    if: ${{ !inputs.manual_pr || github.run_attempt == 1 }}
     name: ${{ matrix.environment }} / ${{ matrix.bucket }}
     runs-on: k8s-runner-group-cpu-flytiger
     environment: ppu-ci
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+      packages: read
     container:
       image: ${{ inputs.control_image }}
       credentials:
@@ -82,6 +90,10 @@ jobs:
         with:
           name: ${{ inputs.artifact_prefix }}ppu-plan
           path: .ppu-ci
+      - name: Revalidate the PR before requesting PPU for this bucket
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I control/.github/scripts/ppu_pr_authorize.py guard
       - name: Validate trusted runtime directories
         env:
           PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
@@ -93,7 +105,7 @@ jobs:
           PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
         run: >-
           python3 -I control/.github/scripts/ppu_ci_container.py verify-image
-          --artifact "$PPU_CPU_RUN_ROOT/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/build"
+          --artifact "$PPU_CPU_RUN_ROOT/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ inputs.bundle_attempt }}/build"
           --digest '${{ inputs.environment_digest }}'
           --control-sha '${{ inputs.control_sha }}' --target-sha '${{ inputs.target_sha }}'
           --image-digest '${{ inputs.runtime_image_digest }}'
@@ -115,7 +127,7 @@ jobs:
           dmesg_policy: on_failure
           container_options: |
             shm_size: "64Gi"
-          extra_env: PPU_TARGET_SHA=${{ inputs.target_sha }},PPU_CONTROL_SHA=${{ inputs.control_sha }},PPU_SOURCE_ROOT=/opt/ppu-ci-source,PPU_CONTROL_DIR=/opt/megatron-lm/.ppu-ci/control,PPU_ARTIFACT_DIR=/opt/megatron-lm/.ppu-bundle,PPU_BUNDLE_DIR=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/build,PPU_RUNTIME_ARCHIVE=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/runtime/environment.tar.gz,PPU_BUNDLE_DIGEST=${{ inputs.bundle_digest }},PPU_ENVIRONMENT_DIGEST=${{ inputs.environment_digest }},PPU_IMAGE_DIGEST=${{ inputs.runtime_image_digest }},PPU_BASE_IMAGE_DIGEST=${{ inputs.base_image_digest }},PPU_RESULTS_DIR=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/unit/${{ matrix.id }}
+          extra_env: PPU_TARGET_SHA=${{ inputs.target_sha }},PPU_CONTROL_SHA=${{ inputs.control_sha }},PPU_SOURCE_ROOT=/opt/ppu-ci-source,PPU_CONTROL_DIR=/opt/megatron-lm/.ppu-ci/control,PPU_ARTIFACT_DIR=/opt/megatron-lm/.ppu-bundle,PPU_BUNDLE_DIR=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ inputs.bundle_attempt }}/build,PPU_RUNTIME_ARCHIVE=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ inputs.bundle_attempt }}/runtime/environment.tar.gz,PPU_BUNDLE_DIGEST=${{ inputs.bundle_digest }},PPU_ENVIRONMENT_DIGEST=${{ inputs.environment_digest }},PPU_IMAGE_DIGEST=${{ inputs.runtime_image_digest }},PPU_BASE_IMAGE_DIGEST=${{ inputs.base_image_digest }},PPU_RESULTS_DIR=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/unit/${{ matrix.id }}
           command: |
             set -euo pipefail
             cd /opt/megatron-lm
@@ -140,6 +152,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: ${{ always() && steps.public-test-100.outcome == 'success' }}
         with:
+          overwrite: true
           name: ${{ inputs.artifact_prefix }}ppu-ut-${{ matrix.id }}
           path: .ppu-public/test-100/
           include-hidden-files: true
@@ -190,6 +203,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() && steps.public-result-132.outcome == 'success' }}
         with:
+          overwrite: true
           name: ${{ inputs.artifact_prefix }}ppu-ut-summary
           path: .ppu-public/result-132/
           if-no-files-found: error

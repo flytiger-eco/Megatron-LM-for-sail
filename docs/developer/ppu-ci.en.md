@@ -46,6 +46,39 @@ cannot apply to a newer commit. SAIL retains `pull_request_target` without NVIDI
 copy-pr-bot or runners. Control code comes from a trusted branch; tested code uses
 the pinned target SHA.
 
+## Retrying and manually testing a PR
+
+PPU Build, UT, and FT receive a 7140-minute (119-hour) cluster-task budget,
+including resource queueing, startup, and execution. The outer self-hosted job
+allows 7200 minutes (five days), leaving one hour for preparation and finalization.
+The shared action still counts queueing against its overall deadline; these larger
+budgets mitigate queue timeouts without requiring a new action interface.
+Each of the six Quick UT groups receives 60 minutes (360 total). Full UT and FT
+retain their existing per-case execution budgets. CPU image and cache builds allow
+360 minutes, the GitHub-hosted runner limit. Five days is the self-hosted job limit.
+GitHub job tokens still expire after at most 24 hours, which can cause subsequent
+GitHub API checks and result uploads to fail. Longer timeouts do not extend
+credential validity or guarantee successful multi-day finalization.
+Manual cancellation still cleans up resources.
+
+For transient infrastructure failures, use GitHub's **Re-run failed jobs** to reuse successful builds.
+**Re-run all jobs** revalidates the PR and plans against the current target branch and scope labels.
+The retrying user must have repository write access. An old run cannot overwrite a newer run;
+if the PR head has changed, run the current PR instead. If a partial retry finds a changed base
+or test scope, use **Re-run all jobs** to regenerate the plan.
+
+To start a new run, select `main` under Actions → CICD Megatron-LM (PPU) → Run workflow,
+enter only `pr_number`, and keep the other defaults. CI resolves the current head/base SHAs.
+The optional `pr_sha` and `pr_base_sha` inputs must be supplied together when pinning the initial request.
+
+```bash
+gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main -f pr_number=123
+```
+
+GitHub retries use the original workflow version. Runs created before this fix was merged need
+one fresh dispatch through the entry point above. Golden capture retries preserve the selected
+source SHA; review the provenance included with the candidate artifact.
+
 ## Maintenance entry points
 
 Scripts below are under `.github/scripts/` unless a full path is shown. Keep
@@ -80,10 +113,14 @@ their planned device topology. Combined UT/FT runs share the same staged bundle.
 
 The bundle restores source and compiled artifacts to `/opt/ppu-ci-source` and the
 Python environment to `/opt/ppu-ci-venv`, separate from the cluster-task workspace
-at `/opt/megatron-lm`. Dependencies come from the tested `pyproject.toml` project,
-test, and training configuration plus SAIL native-package constraints; the build
-does not directly consume NVIDIA's `uv.lock`. Dependency installation and source
-compilation happen on CPU during the build, not inside device workers.
+at `/opt/megatron-lm`. uv reads the tested revision's `pyproject.toml` and `uv.lock`,
+then applies PPU pins, ABI constraints, and CI tools from
+`.github/docker/ppu-dependencies.toml` before locking and installing the environment.
+Ordinary dependencies follow upstream declarations. PyPI artifacts use the Flytiger
+proxy with uv's locked hash checks. The cache includes the upstream lock and PPU
+profile; uv checks installed versions against the adapted lock before testing.
+Dependency installation and source compilation happen on CPU during the build,
+not inside device workers.
 Preparation checks dependencies and the UT tokenizer cache; each UT bucket checks
 the shared runtime, data delivery, and device visibility before execution.
 

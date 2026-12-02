@@ -20,6 +20,11 @@ environment = functional.module_from_path(
 )
 
 
+RESOLVED = {name: "1.2.3" for name in environment.TRAINING_PACKAGES}
+RESOLVED["nvidia-resiliency-ext"] = "0.7.0"
+RESOLVED["emerging-optimizers"] = "0.5.0"
+
+
 @pytest.fixture
 def tool_environment(tmp_path, monkeypatch):
     bundle = tmp_path / "bundle"
@@ -37,10 +42,13 @@ def tool_environment(tmp_path, monkeypatch):
                 "metadata": {"name": name.replace("-", "_"), "version": version},
                 "download_info": {"url": f"https://pkg.flytiger-eco.com/{name}.whl"},
             }
-            for name, version in environment.TRAINING_PACKAGES.items()
+            for name, version in RESOLVED.items()
         ],
     }
     (bundle / "functional-package-install.json").write_text(json.dumps(installation))
+    (bundle / "installed-packages.json").write_text(
+        json.dumps([{"name": name, "version": version} for name, version in RESOLVED.items()])
+    )
     envsubst = tmp_path / "envsubst"
     envsubst.write_text("Mock GNU gettext")
     content = b"Attested mock yq"
@@ -88,9 +96,7 @@ def tool_environment(tmp_path, monkeypatch):
         lambda args: str(site) if args[0] == sys.executable else versions[args[0]],
     )
     monkeypatch.setattr(
-        environment.importlib.metadata,
-        "version",
-        lambda name: environment.TRAINING_PACKAGES.get(name, "fixture"),
+        environment.importlib.metadata, "version", lambda name: RESOLVED.get(name, "fixture")
     )
     training_modules = {
         name: SimpleNamespace(
@@ -275,13 +281,13 @@ def test_prepare_attests_prebuilt_tools_without_installing_dependencies(
     assert report["identity"] == manifest["identity"] and report["devices"] == devices
     delivery = json.loads((bundle / "runtime-image.json").read_text())
     assert {field: report[field] for field in delivery} == delivery
-    assert report["training_dependencies"]["packages"] == environment.TRAINING_PACKAGES
-    assert environment.TRAINING_PACKAGES.items() <= report["packages"].items()
+    assert report["training_dependencies"]["packages"] == RESOLVED
+    assert RESOLVED.items() <= report["packages"].items()
     assert report["training_dependencies"]["emerging_optimizers_enabled"]
     layer_norm = report["training_dependencies"]["apex_layer_norm"]
     assert layer_norm["fused_enabled"] and layer_norm["persistent_enabled"]
     assert layer_norm["backend"].endswith(".FusedLayerNorm")
-    assert report["packages"]["nvidia-resiliency-ext"] == "0.6.0"
+    assert report["packages"]["nvidia-resiliency-ext"] == "0.7.0"
     assert report["launchers"] == [launcher]
     assert (["ft_launcher", "--help"] in invoked) == (launcher == "ft_launcher")
 

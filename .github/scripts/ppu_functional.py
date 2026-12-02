@@ -421,7 +421,14 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         env.get("ENABLE_LIGHTWEIGHT_MODE", False)
     )
     skip = enabled(env.get("SKIP_PYTEST", False))
-    observation = "lightweight" if lightweight else "SKIP_PYTEST" if skip else ""
+    capture = bool(config.get("golden_capture_sha"))
+    if capture and (lightweight or skip):
+        raise ValueError(f"Golden capture requires a full numeric case: {name}")
+    observation = (
+        "golden_capture"
+        if capture
+        else "lightweight" if lightweight else "SKIP_PYTEST" if skip else ""
+    )
     repeat = 1 if observation else config["repeat"]
     if "N_REPEAT" in env and int(env["N_REPEAT"]) != repeat:
         raise ValueError(f"PPU configuration overrides required repeats: {name}")
@@ -429,8 +436,9 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
     metrics = model_config.get("METRICS", ["lm loss", "num-zeros"])
     if not isinstance(metrics, list) or not metrics or len(set(metrics)) != len(metrics):
         raise ValueError(f"Invalid metric selection: {name}")
-    golden_path = safe_file(root, directory / f"golden_values_dev_{PLATFORM}.json")
-    golden = read_metrics(golden_path)
+    golden_path = directory / f"golden_values_dev_{PLATFORM}.json"
+    golden_file = None if capture else safe_file(root, golden_path)
+    golden = read_metrics(golden_file) if golden_file else {}
     if not observation and set(metrics) - golden.keys():
         raise ValueError(f"Required metrics missing from golden: {name}")
     if not observation and any(
@@ -438,7 +446,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
     ):
         raise ValueError(f"Golden ends before configured training completes: {name}")
     second = root / directory / f"golden_values_dev_{PLATFORM}_2nd.json"
-    if second.exists():
+    if not capture and second.exists():
         read_metrics(safe_file(root, second.relative_to(root)))
     seconds = positive(
         spec.get("time_limit_override", config["timeout"] * 60),
@@ -458,18 +466,20 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         "upstream_nodes": spec.get("nodes"),
         "upstream_gpus": spec.get("gpus"),
         "recipe_path": spec["recipe_path"],
-        # Selection uses trusted control recipes; execution attests the target checkout.
-        "recipe_sha256": sha256(safe_file(root, spec["recipe_path"])),
+        # Capture selects from main; the pinned source checkout supplies the executable and config.
+        "recipe_sha256": None if capture else sha256(safe_file(root, spec["recipe_path"])),
         "scopes": sorted({row["scope"] for row in specs}),
         "cadence": sorted({cadence for row in specs for cadence in row["cadence"]}),
         "training_script": entries[0],
         "training_script_sha256": sha256(root / entries[0]),
         "config_path": path.relative_to(root).as_posix(),
         "config_sha256": sha256(path),
-        "golden_path": golden_path.relative_to(root).as_posix(),
-        "golden_sha256": sha256(golden_path),
-        "second_golden_path": second.relative_to(root).as_posix() if second.exists() else None,
-        "second_golden_sha256": sha256(second) if second.exists() else None,
+        "golden_path": golden_path.as_posix(),
+        "golden_sha256": sha256(golden_file) if golden_file else None,
+        "second_golden_path": (
+            second.relative_to(root).as_posix() if not capture and second.exists() else None
+        ),
+        "second_golden_sha256": sha256(second) if not capture and second.exists() else None,
         "second_golden_role": "provenance_only_not_resume_reference",
         "test_type": test_type,
         "train_iters": iters,
@@ -484,15 +494,17 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         "launcher_internal_max_restarts": 3 if launcher == "ft_launcher" else 0,
         "tokenizer_dependencies": tokenizer_dependencies(root, model_config, entries[0]),
         "budget_seconds": seconds,
-        "action_minutes": math.ceil(seconds / 60) + 30,
-        "job_minutes": math.ceil(seconds / 60) + 45,
+        "action_minutes": 7140,
+        "job_minutes": 7200,
         "max_attempts": 3,
         "assets": input_assets(model_config),
     }
 
 
 def catalogue(root: Path, control: Path, config: dict) -> dict:
-    files = baseline_inventory(root)
+    capture = bool(config.get("golden_capture_sha"))
+    reference = control if capture else root
+    files = baseline_inventory(reference)
     names = sorted({str(Path(path).parent) for path in files})
     rows = load_recipes(control)
     tokenizer_sources = hf.load_sources(control)
@@ -529,7 +541,7 @@ def catalogue(root: Path, control: Path, config: dict) -> dict:
             outside.append(name)
             continue
         has_config = (root / model_config_path(name)).is_file()
-        has_golden = (root / BASELINES / name / f"golden_values_dev_{PLATFORM}.json").is_file()
+        has_golden = (reference / BASELINES / name / f"golden_values_dev_{PLATFORM}.json").is_file()
         if not has_golden:
             if (requested == ["all"] or name in requested) and (
                 control / BASELINES / name / f"golden_values_dev_{PLATFORM}.json"
@@ -537,7 +549,7 @@ def catalogue(root: Path, control: Path, config: dict) -> dict:
                 raise ValueError(f"Selected M890 golden is missing from the target: {name}")
             ignored.append({"name": name, "reason": "missing_PPU_golden"})
             continue
-        if not has_config:
+        if not has_config and not (capture and name in SKIPPED_CASES):
             raise ValueError(f"PPU golden has no configuration: {name}")
         if requested != ["all"] and name not in requested:
             continue
@@ -612,6 +624,8 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
     for key in ("target_sha", "control_sha"):
         if not re.fullmatch(r"[0-9a-f]{40}", str(identity.get(key, ""))):
             raise ValueError(f"Invalid functional identity: {key}")
+    if config.get("golden_capture_sha") not in (None, identity["target_sha"]):
+        raise ValueError("Golden capture target differs from the authorized source SHA")
     positive(identity.get("run_id"), "run_id", 10**18)
     positive(identity.get("run_attempt"), "run_attempt", 10**9)
     manifest = {
@@ -641,9 +655,12 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
             "test_pretraining_resume_checkpoint_pipeline.py",
         )
     ]
-    protected += sorted({case["recipe_path"] for case in manifest["functional"].values()})
-    manifest["source_files"] = {name: sha256(safe_file(root, name)) for name in protected}
-    manifest["control_files"] = {name: sha256(safe_file(control, name)) for name in protected}
+    recipes = sorted({case["recipe_path"] for case in manifest["functional"].values()})
+    source_files = protected if config.get("golden_capture_sha") else protected + recipes
+    manifest["source_files"] = {name: sha256(safe_file(root, name)) for name in source_files}
+    manifest["control_files"] = {
+        name: sha256(safe_file(control, name)) for name in protected + recipes
+    }
     return manifest
 
 
@@ -974,6 +991,11 @@ def main() -> None:
     identity = {
         key: authorization[key] for key in ("target_sha", "control_sha", "run_id", "run_attempt")
     }
+    if any(
+        config.get(key) != authorization.get(key)
+        for key in ("golden_capture_ref", "golden_capture_sha")
+    ):
+        raise ValueError("Golden capture request differs from its authorization")
     generate(args.root, args.control, config, identity, args.output)
 
 

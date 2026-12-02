@@ -401,53 +401,6 @@ def test_recipe_changes_cannot_silently_drop_workloads(tmp_path, monkeypatch, mu
         ci.unit_cases({"suite_family": "nvidia-dev", "repeat": 1, "timeout": 30})
 
 
-@pytest.mark.parametrize("test_kind", [None, "unit", "functional"])
-def test_pla_installation_preserves_runtime_constraints(tmp_path, monkeypatch, test_kind):
-    script = (ROOT / ".github/docker/Dockerfile.ppu-ci").read_text()
-    block = next(
-        block for block in re.findall(r"<<'PY'\n(.*?)\nPY", script, re.S) if "native =" in block
-    )
-    runtimes = {
-        "torch": "2.13.0",
-        "torchvision": "0.24.0",
-        "triton": "3.5.0",
-        "scipy": "1.16.0",
-        "scikit-learn": "1.7.2",
-    }
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(metadata, "version", runtimes.__getitem__)
-    artifact = tmp_path / ".ppu-ci"
-    artifact.mkdir()
-    (artifact / "manifest.json").write_text(json.dumps({"test_kind": test_kind}))
-    (tmp_path / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
-    exec(compile(block, "ppu-native-requirements", "exec"), {})
-    requirements = (tmp_path / "ppu-requirements.txt").read_text().splitlines()
-    constraints = (tmp_path / "constraints.txt").read_text().splitlines()
-    assert requirements.count("pla==1.0.0+v0.1.0.ppu2.2.0") == 1
-    assert requirements.count("fla-core==0.4.1+v0.1.0.ppu2.2.0") == 1
-    assert set(requirements) <= set(constraints)
-    assert {f"{name}=={version}" for name, version in runtimes.items()} <= set(constraints)
-    assert {"numpy==1.26.4", "pyarrow==21.0.0"} <= set(constraints)
-    assert not any(line.startswith("fla==") for line in requirements)
-    for requirement in (
-        "flash-linear-attention==0.4.1+v0.1.0.ppu2.2.0",
-        "emerging-optimizers==0.3.0",
-    ):
-        assert requirement in requirements
-    dockerfile = (ROOT / ".github/docker/Dockerfile.ppu-ci").read_text()
-    assert (
-        "PIP_INDEX_URL=https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple"
-        in dockerfile
-    )
-    assert 'PIP_CONFIG_FILE=/dev/null PIP_EXTRA_INDEX_URL="" PIP_FIND_LINKS=""' in dockerfile
-    install = script.index("-r /build/test-requirements.txt -r /build/ppu-requirements.txt")
-    assert script.index("export PIP_CONSTRAINT=") < install
-    assert install < script.index("distribution = md.distribution('fla-core')")
-    build = (ROOT / ".github/scripts/ppu_ci_build.sh").read_text()
-    assert build.index("verify-image") < build.index("PLA import check passed:")
-    assert "pip install" not in build
-
-
 @pytest.mark.parametrize("script_name", ["ppu_ci_build.sh"])
 @pytest.mark.parametrize(
     "mode",
@@ -990,7 +943,7 @@ def test_bundle_workflow_digest_and_run_scoping():
     assert downloads == ["${{ inputs.artifact_prefix }}ppu-plan"]
     action = next(step for step in ut["jobs"]["test"]["steps"] if step.get("id") == "ppu")
     assert (
-        "PPU_BUNDLE_DIR=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ github.run_attempt }}/build"
+        "PPU_BUNDLE_DIR=${{ secrets.PPU_POD_RUN_ROOT }}/${{ inputs.artifact_prefix }}${{ github.run_id }}-${{ inputs.bundle_attempt }}/build"
         in action["with"]["extra_env"]
     )
     assert "PPU_BUNDLE_DIGEST=${{ inputs.bundle_digest }}" in action["with"]["extra_env"]

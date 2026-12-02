@@ -103,11 +103,13 @@ def select_config(event: dict, event_name: str, inputs: dict) -> dict:
         if ref not in policy.REFS:
             raise ValueError("Manual dispatch is only allowed on main")
         number, sha, base = (inputs.get(key, "") for key in ("pr_number", "pr_sha", "pr_base_sha"))
-        if any((number, sha, base)) and not all((number, sha, base)):
-            raise ValueError("The PR number and full head/base SHAs must be provided together")
+        if (sha or base) and not all((number, sha, base)):
+            raise ValueError("Optional head/base SHAs must be provided together with the PR number")
         if number:
             positive(number, "PR number", 10**9)
-            if any(not re.fullmatch(r"[0-9a-fA-F]{40}", str(value)) for value in (sha, base)):
+            if sha and any(
+                not re.fullmatch(r"[0-9a-fA-F]{40}", str(value)) for value in (sha, base)
+            ):
                 raise ValueError("PR SHAs must be full 40-character hexadecimal strings")
             family, trigger = "nvidia-dev", "pr"
             config.update(build=True, unit_test=True, repeat=1)
@@ -253,8 +255,8 @@ def unit_cases(config: dict) -> dict:
                 "environment": environment,
                 "cards": cards,
                 "minutes": minutes,
-                "action_minutes": minutes + 15,
-                "job_minutes": minutes + 30,
+                "action_minutes": 7140,
+                "job_minutes": 7200,
                 "repeat": config["repeat"],
                 "args": [target] + [f"--ignore={path}" for path in sorted(files & ignored)],
                 "files": sorted(files - ignored),
@@ -343,7 +345,7 @@ def quick_cases(config: dict) -> dict:
                 )
             if any(old != selector and selector_matches(old, selector) for old in excluded):
                 raise ValueError(f"Overlapping exclusion selectors: {selector}")
-        minutes = positive(group["minutes"], "quick group timeout", 35)
+        minutes = positive(group["minutes"], "quick group timeout", 360)
         cases[case_id] = {
             "id": case_id,
             "bucket": group["name"],
@@ -357,8 +359,8 @@ def quick_cases(config: dict) -> dict:
             "files": sorted(files),
             "strict_selection": True,
         }
-    if sum(case["minutes"] for case in cases.values()) > 35:
-        raise ValueError("The total quick test budget must not exceed 35 minutes")
+    if sum(case["minutes"] for case in cases.values()) > 360:
+        raise ValueError("The total quick test budget must not exceed 360 minutes")
     return cases
 
 
@@ -420,8 +422,8 @@ def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
                 "environment": "dev",
                 "bucket": "PR representative suite",
                 "cards": 8,
-                "action_minutes": 45,
-                "job_minutes": 50,
+                "action_minutes": 7140,
+                "job_minutes": 7200,
             }
         ]
     else:

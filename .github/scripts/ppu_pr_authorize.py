@@ -115,6 +115,26 @@ def blocked(result: dict, decision: str, reason: str) -> dict:
     return {**result, "allowed": False, "decision": decision, "reason": reason}
 
 
+def require_maintainer(actor: str, api=github_api) -> None:
+    if not re.fullmatch(r"[A-Za-z0-9_\[\]-]+", actor):
+        raise ValueError("Invalid actor")
+    if api(f"collaborators/{actor}/permission")["permission"] not in policy.MANUAL_RUN_PERMISSIONS:
+        raise ValueError("The actor must have write/maintain/admin permission")
+
+
+def resume_authorization(authorization: dict, api=github_api) -> dict:
+    """Revalidate a retry without rewriting the identity of reusable build artifacts."""
+    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    if (
+        str(authorization["run_id"]) != os.environ["GITHUB_RUN_ID"]
+        or not 1 <= int(authorization["run_attempt"]) <= attempt
+    ):
+        raise ValueError("Authorization belongs to a different run or a future attempt")
+    if attempt > 1:
+        require_maintainer(os.environ["GITHUB_TRIGGERING_ACTOR"], api)
+    return {**authorization, "run_attempt": attempt}
+
+
 def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=time.sleep) -> dict:
     repository = context["repository"]
     if context.get("artifact_prefix"):
@@ -128,10 +148,9 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
     if not (event_name == "push" and ref.startswith("refs/tags/v")):
         policy.trusted_ref(base_ref)
     test_kind = policy.validate_route(event_name, ref, inputs)
-    if test_kind == "functional":
-        policy.functional_request(inputs)
-        if full_sha(context["sha"]) != full_sha(context["control_sha"]):
-            raise ValueError("Functional dispatch must use the same trusted source/control commit")
+    functional_config = policy.functional_request(inputs) if test_kind == "functional" else {}
+    if test_kind == "functional" and full_sha(context["sha"]) != full_sha(context["control_sha"]):
+        raise ValueError("Functional dispatch must use the same trusted source/control commit")
     number = str(inputs.get("pr_number", ""))
     requested_sha, requested_base = inputs.get("pr_sha", ""), inputs.get("pr_base_sha", "")
     manual_pr = event_name == "workflow_dispatch" and bool(
@@ -154,28 +173,39 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
         "base_ref": base_ref,
         "test_kind": test_kind,
     }
+    if result["run_attempt"] > 1:
+        require_maintainer(context["triggering_actor"], api)
     if event_name == "workflow_dispatch":
         expected_workflow = f"{repository}/.github/workflows/cicd-ppu.yml@{ref}"
         if context["workflow_ref"] != expected_workflow:
             raise ValueError("Authorization must originate from the trusted workflow branch")
         for actor in {context["actor"], context["triggering_actor"]}:
-            if not re.fullmatch(r"[A-Za-z0-9_\[\]-]+", actor):
-                raise ValueError("Invalid actor")
-            permission = api(f"collaborators/{actor}/permission")["permission"]
-            if permission not in policy.MANUAL_RUN_PERMISSIONS:
-                raise ValueError("The actor must have write/maintain/admin permission")
-        if manual_pr:
-            if str(context["run_attempt"]) != "1":
+            require_maintainer(actor, api)
+        if capture_ref := functional_config.get("golden_capture_ref"):
+            capture_sha = functional_config["golden_capture_sha"]
+            current_main = current_base_sha(api)
+            current_source = (
+                current_main if capture_ref == "main" else current_base_sha(api, "refs/heads/dev")
+            )
+            if result["control_sha"] != current_main or capture_sha != current_source:
                 raise ValueError(
-                    "Authorized PR runs cannot be rerun; resubmit the PR number and SHAs"
+                    "Golden capture requires current trusted main and source SHAs; "
+                    "start a new capture if either branch has advanced"
                 )
-            requested_sha, requested_base = full_sha(requested_sha), full_sha(requested_base)
+            result.update(
+                target_sha=capture_sha,
+                golden_capture_ref=capture_ref,
+                golden_capture_sha=capture_sha,
+            )
+        if manual_pr:
+            if bool(requested_sha) != bool(requested_base):
+                raise ValueError("Provide both optional head/base SHAs, or leave both empty")
+            if requested_sha:
+                requested_sha, requested_base = full_sha(requested_sha), full_sha(requested_base)
     elif event_name == "pull_request_target":
         expected_workflow = f"{repository}/.github/workflows/cicd-ppu.yml@{BRANCH}"
         if ref != BRANCH or context["workflow_ref"] != expected_workflow:
             raise ValueError("PR events must use the trusted default main workflow")
-        if str(context["run_attempt"]) != "1":
-            raise ValueError("PR runs cannot be rerun; use a new event or full-SHA dispatch")
         number = str(event["number"])
         requested_sha, requested_base = snapshot(event["pull_request"])
     elif event_name == "merge_group":
@@ -217,12 +247,26 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
     if not pr["head"].get("repo"):
         raise ValueError("The PR head repository does not exist")
     if manual_pr:
+        if not requested_sha:
+            requested_sha = full_sha(pr["head"]["sha"])
+            requested_base = current_base_sha(api, base_ref)
+        elif result["run_attempt"] > 1:
+            requested_base = current_base_sha(api, base_ref)
         if full_sha(pr["head"]["sha"]) != requested_sha or not base_is_current(
             requested_base, api, result["base_ref"]
         ):
             raise StaleSnapshot("PR head/base changed; revalidate the full snapshot")
     else:
-        if pr_identity(pr) != pr_identity(event["pull_request"]):
+        original = event["pull_request"]
+        if result["run_attempt"] > 1:
+            # A full retry plans against the current base and scope, but must not
+            # substitute a different PR head for the original event's source.
+            if (
+                full_sha(pr["head"]["sha"]) != requested_sha
+                or pr["head"]["repo"]["full_name"] != original["head"]["repo"]["full_name"]
+            ):
+                raise StaleSnapshot("PR head changed; run the current PR by number")
+        elif pr_identity(pr) != pr_identity(original):
             raise StaleSnapshot("PR identity or lifecycle state changed since the event")
         requested_base = current_base_sha(api, base_ref)
     labels = scope_labels(pr)
@@ -276,9 +320,7 @@ def resolve_pr(result: dict, pr: dict, inputs: dict, repository: str, api, sleep
         return blocked(result, "cpu_only", "Docs/CI-only changes; UT and FT exempt under policy")
     if pr["head"]["repo"]["full_name"] != repository and not result["manual_pr"]:
         return blocked(
-            result,
-            "authorization_required",
-            "Awaiting maintainer authorization of full head/base SHAs",
+            result, "authorization_required", "Awaiting maintainer dispatch with the PR number"
         )
     for attempt in range(3):
         current = api(f"pulls/{number}")
@@ -426,7 +468,8 @@ def valid_lifecycle(pr: dict, decision: str) -> bool:
 
 def run_is_current(authorization: dict, api, cancelled: bool = False) -> bool:
     run = api(f"actions/runs/{authorization['run_id']}")
-    active = run["status"] == "in_progress" and run.get("conclusion") is None
+    # GitHub can report queued while a matrix job is already executing.
+    active = run["status"] in ("queued", "in_progress") and run.get("conclusion") is None
     cancelled_run = run["status"] == "completed" and run.get("conclusion") == "cancelled"
     return run["run_attempt"] == authorization.get("run_attempt", 1) and (
         active or cancelled and cancelled_run
@@ -445,6 +488,20 @@ def owns_pending(status: dict, authorization: dict) -> bool:
     return (
         status_owner(status) == (int(authorization["run_id"]), authorization.get("run_attempt", 1))
         and status.get("state") == "pending"
+        and f"base={authorization['base_sha']}" in status.get("description", "").split()
+    )
+
+
+def owns_execution(status: dict, authorization: dict) -> bool:
+    if owns_pending(status, authorization):
+        return True
+    owner = status_owner(status)
+    # Failed-job retries retain successful upstream jobs, including pr-pending.
+    # They may continue this run's previous attempt, never another run's status.
+    return (
+        owner is not None
+        and owner[0] == int(authorization["run_id"])
+        and owner[1] < authorization["run_attempt"]
         and f"base={authorization['base_sha']}" in status.get("description", "").split()
     )
 
@@ -485,7 +542,15 @@ def publish_status(
     latest = latest_status(sha, api)
     owner = status_owner(latest)
     identity = (int(authorization["run_id"]), authorization.get("run_attempt", 1))
-    if latest and (owner is None or owner > identity):
+    # A base push invalidates old PR results but does not own a PR execution.
+    # A fully reauthorized retry can replace that marker for the same new base.
+    revalidated_base = (
+        state == "pending"
+        and latest.get("state") == "pending"
+        and latest.get("description")
+        == f"Target branch advanced; awaiting revalidation base={authorization['base_sha']}"
+    )
+    if latest and (owner is None or owner > identity) and not revalidated_base:
         return "stale"
     payload = {
         "state": state,
@@ -495,7 +560,7 @@ def publish_status(
     }
     if all(latest.get(key) == value for key, value in payload.items()):
         return "published"
-    if decision == "run" and state != "pending" and not owns_pending(latest, authorization):
+    if decision == "run" and state != "pending" and not owns_execution(latest, authorization):
         return "stale"
     if owner == identity and latest.get("state") != "pending":
         return "stale"
@@ -537,6 +602,16 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
     if not authorization.get("allowed"):
         return False
     if not authorization["pr_number"]:
+        if capture_sha := authorization.get("golden_capture_sha"):
+            return (
+                authorization["test_kind"] == "functional"
+                and authorization["event_name"] == "workflow_dispatch"
+                and authorization["base_ref"] == BRANCH
+                and authorization.get("golden_capture_ref") in policy.BRANCHES
+                and authorization["target_sha"] == capture_sha
+                and str(authorization["run_id"]) == os.environ.get("GITHUB_RUN_ID")
+                and str(authorization["run_attempt"]) == os.environ.get("GITHUB_RUN_ATTEMPT")
+            )
         return not authorization.get("sync_request") or sync_is_current(
             authorization["sync_request"], api
         )
@@ -553,7 +628,7 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
             authorization["base_sha"], api, authorization.get("base_ref", BRANCH)
         )
         or not run_is_current(authorization, api)
-        or not owns_pending(latest_status(authorization["pr_head_sha"], api), authorization)
+        or not owns_execution(latest_status(authorization["pr_head_sha"], api), authorization)
         or pr.get("mergeable") is not True
         or pr.get("merge_commit_sha") != authorization["target_sha"]
     ):
@@ -566,7 +641,7 @@ def execution_guard(authorization: dict, api=github_api) -> bool:
         and pr_identity(checked) == pr_identity(pr)
         and checked.get("merge_commit_sha") == authorization["target_sha"]
         and checked.get("mergeable") is True
-        and owns_pending(latest_status(authorization["pr_head_sha"], api), authorization)
+        and owns_execution(latest_status(authorization["pr_head_sha"], api), authorization)
         and run_is_current(authorization, api)
         and base_is_current(authorization["base_sha"], api, authorization.get("base_ref", BRANCH))
     )
@@ -666,11 +741,15 @@ def main() -> None:
         invalidate_base(full_sha(os.environ["GITHUB_SHA"]), github_api, os.environ["GITHUB_REF"])
         return
     if args.mode == "guard":
-        if not execution_guard(json.loads(path.read_text()), github_api):
-            raise SystemExit("PR execution no longer owns the current snapshot; PPU not started")
+        authorization = resume_authorization(json.loads(path.read_text()), github_api)
+        if not execution_guard(authorization, github_api):
+            raise SystemExit(
+                "PR code, base, scope or status changed; use Re-run all jobs to replan, "
+                "or Run workflow with only the current PR number"
+            )
         return
     if args.mode == "status":
-        authorization = json.loads(path.read_text())
+        authorization = resume_authorization(json.loads(path.read_text()), github_api)
         state = args.state or initial_state(authorization["decision"])
         description = args.description if args.state else authorization["reason"]
         outcome = publish_status(

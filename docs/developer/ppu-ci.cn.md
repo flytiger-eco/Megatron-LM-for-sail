@@ -38,6 +38,33 @@ flowchart TD
 并在排队后复查，防止旧提交的结果用于新提交。SAIL 保留 `pull_request_target` 入口，
 没有接入 NVIDIA copy-pr-bot 或 NVIDIA runner。控制代码来自受信任分支，被测代码使用固定的 target SHA。
 
+## 重跑与手动验证 PR
+
+PPU Build、UT 和 FT 的 cluster-task 总额度为 7140 分钟（119 小时），
+包含资源排队、启动和执行；外层自托管 job 为 7200 分钟（5 天），为准备和收尾留出 1 小时余量。
+当前共享 action 仍将排队计入总耗时；本仓库通过增加额度缓解排队中断，不依赖新的超时接口。
+Quick UT 六组各 60 分钟，总计 360 分钟；完整 UT 和 FT 保留各用例原有的执行预算。
+CPU 镜像构建及缓存构建 job 放宽到 GitHub 托管 runner 的上限 360 分钟。
+5 天是自托管 job 的平台上限。GitHub 任务令牌最长有效 24 小时，超过此期限可能导致
+GitHub API 校验和结果上传失败；放宽超时不延长凭据有效期，也不保证跨多天任务能完整收尾。
+仍可手动取消任务并清理资源。
+
+基础设施临时失败时，可以直接使用 GitHub 的 **Re-run failed jobs**；成功的构建会被复用。
+**Re-run all jobs** 会重新校验 PR，并按当前目标分支和测试标签生成计划。
+重跑者需要仓库写权限；旧任务不能覆盖更新的任务，PR head 已变化时应运行当前 PR。
+如果部分重跑发现 base 或测试范围已变化，使用 **Re-run all jobs** 重新生成计划。
+
+需要新运行时，在 Actions → CICD Megatron-LM (PPU) → Run workflow 中选择 `main`，
+只填写 `pr_number`，其余保持默认。CI 自动读取当前 head/base SHA；
+`pr_sha` 和 `pr_base_sha` 为可选成对输入，用于固定首次请求的版本。
+
+```bash
+gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main -f pr_number=123
+```
+
+GitHub 重跑会继续使用原运行的 workflow 版本。修复合并前创建的旧运行，需要用上述入口新建一次。
+Golden 采集重跑保留原选定的源码 SHA；审核产物时以来源记录为准。
+
 ## 维护入口
 
 下表脚本均在 `.github/scripts/`，完整路径除外；只为实际平台差异保留适配，不增加通用 CI 框架。
@@ -67,8 +94,11 @@ combined UT/FT 共用已暂存的 bundle。
 
 Bundle 将源码和编译产物还原到 `/opt/ppu-ci-source`，将 Python 环境还原到
 `/opt/ppu-ci-venv`，与 cluster-task 工作区 `/opt/megatron-lm` 分开。
-依赖来自被测 `pyproject.toml` 的 project/test/training 配置及 SAIL 原生包约束，
-当前不直接消费 NVIDIA `uv.lock`。依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
+依赖由 uv 读取被测提交的 `pyproject.toml` 和 `uv.lock`，叠加
+`.github/docker/ppu-dependencies.toml` 中的 PPU 固定版本、ABI 约束和 CI 工具后锁定并安装。
+普通依赖沿用社区声明；PyPI 包通过 Flytiger 下载代理获取，保留 uv 的锁文件哈希校验。
+依赖缓存包含上游锁文件和适配配置，测试前由 uv 检查安装版本与适配锁文件是否一致。
+依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
 准备阶段检查依赖和 UT tokenizer 缓存；各 UT bucket 验证共享运行环境、数据交付及设备可见性后运行。
 
 CPU 控制环境由 `Dockerfile.ppu-control` 构建，经 Docker 官方 build-push action 发布；
@@ -116,6 +146,12 @@ gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main
 UT 单 bucket 使用 `test_kind=unit scope=full suite_family=nvidia-dev unit_bucket=tests/unit_tests/test_model_configs.py repeat=1`。
 检查 UT `failed=0`；FT 检查 `numerical_validation=true`、`numeric_passed=1`、`numeric_failed=0`。
 CPU 回归、assets 成功和镜像缓存命中都不代表训练精度或性能已验收。
+
+采集 M890 golden 时，从 `main` 手动调度 `test_kind=functional`、`functional_mode=regression`，
+选择 `functional_capture_ref=main` 或 `dev`，并用 `functional_capture_sha` 填写该分支的当前完整 SHA。
+`functional_scope=all` 复用 `main` 的全量名单，`L0` 可用于试跑。用例按所选 SHA 的训练配置执行，
+恢复类用例检查恢复后的完整步数，并做两阶段数值比较。`ppu-m890-goldens` 产物包含候选值及分支和 SHA，
+审核后通过普通 PR 纳入对应分支。
 
 失败先按 authorize / configure / assets / runtime-environment / UT / FT 定位；保留日志与对应 SHA。
 仅已识别的基础设施故障允许在 case 剩余预算内重试；数值失败不靠重试或修改 golden 消除。

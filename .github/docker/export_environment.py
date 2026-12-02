@@ -3,13 +3,17 @@
 import hashlib
 import importlib.metadata as md
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import sysconfig
+import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
+
+ROOT = Path('/opt/ppu-ci-venv/ppu-dependencies')
 
 EXPORT = Path('/exports')
 VENV = Path('/opt/ppu-ci-venv')
@@ -30,7 +34,7 @@ def sha256(path):
 
 
 def verify_reports(paths):
-    """Reject successful exports sourced outside the fixed package service."""
+    """Verify raw PPU/bootstrap installation receipts."""
     from packaging.requirements import Requirement
 
     for path in paths:
@@ -135,9 +139,150 @@ def runtime():
         copy(source, tools / source.name)
 
 
+def run(*args, root=ROOT):
+    env = dict(os.environ, UV_PROJECT_ENVIRONMENT=sys.prefix, UV_PYTHON_DOWNLOADS='never')
+    env.pop('UV_NO_SYNC', None)
+    subprocess.run(['uv', *args], cwd=root, env=env, check=True)
+
+
+def selection(profile):
+    return ['--no-default-groups'] + [
+        value
+        for key, flag in (('extras', '--extra'), ('groups', '--group'))
+        for name in profile['tools'][key]
+        for value in (flag, name)
+    ]
+
+
+def prepare(upstream, profile_path, root=ROOT):
+    import tomlkit
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name as canonical
+
+    root.mkdir(parents=True, exist_ok=True)
+    profile = tomllib.loads(profile_path.read_text())
+    project = tomlkit.parse((upstream / 'pyproject.toml').read_text())
+    pins = profile['versions']
+    uv = project['tool']['uv']
+    # A virtual projection needs no source checkout to evaluate setuptools' dynamic version.
+    # This root is never installed; the real MCore wheel retains its source version.
+    project['project']['version'] = '0'
+    project['project'].pop('dynamic', None)
+    project['project'].pop('readme', None)
+    project.pop('build-system', None)
+    project['tool'].pop('setuptools', None)
+    uv['package'] = False
+    project['project']['requires-python'] = '==3.12.*'
+    uv['environments'] = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+    excluded = set(profile['adaptation']['exclude'])
+    uv['exclude-dependencies'] = sorted(excluded)
+    uv['override-dependencies'] = [
+        r for r in uv.get('override-dependencies', []) if canonical(Requirement(r).name) not in pins
+    ] + [f'{name}=={version}' for name, version in pins.items()]
+    uv['constraint-dependencies'] = (
+        list(uv.get('constraint-dependencies', []))
+        + profile['adaptation']['constraints']
+        + profile['ci']['constraints']
+    )
+    groups = project['dependency-groups']
+    groups['ppu'] = [f'{name}=={version}' for name, version in pins.items()]
+    groups['ppu-ci-support'] = profile['ci']['requirements'] + profile['tools']['requirements']
+    # The excluded CUDA implementations must not introduce alternate package services.
+    sources = {
+        canonical(n): s
+        for n, s in uv.get('sources', {}).items()
+        if canonical(n) not in excluded | pins.keys()
+    }
+    uv['sources'] = sources
+    uv['index'] = [
+        {'name': 'pypi', 'url': profile['adaptation']['pypi-index'], 'default': True},
+        {'name': 'ppu', 'url': profile['adaptation']['ppu-index'], 'explicit': True},
+    ]
+    metadata = [m for m in uv.get('dependency-metadata', []) if canonical(m['name']) not in pins]
+    for name, version in pins.items():
+        dist = md.distribution(name)
+        if dist.version != version:
+            raise ValueError(f'PPU package mismatch: {name}: {dist.version} != {version}')
+        uv['sources'][name] = {'index': 'ppu'}
+        entry = {
+            'name': name,
+            'version': version,
+            'requires-dist': dist.requires or [],
+            'provides-extra': dist.metadata.get_all('Provides-Extra') or [],
+        }
+        if dist.metadata.get('Requires-Python'):
+            entry['requires-python'] = dist.metadata['Requires-Python']
+        metadata.append(entry)
+    uv['dependency-metadata'] = metadata
+    (root / 'pyproject.toml').write_text(tomlkit.dumps(project))
+    shutil.copy(upstream / 'uv.lock', root / 'uv.lock')
+    shutil.copy(profile_path, root / 'profile.toml')
+    proxy = {
+        'preview-features': ['proxy-index'],
+        'link-mode': 'copy',
+        'index': [{'name': 'pypi', 'url': profile['adaptation']['pypi-index'], 'default': True}],
+        'proxy-index': [
+            {
+                'name': 'flytiger',
+                'proxy-for': 'pypi',
+                'url': profile['adaptation']['ppu-index'],
+                'artifact-base-url': profile['adaptation']['proxy-artifact-base'],
+            }
+        ],
+    }
+    (root / 'download.toml').write_text(tomlkit.dumps(proxy))
+
+
+def check():
+    profile = tomllib.loads((ROOT / 'profile.toml').read_text())
+    run('lock', '--check', '--offline')
+    # The real MCore wheel is installed separately after this virtual dependency project.
+    run(
+        'sync',
+        '--check',
+        '--frozen',
+        '--offline',
+        '--inexact',
+        '--no-install-project',
+        *selection(profile),
+    )
+
+
+def install():
+    profile = tomllib.loads((ROOT / 'profile.toml').read_text())
+    run('lock')
+    run('lock', '--check', '--offline')
+    args = selection(profile)
+    run(
+        'export',
+        '--locked',
+        '--no-emit-project',
+        '--no-hashes',
+        *args,
+        '-o',
+        '/build/test-requirements.txt',
+    )
+    # Frozen installation keeps PyPI lock identity while downloading hash-checked mirror bytes.
+    run(
+        'sync',
+        '--frozen',
+        '--config-file',
+        str(ROOT / 'download.toml'),
+        '--no-install-project',
+        *args,
+    )
+    (Path('/build/constraints.txt')).write_text(
+        '\n'.join(f'{d.metadata["Name"]}=={d.version}' for d in md.distributions()) + '\n'
+    )
+    check()
+
+
 if __name__ == '__main__':
     {
         'isolate': isolate,
         'control': lambda: verify_reports(['/build/control-install.json']),
         'runtime': runtime,
+        'prepare': lambda: prepare(Path('/build'), Path('/build/ppu-dependencies.toml')),
+        'install': install,
+        'check': check,
     }[sys.argv[1]]()
