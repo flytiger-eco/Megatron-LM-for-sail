@@ -2154,13 +2154,24 @@ class TestMoEModules:
             pytest.param(
                 "flex",
                 2,
+                {
+                    "moe_flex_dispatcher_backend": "deepep",
+                    "moe_deepep_autotune": True,
+                    "deterministic_mode": False,
+                },
+                id="flex-deepep-autotune-ep2",
+                marks=pytest.mark.skipif(not HAVE_DEEP_EP, reason="DeepEP not installed"),
+            ),
+            pytest.param(
+                "flex",
+                2,
                 {"moe_flex_dispatcher_backend": "deepepv2"},
                 id="flex-deepepv2-ep2",
                 marks=pytest.mark.skipif(not HAVE_DEEP_EP_V2, reason="DeepEP v2 not installed"),
             ),
         ],
     )
-    def test_moe_layer_replays(self, dispatcher, ep, extra):
+    def test_moe_layer_replays(self, dispatcher, ep, extra, monkeypatch):
         if Utils.world_size % ep != 0 or (ep > 1 and Utils.world_size < ep):
             pytest.skip(f"needs a world size divisible by EP={ep}")
         self._init(ep=ep)
@@ -2168,6 +2179,18 @@ class TestMoEModules:
         config = _moe_config(
             moe_token_dispatcher_type=dispatcher, expert_model_parallel_size=ep, **extra
         )
+        tuned = []
+        if config.moe_deepep_autotune:
+            from megatron.core.transformer.moe import deepep_autotune
+
+            tune = deepep_autotune._tune
+
+            def record(*args, **kwargs):
+                result = tune(*args, **kwargs)
+                tuned.append(result)
+                return result
+
+            monkeypatch.setattr(deepep_autotune, "_tune", record)
         if not HAVE_TE:
             config.moe_grouped_gemm = False
             mlp_spec = get_gpt_layer_local_submodules(num_experts=8, moe_grouped_gemm=False).mlp
@@ -2187,7 +2210,7 @@ class TestMoEModules:
             assert layer.router.is_hash_layer
             input_ids = torch.arange(4096, device="cuda").view(2, 2048) % config.hash_moe_vocab_size
             inputs = {"hidden_states": hidden, "input_ids": input_ids}
-        with deterministic_algorithms(True):
+        with deterministic_algorithms(config.deterministic_mode):
             prev_fill = torch.utils.deterministic.fill_uninitialized_memory
             try:
                 if extra.get("moe_flex_dispatcher_backend") in ("deepep", "deepepv2"):
@@ -2202,6 +2225,30 @@ class TestMoEModules:
                 )
             finally:
                 torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+        if config.moe_deepep_autotune:
+            assert len(tuned) == 1 and all(cfg is not None for cfg in tuned[0])
+
+    def test_deepep_autotune_disabled_in_deterministic_mode(self):
+        """Deterministic callers use the fixed DeepEP dispatch configuration."""
+        config = _moe_config(
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="deepep",
+            moe_deepep_autotune=True,
+        )
+        assert not config.moe_deepep_autotune
+
+    def test_deepep_autotune_rejects_fp16_before_dispatch(self):
+        """Reject the unsupported precision before initializing any DeepEP buffers."""
+        with pytest.raises(ValueError, match="DeepEP autotune requires BF16"):
+            _moe_config(
+                moe_token_dispatcher_type="flex",
+                moe_flex_dispatcher_backend="deepep",
+                moe_deepep_autotune=True,
+                deterministic_mode=False,
+                bf16=False,
+                fp16=True,
+                params_dtype=torch.float16,
+            )
 
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])
     def test_moe_layer_replay_topk_idx_replays(self, recompute):
