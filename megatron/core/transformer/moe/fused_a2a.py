@@ -120,6 +120,11 @@ def get_elastic_buffer(
     return _elastic_buffer
 
 
+def _config_kwargs(config):
+    # Keep compatibility with DeepEP builds that do not accept explicit configs.
+    return {} if config is None else {"config": config}
+
+
 class FusedDispatch(torch.autograd.Function):
     """Fused dispatch operation for MoE routing combining computation and communication."""
 
@@ -133,6 +138,7 @@ class FusedDispatch(torch.autograd.Function):
         group,
         async_finish=False,
         allocate_on_comm_stream=False,
+        config_provider=None,
     ):
         """Forward pass of fused dispatch."""
         previous_event = None
@@ -140,6 +146,11 @@ class FusedDispatch(torch.autograd.Function):
             previous_event = EventOverlap(EventHandle())
         # Calculate layout before actual dispatch
         buffer = get_buffer(group, get_hidden_bytes(x))
+        dispatch_config, ctx.combine_config = (
+            config_provider(buffer, x, topk=token_indices.shape[-1], num_experts=num_experts)
+            if config_provider is not None
+            else (None, None)
+        )
         (
             num_tokens_per_rank,
             num_tokens_per_rdma_rank,
@@ -175,6 +186,7 @@ class FusedDispatch(torch.autograd.Function):
             previous_event=event,  # wait in deepep::intra/inter_dispatch
             async_finish=async_finish,
             allocate_on_comm_stream=allocate_on_comm_stream,
+            **_config_kwargs(dispatch_config),
         )
 
         # Make sure current stream is synchronized
@@ -207,29 +219,44 @@ class FusedDispatch(torch.autograd.Function):
             previous_event=previous_event,
             async_finish=ctx.async_finish,
             allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+            **_config_kwargs(ctx.combine_config),
         )
         # Make sure current stream is synchronized
         if ctx.async_finish:
             after_event.current_stream_wait()
-        return grad_x, None, grad_token_probs, None, None, None, None
+        return (grad_x, None, grad_token_probs, None, None, None, None, None)[
+            : len(ctx.needs_input_grad)
+        ]
 
 
 class FusedCombine(torch.autograd.Function):
     """Fused combine operation for MoE output combining computation and communication."""
 
     @staticmethod
-    def forward(ctx, x, group, handle, async_finish=False, allocate_on_comm_stream=False):
+    def forward(
+        ctx,
+        x,
+        group,
+        handle,
+        async_finish=False,
+        allocate_on_comm_stream=False,
+        config_provider=None,
+    ):
         """Forward pass of fused combine."""
         previous_event = None
         if async_finish:
             previous_event = EventOverlap(EventHandle())
         buffer = get_buffer(group, get_hidden_bytes(x))
+        ctx.dispatch_config, combine_config = (
+            config_provider(buffer, x) if config_provider is not None else (None, None)
+        )
         combined_x, _, after_event = buffer.combine(
             x,
             handle=handle,
             async_finish=async_finish,
             previous_event=previous_event,
             allocate_on_comm_stream=allocate_on_comm_stream,
+            **_config_kwargs(combine_config),
         )
         # Make sure current stream is synchronized
         if async_finish:
@@ -254,11 +281,12 @@ class FusedCombine(torch.autograd.Function):
             previous_event=previous_event,
             async_finish=ctx.async_finish,
             allocate_on_comm_stream=ctx.allocate_on_comm_stream,
+            **_config_kwargs(ctx.dispatch_config),
         )
         # Make sure current stream is synchronized
         if ctx.async_finish:
             after_event.current_stream_wait()
-        return grad_x, None, None, None, None
+        return (grad_x, None, None, None, None, None)[: len(ctx.needs_input_grad)]
 
 
 if HAVE_DEEP_EP:
@@ -271,6 +299,7 @@ if HAVE_DEEP_EP:
         group,
         async_finish=False,
         allocate_on_comm_stream=False,
+        config_provider=None,
     ):
         """Perform fused dispatch operation if deep_ep is available.
 
@@ -280,7 +309,9 @@ if HAVE_DEEP_EP:
             token_probs: Token routing probabilities [num_tokens, topk]
             num_experts: Number of experts
             group: Process group
-            previous_event: Previous CUDA event
+            async_finish: Queue communication and wait on its completion event.
+            allocate_on_comm_stream: Allocate outputs on the communication stream.
+            config_provider: Optional callable returning the dispatch and combine configs.
 
         Returns:
             Result of FusedDispatch
@@ -293,21 +324,28 @@ if HAVE_DEEP_EP:
             group,
             async_finish,
             allocate_on_comm_stream,
+            config_provider,
         )
 
-    def fused_combine(x, group, handle, async_finish=False, allocate_on_comm_stream=False):
+    def fused_combine(
+        x, group, handle, async_finish=False, allocate_on_comm_stream=False, config_provider=None
+    ):
         """Perform fused combine operation if deep_ep is available.
 
         Args:
             x: Input tensor
             group: Process group
             handle: Communication handle
-            previous_event: Previous CUDA event
+            async_finish: Queue communication and wait on its completion event.
+            allocate_on_comm_stream: Allocate outputs on the communication stream.
+            config_provider: Optional callable looking up configs for this buffer and tensor.
 
         Returns:
             Result of FusedCombine
         """
-        return FusedCombine.apply(x, group, handle, async_finish, allocate_on_comm_stream)
+        return FusedCombine.apply(
+            x, group, handle, async_finish, allocate_on_comm_stream, config_provider
+        )
 
     def set_deepep_num_sms(num_sms):
         """Sets the number of SMs to use for DeepEP"""

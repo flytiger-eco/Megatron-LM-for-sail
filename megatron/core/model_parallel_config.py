@@ -457,7 +457,7 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te', 'linear'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'linear', 'fla'] = 'native'
     """
     Specifies the implementation of cross-entropy loss fusion.
 
@@ -465,6 +465,7 @@ class ModelParallelConfig:
     - 'native': Uses MCore-based cross-entropy loss fusion (default).
     - 'te': Uses the parallel cross-entropy loss implementation from the Transformer Engine library.
     - 'linear': Uses a linear-cross-entropy fusion approach.
+    - 'fla': Uses FLA's Triton vocab-parallel cross entropy (optional dependency).
     """
 
     tp_comm_overlap_disable_qkv: bool = False

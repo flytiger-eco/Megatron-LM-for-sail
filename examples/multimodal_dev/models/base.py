@@ -174,6 +174,10 @@ class MultimodalModel(MegatronModule):
         assert len(input_tensor) == 1
         self.language_model.set_input_tensor(input_tensor[0])
 
+    def _run_vision_encoder(self, pixel_values: Tensor, image_grid_thw: Optional[Tensor]):
+        """Run the local vision model for a batch with pixels."""
+        return self.vision_model(pixel_values, image_grid_thw)
+
     def _scatter_vision_embeddings(
         self, input_ids: Tensor, text_embeddings: Tensor, vision_embeddings: Tensor
     ) -> Tensor:
@@ -383,7 +387,7 @@ class MultimodalModel(MegatronModule):
         if self.pre_process:
             vision_embeddings = None
             if self.vision_model is not None and pixel_values is not None:
-                vision_embeddings = self.vision_model(pixel_values, image_grid_thw)
+                vision_embeddings = self._run_vision_encoder(pixel_values, image_grid_thw)
 
             if decoder_input is None and self.language_model is not None:
                 text_embeddings = self.language_model.embedding(

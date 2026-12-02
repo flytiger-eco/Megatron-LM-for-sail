@@ -149,6 +149,8 @@ class Qwen35VLVisionSelfAttention(SelfAttention):
     while keeping the change local to this class.
     """
 
+    rotary_apply = staticmethod(_apply_rope_fp32_no_cp)
+
     def forward(self, *args, **kwargs):
         import megatron.core.transformer.attention as _attn_mod
 
@@ -160,7 +162,7 @@ class Qwen35VLVisionSelfAttention(SelfAttention):
         # Save/restore of a module global: exception-safe and reentrancy-safe, but not
         # thread-safe — concurrent forwards from separate Python threads would race.
         _orig = _attn_mod.apply_rotary_pos_emb
-        _attn_mod.apply_rotary_pos_emb = _apply_rope_fp32_no_cp
+        _attn_mod.apply_rotary_pos_emb = self.rotary_apply
         try:
             return super().forward(*args, **kwargs)
         finally:

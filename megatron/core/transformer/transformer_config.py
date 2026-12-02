@@ -1505,6 +1505,11 @@ class TransformerConfig(ModelParallelConfig):
     Unifies the deprecated per-backend moe_{deepep,hybridep}_num_sms knobs (routed in
     __post_init__)."""
 
+    moe_deepep_autotune: bool = field(
+        default=False, metadata={"argparse_meta": {"arg_names": ["--enable-deepep-autotune"]}}
+    )
+    """Tune legacy DeepEP dispatch and combine chunk sizes on the first real dispatch."""
+
     moe_deepep_num_sms: Optional[int] = None
     """DEPRECATED: use moe_flex_dispatcher_num_sms. Number of SMs to use for DeepEP (historical
     default 20). If set, routed to moe_flex_dispatcher_num_sms in __post_init__."""
@@ -2660,6 +2665,14 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        if (
+            self.deterministic_mode
+            and self.cross_entropy_loss_fusion
+            and self.cross_entropy_fusion_impl == "fla"
+        ):
+            warn_single_rank("FLA cross entropy fusion is disabled in deterministic mode.")
+            self.cross_entropy_loss_fusion = False
+
         # Dynamic CP can assign a multi-rank group even when configured CP is one.
         has_context_parallelism = self.context_parallel_size > 1 or self.dynamic_context_parallel
 
@@ -3946,6 +3959,16 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.moe_use_norm_before_up_proj and self.moe_latent_size is None:
             raise ValueError("moe_use_norm_before_up_proj requires moe_latent_size to be set.")
+
+        if self.deterministic_mode and self.moe_deepep_autotune:
+            warn_single_rank("DeepEP autotune is disabled in deterministic mode.")
+            self.moe_deepep_autotune = False
+        if self.moe_deepep_autotune and (
+            self.num_moe_experts is None
+            or self.moe_token_dispatcher_type != "flex"
+            or self.moe_flex_dispatcher_backend != "deepep"
+        ):
+            raise ValueError("DeepEP autotune requires MoE with the legacy DeepEP flex dispatcher")
 
         # moe_deepep_num_sms / moe_hybridep_num_sms are deprecated and unified into
         # moe_flex_dispatcher_num_sms. If either is set, route it (an explicit

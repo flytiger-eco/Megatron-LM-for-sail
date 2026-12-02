@@ -95,7 +95,7 @@ class Qwen35VLModel(MultimodalModel):
             vkw["spatial_merge_size"] = spatial_merge_size
             vkw["out_hidden_size"] = language_config.hidden_size
 
-            vision_encoder = Qwen35VLVisionEncoder(
+            vision_encoder = self._build_vision_encoder(
                 config=vision_config,
                 transformer_layer_spec=vision_spec,
                 in_channels=vkw["in_channels"],
@@ -127,6 +127,10 @@ class Qwen35VLModel(MultimodalModel):
             post_process=post_process,
             vp_stage=vp_stage,
         )
+
+    def _build_vision_encoder(self, **kwargs):
+        """Construct the encoder for the first pipeline stage."""
+        return Qwen35VLVisionEncoder(**kwargs)
 
     def compute_position_ids(
         self,
