@@ -484,7 +484,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         "tokenizer_dependencies": tokenizer_dependencies(root, model_config, entries[0]),
         "budget_seconds": seconds,
         "action_minutes": math.ceil(seconds / 60) + 30,
-        "job_minutes": math.ceil(seconds / 60) + 45,
+        "job_minutes": 7200,
         "max_attempts": 3,
         "assets": input_assets(model_config),
     }

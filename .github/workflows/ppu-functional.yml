@@ -119,6 +119,7 @@ jobs:
           host_volumes: ${{ secrets.PPU_HOST_VOLUMES }}
           source_dir: /opt/megatron-lm
           artifact_paths: .ppu-ci
+          timeout_scope: execution
           timeout_minutes: ${{ matrix.action_minutes }}
           cleanup_policy: always
           dmesg_policy: on_failure

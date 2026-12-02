@@ -48,6 +48,15 @@ the pinned target SHA.
 
 ## Retrying and manually testing a PR
 
+PPU Build, UT, and FT use `timeout_scope: execution`: queueing has no action-level
+deadline, and the execution budget starts when the first worker is scheduled,
+including image startup and initialization.
+Manual cancellation still cleans up resources. The six Quick UT groups receive
+10, 8, 16, 8, 14, and 14 minutes (70 total), with an 80-minute execution budget.
+Self-hosted job timeouts use GitHub's five-day platform maximum. Platform limits
+and credential expiry still apply; indefinite waiting with successful post-processing
+cannot be guaranteed.
+
 For transient infrastructure failures, use GitHub's **Re-run failed jobs** to reuse successful builds.
 **Re-run all jobs** revalidates the PR and plans against the current target branch and scope labels.
 The retrying user must have repository write access. An old run cannot overwrite a newer run;
