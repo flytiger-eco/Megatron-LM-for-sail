@@ -422,7 +422,7 @@ def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
                 "environment": "dev",
                 "bucket": "PR representative suite",
                 "cards": 8,
-                "action_minutes": 80,
+                "action_minutes": 120,
                 "job_minutes": 7200,
             }
         ]

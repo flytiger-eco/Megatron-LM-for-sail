@@ -52,7 +52,7 @@ PPU Build, UT, and FT use `timeout_scope: execution`: queueing has no action-lev
 deadline, and the execution budget starts when the first worker is scheduled,
 including image startup and initialization.
 Manual cancellation still cleans up resources. The six Quick UT groups receive
-10, 8, 16, 8, 14, and 14 minutes (70 total), with an 80-minute execution budget.
+10, 8, 16, 8, 14, and 14 minutes (70 total), with a 120-minute execution budget.
 Self-hosted job timeouts use GitHub's five-day platform maximum. Platform limits
 and credential expiry still apply; indefinite waiting with successful post-processing
 cannot be guaranteed.
