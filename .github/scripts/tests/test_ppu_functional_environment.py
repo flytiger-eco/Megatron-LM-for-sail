@@ -24,6 +24,8 @@ environment = functional.module_from_path(
 def tool_environment(tmp_path, monkeypatch):
     bundle = tmp_path / "bundle"
     bundle.mkdir()
+    (bundle / "ppu-requirements.txt").write_text("emerging-optimizers==0.3.0\n")
+    expected_packages = environment.training_packages(bundle)
     site = tmp_path / "site"
     site.mkdir()
     local = tmp_path / "usr-local-bin"
@@ -37,7 +39,7 @@ def tool_environment(tmp_path, monkeypatch):
                 "metadata": {"name": name.replace("-", "_"), "version": version},
                 "download_info": {"url": f"https://pkg.flytiger-eco.com/{name}.whl"},
             }
-            for name, version in environment.TRAINING_PACKAGES.items()
+            for name, version in expected_packages.items()
         ],
     }
     (bundle / "functional-package-install.json").write_text(json.dumps(installation))
@@ -90,7 +92,7 @@ def tool_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(
         environment.importlib.metadata,
         "version",
-        lambda name: environment.TRAINING_PACKAGES.get(name, "fixture"),
+        lambda name: expected_packages.get(name, "fixture"),
     )
     training_modules = {
         name: SimpleNamespace(
@@ -246,7 +248,9 @@ def test_compiler_probe_uses_real_isolated_cpu_interpreter(tmp_path, monkeypatch
     assert os.environ["TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL"] == "1"
 
 
-@pytest.mark.parametrize(("launcher", "devices"), [("torchrun", 1), ("torchrun", 8), ("ft_launcher", 8)])
+@pytest.mark.parametrize(
+    ("launcher", "devices"), [("torchrun", 1), ("torchrun", 8), ("ft_launcher", 8)]
+)
 def test_prepare_attests_prebuilt_tools_without_installing_dependencies(
     tool_environment, launcher, devices, monkeypatch
 ):
@@ -275,7 +279,7 @@ def test_prepare_attests_prebuilt_tools_without_installing_dependencies(
     assert report["identity"] == manifest["identity"] and report["devices"] == devices
     delivery = json.loads((bundle / "runtime-image.json").read_text())
     assert {field: report[field] for field in delivery} == delivery
-    assert report["training_dependencies"]["packages"] == environment.TRAINING_PACKAGES
+    assert report["training_dependencies"]["packages"] == environment.training_packages(bundle)
     assert environment.TRAINING_PACKAGES.items() <= report["packages"].items()
     assert report["training_dependencies"]["emerging_optimizers_enabled"]
     layer_norm = report["training_dependencies"]["apex_layer_norm"]
@@ -347,7 +351,7 @@ def test_functional_image_evidence_requires_job_identities(tool_environment, mon
     assert not (bundle / "reports/functional-environment.json").exists()
 
 
-@pytest.mark.parametrize("name", environment.TRAINING_PACKAGES)
+@pytest.mark.parametrize("name", [*environment.TRAINING_PACKAGES, "emerging-optimizers"])
 @pytest.mark.parametrize("damage", ["missing", "version"])
 def test_training_dependency_missing_or_wrong_version_fails(
     tool_environment, monkeypatch, name, damage
@@ -534,3 +538,41 @@ def test_invalid_runtime_environment_fails_before_training(tool_environment, mon
     with pytest.raises(ValueError):
         environment.check(bundle, manifest, bundle / "reports")
     assert not (bundle / "reports/functional-environment.json").exists()
+
+
+@pytest.mark.parametrize(
+    "required,installed", [("0.3.0", "0.3.0"), ("0.5.0", "0.5.0"), ("0.5.0", "0.3.0")]
+)
+def test_optimizer_version_follows_build_requirements(
+    tool_environment, monkeypatch, required, installed
+):
+    bundle, *_ = tool_environment
+    (bundle / "ppu-requirements.txt").write_text(f"emerging-optimizers=={required}\n")
+    version = environment.importlib.metadata.version
+    monkeypatch.setattr(
+        environment.importlib.metadata,
+        "version",
+        lambda name: installed if name == "emerging-optimizers" else version(name),
+    )
+    if required != installed:
+        with pytest.raises(ValueError, match="emerging-optimizers"):
+            environment.check_training_dependencies(bundle)
+    else:
+        report = environment.check_training_dependencies(bundle)
+        assert report["packages"]["emerging-optimizers"] == required
+        assert "emerging-optimizers" in report["download_sources"]
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [
+        "",
+        "emerging-optimizers>=0.3.0\n",
+        "emerging-optimizers==0.3.*\n",
+        "emerging-optimizers==0.3.0\nemerging-optimizers==0.5.0\n",
+    ],
+)
+def test_optimizer_build_requirement_must_be_one_exact_version(tmp_path, requirements):
+    (tmp_path / "ppu-requirements.txt").write_text(requirements)
+    with pytest.raises(ValueError):
+        environment.training_packages(tmp_path)

@@ -401,8 +401,11 @@ def test_recipe_changes_cannot_silently_drop_workloads(tmp_path, monkeypatch, mu
         ci.unit_cases({"suite_family": "nvidia-dev", "repeat": 1, "timeout": 30})
 
 
+@pytest.mark.parametrize("optimizer_version", ["0.3.0", "0.5.0"])
 @pytest.mark.parametrize("test_kind", [None, "unit", "functional"])
-def test_pla_installation_preserves_runtime_constraints(tmp_path, monkeypatch, test_kind):
+def test_pla_installation_preserves_runtime_constraints(
+    tmp_path, monkeypatch, test_kind, optimizer_version
+):
     script = (ROOT / ".github/docker/Dockerfile.ppu-ci").read_text()
     block = next(
         block for block in re.findall(r"<<'PY'\n(.*?)\nPY", script, re.S) if "native =" in block
@@ -419,7 +422,13 @@ def test_pla_installation_preserves_runtime_constraints(tmp_path, monkeypatch, t
     artifact = tmp_path / ".ppu-ci"
     artifact.mkdir()
     (artifact / "manifest.json").write_text(json.dumps({"test_kind": test_kind}))
-    (tmp_path / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
+    project = (ROOT / "pyproject.toml").read_text()
+    project = re.sub(
+        r'(emerging_optimizers = \{[^\n]*rev = ")v[^"\n]+',
+        lambda match: match[1] + "v" + optimizer_version,
+        project,
+    )
+    (tmp_path / "pyproject.toml").write_text(project)
     exec(compile(block, "ppu-native-requirements", "exec"), {})
     requirements = (tmp_path / "ppu-requirements.txt").read_text().splitlines()
     constraints = (tmp_path / "constraints.txt").read_text().splitlines()
@@ -431,7 +440,7 @@ def test_pla_installation_preserves_runtime_constraints(tmp_path, monkeypatch, t
     assert not any(line.startswith("fla==") for line in requirements)
     for requirement in (
         "flash-linear-attention==0.4.1+v0.1.0.ppu2.2.0",
-        "emerging-optimizers==0.3.0",
+        f"emerging-optimizers=={optimizer_version}",
     ):
         assert requirement in requirements
     dockerfile = (ROOT / ".github/docker/Dockerfile.ppu-ci").read_text()
@@ -999,3 +1008,31 @@ def test_bundle_workflow_digest_and_run_scoping():
     script = (ROOT / ".github/scripts/ppu_ci_build.sh").read_text()
     assert script.index("seal-bundle") > script.index("verify-image")
     assert "tar -czf .ppu-ci/environment.tar.gz" not in script
+
+
+@pytest.mark.parametrize(
+    "repository,revision",
+    [
+        ("https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git", "main"),
+        (
+            "https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git",
+            "81f30e48a82fde4574f21b1709ad50d3edc7e9ed",
+        ),
+        ("https://example.com/other.git", "v0.5.0"),
+    ],
+)
+def test_optimizer_source_requires_upstream_release(tmp_path, monkeypatch, repository, revision):
+    script = (ROOT / ".github/docker/Dockerfile.ppu-ci").read_text()
+    block = next(
+        block for block in re.findall(r"<<'PY'\n(.*?)\nPY", script, re.S) if "native =" in block
+    )
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.uv.sources]\nemerging_optimizers = { git = "'
+        + repository
+        + '", rev = "'
+        + revision
+        + '" }\n'
+    )
+    with pytest.raises(RuntimeError, match="release tag"):
+        exec(compile(block, "ppu-native-requirements", "exec"), {})

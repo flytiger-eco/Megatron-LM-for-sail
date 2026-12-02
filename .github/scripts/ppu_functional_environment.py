@@ -12,6 +12,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from packaging.requirements import Requirement
+from packaging.version import Version
+
 NAMESPACE_PTH = "00-ppu-functional-google-namespace.pth"
 # Build a complete PEP 420 namespace first so inherited nspkg startup hooks cannot pin
 # google to the system directory.
@@ -23,7 +26,6 @@ TRAINING_PACKAGES = {
     "causal-conv1d": "1.7.0+v0.1.0.ppu2.2.0",
     "flash-linear-attention": "0.4.1+v0.1.0.ppu2.2.0",
     "fla-core": "0.4.1+v0.1.0.ppu2.2.0",
-    "emerging-optimizers": "0.3.0",
     "apex": "24.4.1+v0.1.0.ppu2.2.0",
 }
 TRAINING_IMPORTS = {
@@ -79,12 +81,38 @@ def check_apex_layer_norm() -> dict:
     }
 
 
+def training_packages(bundle: Path) -> dict:
+    """Use the same exact optimizer requirement that built the attested environment."""
+    requirements = [
+        Requirement(line)
+        for line in (bundle / "ppu-requirements.txt").read_text().splitlines()
+        if line.strip()
+    ]
+    emerging = [
+        r for r in requirements if r.name.lower().replace("_", "-") == "emerging-optimizers"
+    ]
+    if len(emerging) != 1:
+        raise ValueError("Expected one resolved emerging-optimizers requirement")
+    requirement = emerging[0]
+    specs = list(requirement.specifier)
+    if (
+        requirement.url
+        or requirement.marker
+        or requirement.extras
+        or len(specs) != 1
+        or specs[0].operator != "=="
+    ):
+        raise ValueError("Expected an exact emerging-optimizers version")
+    return {**TRAINING_PACKAGES, "emerging-optimizers": str(Version(specs[0].version))}
+
+
 def check_training_dependencies(bundle: Path) -> dict:
     """Build and the Pod both check real imports; a package name or a swallowed
     ImportError is not enough to pass.
     """
     packages = {}
-    for name, expected in TRAINING_PACKAGES.items():
+    expected_packages = training_packages(bundle)
+    for name, expected in expected_packages.items():
         installed = importlib.metadata.version(name)
         if installed != expected:
             raise ValueError(
@@ -116,7 +144,7 @@ def check_training_dependencies(bundle: Path) -> dict:
     sources = {
         item["metadata"]["name"].lower().replace("_", "-"): item["download_info"]
         for item in installation["install"]
-        if item["metadata"]["name"].lower().replace("_", "-") in TRAINING_PACKAGES
+        if item["metadata"]["name"].lower().replace("_", "-") in expected_packages
     }
     return {
         "packages": packages,
@@ -340,7 +368,10 @@ def check(bundle: Path, manifest: dict, output: Path, *, devices: int = 8):
     visible_devices = torch.cuda.device_count()
     if not torch.cuda.is_available() or visible_devices != devices:
         raise ValueError(f"Expected {devices} visible PPU devices, found {visible_devices}")
-    if int(os.environ.get("NPROC_PER_NODE", str(devices))) != devices or int(os.environ.get("NNODES", "1")) != 1:
+    if (
+        int(os.environ.get("NPROC_PER_NODE", str(devices))) != devices
+        or int(os.environ.get("NNODES", "1")) != 1
+    ):
         raise ValueError(f"Expected one node with {devices} processes")
     # Upstream uses this path for the empty initial load only, never to save these cases.
     empty = Path("/tmp/checkpoints")
