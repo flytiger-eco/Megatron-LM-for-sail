@@ -21,6 +21,8 @@ from statistics import mean
 import torch
 import torch.distributed as dist
 
+from megatron.core.tuning.policy import use_deterministic_mode
+
 logger = logging.getLogger(__name__)
 _WORKLOAD_TOKENS = 4096
 _TIMED_ITERATIONS = 20
@@ -161,6 +163,8 @@ def _tune(buffer, x, topk, num_experts):
 
 def get_tuned_configs(buffer, x, *, topk=None, num_experts=None):
     """Reuse the tuned sizes associated with this production buffer and tensor layout."""
+    if use_deterministic_mode():
+        return None, None
     key = (x.shape[-1], x.dtype, buffer.num_sms)
     configs = getattr(buffer, "_megatron_tuned_configs", None)
     if configs is None:

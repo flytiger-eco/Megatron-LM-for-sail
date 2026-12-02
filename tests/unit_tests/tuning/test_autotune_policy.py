@@ -35,6 +35,37 @@ class _Config:
         self.pre_hook = pre_hook
 
 
+@pytest.mark.parametrize("warm_cache", [False, True])
+def test_deepep_runtime_determinism_bypasses_tuned_configs(monkeypatch, warm_cache):
+    """Enabling determinism prevents both benchmarking and reuse of timed choices."""
+    import torch
+
+    from megatron.core.transformer.moe import deepep_autotune
+    from megatron.core.tuning import policy
+
+    monkeypatch.setattr(policy, "_deterministic_override", None)
+    buffer = SimpleNamespace(num_sms=24)
+    x = torch.empty((1, 8), dtype=torch.bfloat16)
+    configs = (object(), object())
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(False)
+        if warm_cache:
+            monkeypatch.setattr(deepep_autotune, "_tune", lambda *args: configs)
+            assert deepep_autotune.get_tuned_configs(buffer, x, topk=2, num_experts=4) == configs
+
+        def unexpected_tune(*args):
+            pytest.fail("Deterministic mode must not benchmark DeepEP configurations")
+
+        monkeypatch.setattr(deepep_autotune, "_tune", unexpected_tune)
+        torch.use_deterministic_algorithms(True)
+        assert deepep_autotune.get_tuned_configs(buffer, x, topk=2, num_experts=4) == (None, None)
+        assert deepep_autotune.get_tuned_configs(buffer, x) == (None, None)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
 class _Autotuner:
     """Stand-in for ``triton.runtime.autotuner.Autotuner``."""
 
