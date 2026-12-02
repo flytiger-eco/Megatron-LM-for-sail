@@ -24,7 +24,7 @@ jobs:
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
     runs-on: ubuntu-latest
     environment: ppu-ci
-    timeout-minutes: 180
+    timeout-minutes: 360
     permissions:
       contents: read
       packages: write
