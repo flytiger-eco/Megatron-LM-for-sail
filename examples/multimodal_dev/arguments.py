@@ -16,6 +16,12 @@ def add_multimodal_args(parser):
         help="Model architecture. Available: qwen35_vl",
     )
     group.add_argument(
+        "--qwen35-implementation",
+        choices=("native", "sail"),
+        default="native",
+        help="Qwen3.5-VL model implementation; native preserves the upstream vision path.",
+    )
+    group.add_argument(
         "--model-variant",
         type=str,
         default="proxy",

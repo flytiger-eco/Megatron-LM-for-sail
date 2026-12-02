@@ -40,7 +40,9 @@ from megatron.training.training import validate_vision_flops_metadata
 from megatron.training.utils import start_memory_history_recording
 
 
-def model_provider(pre_process: bool = True, post_process: bool = True, **kwargs):
+def model_provider(
+    pre_process: bool = True, post_process: bool = True, *, model_registry=None, **kwargs
+):
     """Build a multimodal model from ``--model-arch``.
 
     The language ``TransformerConfig`` is built from CLI args so that
@@ -51,14 +53,17 @@ def model_provider(pre_process: bool = True, post_process: bool = True, **kwargs
     args = get_args()
     model_arch = getattr(args, "model_arch", "qwen35_vl")
 
-    from examples.multimodal_dev.models import MODEL_REGISTRY
+    if model_registry is None:
+        from examples.multimodal_dev.models import MODEL_REGISTRY
 
-    if model_arch not in MODEL_REGISTRY:
+        model_registry = MODEL_REGISTRY
+
+    if model_arch not in model_registry:
         raise ValueError(
-            f"Unknown model arch '{model_arch}'. " f"Available: {list(MODEL_REGISTRY.keys())}"
+            f"Unknown model arch '{model_arch}'. " f"Available: {list(model_registry)}"
         )
 
-    registry = MODEL_REGISTRY[model_arch]
+    registry = model_registry[model_arch]
 
     # --- language config (generic + model-specific post-processing) ---
     language_config = core_transformer_config_from_args(args)
@@ -129,7 +134,7 @@ def _resolve_provider_fn(provider_fn):
     return provider_fn
 
 
-def datasets_provider(train_val_test_num_samples, vp_stage=None):
+def datasets_provider(train_val_test_num_samples, vp_stage=None, *, model_registry=None):
     """Dataset provider dispatcher.
 
     Routes to the dataset factory registered for the current
@@ -142,14 +147,17 @@ def datasets_provider(train_val_test_num_samples, vp_stage=None):
     model_arch = getattr(args, "model_arch", "qwen35_vl")
     provider = getattr(args, "dataset_provider", "mock")
 
-    from examples.multimodal_dev.models import MODEL_REGISTRY
+    if model_registry is None:
+        from examples.multimodal_dev.models import MODEL_REGISTRY
 
-    if model_arch not in MODEL_REGISTRY:
+        model_registry = MODEL_REGISTRY
+
+    if model_arch not in model_registry:
         raise ValueError(
-            f"Unknown model arch '{model_arch}'. " f"Available: {list(MODEL_REGISTRY.keys())}"
+            f"Unknown model arch '{model_arch}'. " f"Available: {list(model_registry)}"
         )
 
-    registry = MODEL_REGISTRY[model_arch]
+    registry = model_registry[model_arch]
     available = registry.get("dataset_providers", {})
 
     if provider not in available:
