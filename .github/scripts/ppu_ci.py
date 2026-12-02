@@ -103,11 +103,13 @@ def select_config(event: dict, event_name: str, inputs: dict) -> dict:
         if ref not in policy.REFS:
             raise ValueError("Manual dispatch is only allowed on main")
         number, sha, base = (inputs.get(key, "") for key in ("pr_number", "pr_sha", "pr_base_sha"))
-        if any((number, sha, base)) and not all((number, sha, base)):
-            raise ValueError("The PR number and full head/base SHAs must be provided together")
+        if (sha or base) and not all((number, sha, base)):
+            raise ValueError("Optional head/base SHAs must be provided together with the PR number")
         if number:
             positive(number, "PR number", 10**9)
-            if any(not re.fullmatch(r"[0-9a-fA-F]{40}", str(value)) for value in (sha, base)):
+            if sha and any(
+                not re.fullmatch(r"[0-9a-fA-F]{40}", str(value)) for value in (sha, base)
+            ):
                 raise ValueError("PR SHAs must be full 40-character hexadecimal strings")
             family, trigger = "nvidia-dev", "pr"
             config.update(build=True, unit_test=True, repeat=1)

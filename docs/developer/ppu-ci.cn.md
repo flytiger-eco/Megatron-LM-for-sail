@@ -38,6 +38,24 @@ flowchart TD
 并在排队后复查，防止旧提交的结果用于新提交。SAIL 保留 `pull_request_target` 入口，
 没有接入 NVIDIA copy-pr-bot 或 NVIDIA runner。控制代码来自受信任分支，被测代码使用固定的 target SHA。
 
+## 重跑与手动验证 PR
+
+基础设施临时失败时，可以直接使用 GitHub 的 **Re-run failed jobs**；成功的构建会被复用。
+**Re-run all jobs** 会重新校验 PR，并按当前目标分支和测试标签生成计划。
+重跑者需要仓库写权限；旧任务不能覆盖更新的任务，PR head 已变化时应运行当前 PR。
+如果部分重跑发现 base 或测试范围已变化，使用 **Re-run all jobs** 重新生成计划。
+
+需要新运行时，在 Actions → CICD Megatron-LM (PPU) → Run workflow 中选择 `main`，
+只填写 `pr_number`，其余保持默认。CI 自动读取当前 head/base SHA；
+`pr_sha` 和 `pr_base_sha` 为可选成对输入，用于固定首次请求的版本。
+
+```bash
+gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main -f pr_number=123
+```
+
+GitHub 重跑会继续使用原运行的 workflow 版本。修复合并前创建的旧运行，需要用上述入口新建一次。
+Golden 采集重跑保留原选定的源码 SHA；审核产物时以来源记录为准。
+
 ## 维护入口
 
 下表脚本均在 `.github/scripts/`，完整路径除外；只为实际平台差异保留适配，不增加通用 CI 框架。

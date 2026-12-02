@@ -103,15 +103,15 @@ def test_manual_diagnostic_skip(inputs):
     assert not ci.select_config({"ref": BRANCH}, "workflow_dispatch", inputs)["unit_test"]
 
 
-def test_manual_pr_full_requires_complete_execution():
+@pytest.mark.parametrize("pinned", [False, True])
+def test_manual_pr_full_requires_complete_execution(pinned):
     result = ci.select_config(
         {"ref": BRANCH},
         "workflow_dispatch",
         {
             "scope": "full",
             "pr_number": "7",
-            "pr_sha": SHA,
-            "pr_base_sha": BASE_SHA,
+            **({"pr_sha": SHA, "pr_base_sha": BASE_SHA} if pinned else {}),
             "build": False,
             "unit_test": False,
             "repeat": 0,
@@ -128,7 +128,6 @@ def test_manual_pr_full_requires_complete_execution():
         {"build": "maybe"},
         {"timeout": "0"},
         {"repeat": "-1"},
-        {"pr_number": "7"},
         {"pr_sha": SHA},
         {"pr_number": "7", "pr_sha": "abc"},
     ],
@@ -373,7 +372,7 @@ def test_manual_fork_authorization():
 
 
 @pytest.mark.parametrize(
-    "mutation", ["rerun", "ref", "workflow", "sha", "closed", "base", "repo", "head", "pair"]
+    "mutation", ["ref", "workflow", "sha", "closed", "base", "repo", "head", "pair"]
 )
 def test_authorization_rejects_stale_or_untrusted_inputs(mutation):
     ctx, pull, inputs = (
@@ -381,9 +380,7 @@ def test_authorization_rejects_stale_or_untrusted_inputs(mutation):
         pr(True),
         {"pr_number": "7", "pr_sha": SHA, "pr_base_sha": BASE_SHA},
     )
-    if mutation == "rerun":
-        ctx["run_attempt"] = "2"
-    elif mutation == "ref":
+    if mutation == "ref":
         ctx["ref"] = "refs/heads/ci/ppu-validation"
     elif mutation == "workflow":
         ctx["workflow_ref"] = "attacker/repo/.github/workflows/cicd-ppu.yml@" + BRANCH
@@ -423,9 +420,11 @@ def write_reports(directory, case, failed=1, skipped=False, total=5):
         for rank in range(8):
             selected = nodes if phase == "prod" else []
             tests = {
-                node: "skipped"
-                if skipped
-                else "failed" if rank == case["cards"] - 1 and i < failed else "passed"
+                node: (
+                    "skipped"
+                    if skipped
+                    else "failed" if rank == case["cards"] - 1 and i < failed else "passed"
+                )
                 for i, node in enumerate(selected)
             }
             report = {
@@ -783,9 +782,6 @@ def test_workflow_trust_and_resource_boundaries():
     control_ref = build["jobs"]["authorize"]["steps"][0]["with"]["ref"]
     assert build["jobs"]["control-environment"]["steps"][0]["with"]["ref"] == control_ref
     assert execute["jobs"]["configure"]["if"] == "inputs.allowed"
-    for name in ("build", "unit-tests"):
-        assert "github.run_attempt == 1" in execute["jobs"][name]["if"]
-    assert "github.run_attempt == 1" in ut["jobs"]["test"]["if"]
     assert ut["jobs"]["test"]["strategy"]["max-parallel"] == 1
     assert "inputs.threshold_percent" in ut["jobs"]["result"]["name"]
     for field in ("scope", "threshold_percent"):

@@ -29,7 +29,7 @@ def capture_api(path):
 
 
 @pytest.mark.parametrize("branch,sha", [("main", CONTROL_SHA), ("dev", BASE_SHA)])
-def test_capture_is_bound_to_current_source_and_fresh_run(monkeypatch, branch, sha):
+def test_capture_retry_keeps_the_selected_source(monkeypatch, branch, sha):
     request = {**CAPTURE, "functional_capture_ref": branch, "functional_capture_sha": sha}
     decision = auth.authorize({}, request, context(), capture_api)
     assert decision["target_sha"] == decision["golden_capture_sha"] == sha
@@ -41,8 +41,11 @@ def test_capture_is_bound_to_current_source_and_fresh_run(monkeypatch, branch, s
     assert auth.execution_guard(decision, capture_api)
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     assert not auth.execution_guard(decision, capture_api)
-    with pytest.raises(ValueError, match="current trusted main and source"):
-        auth.authorize({}, request, {**context(), "run_attempt": "2"}, capture_api)
+    monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "maintainer")
+    resumed = auth.resume_authorization(decision, capture_api)
+    assert auth.execution_guard(resumed, capture_api)
+    retried = auth.authorize({}, request, {**context(), "run_attempt": "2"}, capture_api)
+    assert retried["target_sha"] == sha and retried["run_attempt"] == 2
     with pytest.raises(ValueError, match="current trusted main and source"):
         auth.authorize({}, {**request, "functional_capture_sha": "d" * 40}, context(), capture_api)
 

@@ -83,15 +83,15 @@ on:
         type: string
         default: ''
       pr_number:
-        description: Maintainer-authorized PR number (provide with full SHAs)
+        description: PR number to test; current head and base are resolved automatically
         type: string
         default: ''
       pr_sha:
-        description: Reviewed full 40-character PR head SHA; new commits require reauthorization
+        description: Optional full PR head SHA; provide both SHAs to pin the initial request
         type: string
         default: ''
       pr_base_sha:
-        description: Reviewed full 40-character target branch SHA (required for PR authorization)
+        description: Optional full target branch SHA; leave both SHAs empty for the current PR
         type: string
         default: ''
       build:
@@ -165,6 +165,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() && steps.public-authorize-140.outcome == 'success' }}
         with:
+          overwrite: true
           name: ${{ inputs.artifact_prefix }}ppu-authorization
           path: .ppu-public/authorize-140/
           include-hidden-files: true
@@ -299,8 +300,7 @@ jobs:
     needs: [authorize, pr-pending, execute]
     if: >-
       always() && needs.authorize.result == 'success' &&
-      needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.pr_number != '0' &&
-      github.run_attempt == 1
+      needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.pr_number != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
