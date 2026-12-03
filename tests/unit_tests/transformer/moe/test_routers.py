@@ -880,14 +880,15 @@ class TestTop2Router:
             moe_router_aux_loss_fusion=False,
             calculate_per_token_loss=per_token,
         )
-        router = TopKRouter(config, pg_collection=get_default_pg_collection()).cuda()
+        router = TopKRouter(config, pg_collection=get_default_pg_collection()).cuda().bfloat16()
         group = router.tp_dp_cp_group  # TP1, CP1
         if group.size() < 2:
             pytest.skip("requires multiple data-parallel ranks")
         monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
-        valid = group.rank() + 1
-        total = group.size() * (group.size() + 1) // 2
-        rows = group.size() + 1 if with_padding_mask else valid
+        # Cross the BF16 exact-integer boundary even on the two-rank test runner.
+        valid = 257 + group.rank()
+        total = 257 * group.size() + group.size() * (group.size() - 1) // 2
+        rows = 257 + group.size() if with_padding_mask else valid
         scores = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float64, device="cuda")
         scores = scores.repeat(rows, 1).requires_grad_()
         routes = torch.zeros_like(scores, dtype=torch.bool)
@@ -895,6 +896,7 @@ class TestTop2Router:
         masked_scores = scores * (torch.arange(rows, device="cuda") < valid)[:, None]
         attached = router._apply_global_aux_loss(scores, masked_scores, routes, with_padding_mask)
         (attached.sum() * 0).backward()
+        assert router.global_tokens_per_expert.tolist() == [total, total, 0, 0]
 
         # Two selected experts each receive half of the global assignments.
         expected = torch.zeros_like(scores)
