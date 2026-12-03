@@ -869,6 +869,39 @@ class TestTop2Router:
         assert values[-1] > 0
 
     @pytest.mark.internal
+    @pytest.mark.parametrize("with_padding_mask", [False, True])
+    @pytest.mark.parametrize("per_token", [False, True])
+    def test_global_aux_loss_uneven_dp_gradient(self, monkeypatch, with_padding_mask, per_token):
+        """Unequal DP shards must give each valid token the centralized auxiliary gradient."""
+        config = dataclasses.replace(
+            self.transformer_config,
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_aux_loss_coeff=1.0,
+            moe_router_aux_loss_fusion=False,
+            calculate_per_token_loss=per_token,
+        )
+        router = TopKRouter(config, pg_collection=get_default_pg_collection()).cuda()
+        group = router.tp_dp_cp_group  # TP1, CP1
+        if group.size() < 2:
+            pytest.skip("requires multiple data-parallel ranks")
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+        valid = group.rank() + 1
+        total = group.size() * (group.size() + 1) // 2
+        rows = group.size() + 1 if with_padding_mask else valid
+        scores = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float64, device="cuda")
+        scores = scores.repeat(rows, 1).requires_grad_()
+        routes = torch.zeros_like(scores, dtype=torch.bool)
+        routes[:valid, :2] = True
+        masked_scores = scores * (torch.arange(rows, device="cuda") < valid)[:, None]
+        attached = router._apply_global_aux_loss(scores, masked_scores, routes, with_padding_mask)
+        (attached.sum() * 0).backward()
+
+        # Two selected experts each receive half of the global assignments.
+        expected = torch.zeros_like(scores)
+        expected[:valid, :2] = 2.0 / (group.size() if per_token else total)
+        torch.testing.assert_close(scores.grad, expected, rtol=1e-6, atol=0)
+
+    @pytest.mark.internal
     @pytest.mark.parametrize("loss_type", ["aux_loss", "seq_aux_loss", "global_aux_loss"])
     @pytest.mark.parametrize("fused", [False, True])
     @pytest.mark.parametrize("with_history", [False, True])

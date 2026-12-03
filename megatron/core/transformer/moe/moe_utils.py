@@ -306,6 +306,7 @@ def get_tokens_per_expert_and_token_count(
     topk: int = None,
     with_padding_mask: bool = False,
     *,
+    require_exact_counts: bool = False,
     reduce_groups: Optional[Sequence[torch.distributed.ProcessGroup]] = None,
 ) -> Tuple[torch.Tensor, Union[int, torch.Tensor], Union[int, torch.Tensor]]:
     """
@@ -313,6 +314,8 @@ def get_tokens_per_expert_and_token_count(
 
     ``reduce_group`` accepts one group or an ordered tuple of orthogonal groups
     (for example runtime CP followed by TP). The single-group positional API is preserved.
+    With uneven rank lengths, require_exact_counts derives the token counts from the
+    top-k assignments even when the input has no padding.
     """
     local_tokens_per_expert = routing_map.sum(dim=0)
     if reduce_groups is None:
@@ -328,11 +331,12 @@ def get_tokens_per_expert_and_token_count(
         )
         reduce_world_size *= group.size()
 
-    if with_padding_mask:
-        local_num_tokens = local_tokens_per_expert.sum() // topk
+    local_num_tokens = (
+        local_tokens_per_expert.sum() // topk if with_padding_mask else routing_map.shape[0]
+    )
+    if with_padding_mask or require_exact_counts:
         total_num_tokens = global_tokens_per_expert.sum() // topk
     else:
-        local_num_tokens = routing_map.shape[0]
         total_num_tokens = local_num_tokens * reduce_world_size
     return global_tokens_per_expert, local_num_tokens, total_num_tokens
 
