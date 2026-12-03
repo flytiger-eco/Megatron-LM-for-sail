@@ -1058,6 +1058,30 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
 
+        projection_indices = None
+        if (
+            self.config.project_only_supervised_tokens
+            and self.training
+            and inference_context is None
+            and logits is None
+            and not self.config.mtp_num_layers
+            and self.config.tensor_model_parallel_size == 1
+            and labels.ndim == 2
+            and labels.shape[0] == 1
+            and hidden_states.shape[:2] == (labels.shape[1], 1)
+        ):
+            supervised = labels >= 0
+            if loss_mask is not None:
+                if loss_mask.shape != labels.shape:
+                    raise ValueError("Loss mask must match the packed labels.")
+                supervised = supervised & (loss_mask != 0)
+            indices = supervised.reshape(-1).nonzero(as_tuple=True)[0]
+            # An all-ignored pack still runs the native head and its autograd hooks.
+            if 0 < indices.numel() < labels.numel():
+                projection_indices = indices
+                packed_shape = labels.shape
+                hidden_states = hidden_states.index_select(0, indices)
+                labels = labels.index_select(1, indices)
         output_layer_kwargs = dict(
             weight=output_weight, runtime_gather_output=runtime_gather_output
         )
@@ -1076,6 +1100,12 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 logits = self._scale_logits(logits)
             loss = self.compute_language_model_loss(labels, logits)
 
+        if projection_indices is not None:
+            loss = (
+                loss.new_zeros(packed_shape.numel())
+                .index_copy(0, projection_indices, loss.reshape(-1))
+                .view(packed_shape)
+            )
         return loss
 
     def build_schedule_plan(

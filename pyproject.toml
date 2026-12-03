@@ -16,6 +16,7 @@ include = [
 ]
 
 [tool.setuptools.package-data]
+"megatron.core.extensions" = ["sail_rtc_failure_cache.cpp"]
 "megatron.core.allocator" = ["csrc/*.cpp"]
 
 [tool.setuptools.dynamic]

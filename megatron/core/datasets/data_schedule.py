@@ -536,10 +536,12 @@ class SequencePackingPlan:
     Args:
         assignments: Sample IDs per round and rank. CP replicas reference the same pack.
         dynamic_cp: Whether to use the caller's pre-created runtime CP groups.
+        preserves_microbatches: Each round retains the input sampler's logical microbatch.
     """
 
     assignments: tuple[tuple[tuple[int, ...], ...], ...]
     dynamic_cp: bool
+    preserves_microbatches: bool = False
 
     def cp_group(
         self, round_index: int, pg_collection: ProcessGroupCollection
@@ -562,11 +564,50 @@ class SequencePackingPlan:
         return group
 
 
+def _balance_logical_microbatches(rows, replicas, micro_batch_size, capacity):
+    """Keep each contiguous global microbatch intact when its native rows fit at CP1.
+
+    Input descriptors are concatenated in DP-rank order. Each rank's single-sample
+    stream is strided by DP size in the original sampler. A native microbatch instead
+    takes a contiguous micro_batch_size-wide block per replica.
+    """
+    if len(rows) % (replicas * micro_batch_size):
+        return None
+    per_replica = len(rows) // replicas
+    lengths = dict(rows)
+    result = []
+    for start in range(0, len(rows), replicas * micro_batch_size):
+        original = []
+        for rank in range(replicas):
+            first = start + rank * micro_batch_size
+            pack = tuple(
+                rows[(index % replicas) * per_replica + index // replicas][0]
+                for index in range(first, first + micro_batch_size)
+            )
+            if sum(lengths[index] for index in pack) > capacity:
+                return None
+            original.append(pack)
+        ids = [index for pack in original for index in pack]
+        positions = {index: pos for pos, index in enumerate(ids)}
+        packs = [[] for _ in range(replicas)]
+        used = [0] * replicas
+        for index in sorted(ids, key=lambda item: -lengths[item]):
+            available = (rank for rank in range(replicas) if len(packs[rank]) < micro_batch_size)
+            rank = min(available, key=lambda rank: (used[rank], rank))
+            packs[rank].append(index)
+            used[rank] += lengths[index]
+        if max(used) <= capacity:
+            original = [tuple(sorted(pack, key=positions.__getitem__)) for pack in packs]
+        result.append(tuple(original))
+    return tuple(result)
+
+
 def build_sequence_packing_plan(
     sample_id_seqlens: Sequence[tuple[int, int]],
     config: Any,
     *,
     pg_collection: ProcessGroupCollection,
+    logical_micro_batch_size: Optional[int] = None,
 ) -> SequencePackingPlan:
     """Build a length-only plan; callers route arbitrary tensor payloads by sample ID.
 
@@ -574,6 +615,9 @@ def build_sequence_packing_plan(
         sample_id_seqlens: Globally unique sample IDs and physical packing lengths.
         config: Scheduler, capacity, and dynamic CP configuration.
         pg_collection: Caller-owned fixed pools and pre-created compute groups.
+        logical_micro_batch_size: For rank-strided single-sample inputs, balance CP1 rows
+            within native microbatches. Falls back to the configured scheduler if a row
+            needs a larger group or the batch is incomplete.
 
     Returns:
         An immutable plan that neither reads nor transfers sample payloads.
@@ -591,6 +635,31 @@ def build_sequence_packing_plan(
     if len(set(ids)) != len(ids) or any(length <= 0 for length in lengths):
         raise ValueError("Packing sample IDs must be unique and lengths must be positive.")
     scheduler = _create_packing_scheduler(config, pg_collection)
+    if logical_micro_batch_size is not None:
+        if logical_micro_batch_size < 1:
+            raise ValueError("logical_micro_batch_size must be positive")
+        if (
+            config.sequence_packing_scheduler.lower() == "default_dynamic_cp"
+            and config.dynamic_context_parallel
+            and config.min_dynamic_context_parallel_size == 1
+            and 1 in pg_collection.dynamic_cp
+            and not scheduler.pad_sequences
+            and scheduler.microbatch_group_size_per_vp_stage is None
+            and (
+                scheduler.max_num_seqs is None or logical_micro_batch_size <= scheduler.max_num_seqs
+            )
+            and (pg_collection.gtp_remat is None or pg_collection.gtp_remat.size() == 1)
+            and pg_collection.cp.size() == 1
+            and pg_collection.dp.size() == pg_collection.dp_cp.size()
+        ):
+            stages = _balance_logical_microbatches(
+                sample_id_seqlens,
+                pg_collection.dp.size(),
+                logical_micro_batch_size,
+                config.max_seqlen_per_dp_cp_rank,
+            )
+            if stages is not None:
+                return SequencePackingPlan(stages, dynamic_cp=True, preserves_microbatches=True)
     stages = scheduler.get_groups_and_subsamples(list(enumerate(lengths)))
     assignments = tuple(
         tuple(tuple(ids[index] for index in pack) for pack in stage) for stage in stages
