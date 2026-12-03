@@ -168,12 +168,35 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 )
             if pg_collection is None or pg_collection.dp_cp is None:
                 raise ValueError("Gradient usage tracking requires an explicit fixed DPxCP group.")
-            if (
-                config.tensor_model_parallel_size != 1
-                or config.pipeline_model_parallel_size != 1
+            if config.pipeline_model_parallel_size != 1:
+                raise ValueError("Gradient usage tracking requires a single pipeline stage.")
+            if config.tensor_model_parallel_size > 1 and (
+                config.context_parallel_size != 1
                 or config.expert_model_parallel_size != 1
+                or pg_collection.tp is None
+                or pg_collection.tp.size() != config.tensor_model_parallel_size
             ):
-                raise ValueError("Gradient usage tracking currently requires TP1/PP1/EP1.")
+                raise ValueError(
+                    "Tracked tensor shards require TP-local DP pools, static CP1 and EP1."
+                )
+            if (
+                config.expert_model_parallel_size > 1
+                and ddp_config.megatron_fsdp_ordered_grad_reduce
+            ):
+                raise ValueError(
+                    "Early ordered gradient reduction currently supports dense replica pools."
+                )
+            if config.expert_model_parallel_size > 1 and (
+                config.context_parallel_size != 1
+                or config.tensor_model_parallel_size != 1
+                or getattr(config, "expert_tensor_parallel_size", 1) not in (1, None)
+                or pg_collection.expt_dp is None
+                or pg_collection.ep is None
+                or pg_collection.ep.size() != config.expert_model_parallel_size
+            ):
+                raise ValueError(
+                    "Tracked experts require TP1/ETP1, static CP1 and explicit EP/EDP groups."
+                )
         log_single_rank(
             logger,
             logging.INFO,

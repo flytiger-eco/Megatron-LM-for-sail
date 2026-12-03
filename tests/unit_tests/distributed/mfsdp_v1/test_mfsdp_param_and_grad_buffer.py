@@ -242,7 +242,11 @@ def test_global_gradient_usage_includes_remote_only_parameters(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     buffer = SimpleNamespace(
-        parameter_groups=[SimpleNamespace(requires_grad=True, params=[unused, remote, local])],
+        parameter_groups=[
+            SimpleNamespace(
+                requires_grad=True, is_expert_param=False, params=[unused, remote, local]
+            )
+        ],
         param_to_name=dict(zip(parameters, ["a", "b", "c"])),
         optimizer_named_parameters=list(zip(["a", "b", "c"], masters)),
         update_main_grads=lambda: None,
@@ -440,3 +444,81 @@ def test_per_expert_2d_weights_avoid_lcm_padding():
             "params": [("layer.experts.linear_fc2", shapes["linear_fc2"])],
         },
     ]
+
+
+@pytest.mark.parametrize("edp_size", [1, 2])
+def test_expert_usage_only_crosses_expert_data_replicas(monkeypatch, edp_size):
+    dense, expert = [torch.nn.Parameter(torch.ones(1)) for _ in range(2)]
+    dense._fsdp_local_grad_used = expert._fsdp_local_grad_used = False
+    pool, edp = object(), object()
+    seen = []
+
+    def reduce(flags, *, group):
+        seen.append(group)
+        assert flags.tolist() == [0]
+        flags.fill_(1)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    monkeypatch.setattr(
+        torch.distributed, "get_world_size", lambda group: edp_size if group is edp else 8
+    )
+    buffer = SimpleNamespace(
+        parameter_groups=[
+            SimpleNamespace(requires_grad=True, is_expert_param=is_expert, params=[p])
+            for is_expert, p in [(False, dense), (True, expert)]
+        ],
+        param_to_name={dense: "shared", expert: "routed"},
+        optimizer_named_parameters=[("p", SimpleNamespace(orig_param=p)) for p in (dense, expert)],
+        update_main_grads=lambda: None,
+    )
+    model = SimpleNamespace(
+        param_and_grad_buffer=buffer,
+        device="cpu",
+        grad_usage_group=pool,
+        dist_index=SimpleNamespace(get_dp_group=lambda **_: edp),
+    )
+    MegatronFSDP._apply_global_grad_usage(model)
+    assert seen == ([pool] if edp_size == 1 else [pool, edp])
+    assert dense._fsdp_has_global_grad
+    assert expert._fsdp_has_global_grad == (edp_size > 1)
+
+
+def test_ordered_buckets_emit_ready_prefix_and_reset_between_backwards(monkeypatch):
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.ordered_gradients import _OrderedGradients
+
+    params = [torch.nn.Parameter(torch.ones(1)) for _ in range(3)]
+    groups = [
+        SimpleNamespace(
+            requires_grad=True, main_grad_buffer=object(), fsdp_unit_id=unit, params=[p]
+        )
+        for p, unit in zip(params, (2, 1, None))
+    ]
+    emitted = []
+    state = SimpleNamespace(
+        track_grad_usage=True,
+        dist_index=SimpleNamespace(use_hybrid_fsdp=False),
+        param_and_grad_buffer=SimpleNamespace(
+            parameter_groups=groups,
+            param_to_name={p: str(i) for i, p in enumerate(params)},
+            bucket_to_bucket_group={i: [i] for i in range(3)},
+        ),
+        _reduces_grad_every_backward=lambda p: True,
+        suggested_RS_queue_capacity=1,
+        grad_usage_group=object(),
+        grad_reduce_pipeline=SimpleNamespace(
+            reduce_gradients=lambda group, **kwargs: emitted.extend(id(p) for p in group)
+        ),
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda pg: 1)
+    monkeypatch.setattr(
+        torch.distributed, "all_gather_object", lambda out, value, group: out.__setitem__(0, value)
+    )
+    queue = _OrderedGradients(state)
+    for arrivals in (params[1:2], params[2:]):
+        emitted.clear()
+        queue.submit(arrivals)
+        assert not emitted
+        queue.submit(params[:1])
+        assert emitted[0] == id(params[0])
+        queue.finish(params)
+        assert emitted == list(map(id, params))

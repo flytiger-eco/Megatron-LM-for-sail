@@ -49,6 +49,9 @@ class PackedSeqParams:
     tokens_per_sample: int = None
     cp_partition_route: Optional["ThdCpRoute"] = None
     cp_scatter_cache: object = None
+    # Router-visible token counts may differ from alignment-folded attention lengths.
+    # Zero-length segments describe padding-only rows.
+    router_cu_seqlens: Optional[Tensor] = None
 
     def __post_init__(self):
         """Pre-compute seq_idx for Mamba mixer CUDA graph compatibility.
