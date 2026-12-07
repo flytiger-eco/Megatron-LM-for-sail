@@ -24,6 +24,9 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
@@ -382,41 +385,62 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             packed_seq_params,
         )
 
-        if self.gdn_pre_gated_delta_rule_fusion:
-            nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
-            seq_idx = (
-                packed_seq_params.seq_idx
-                if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-                else None
-            )
-            query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
-                qkvzba, cu_seqlens_q=cu_seqlens_q, seq_idx=seq_idx, cp_group_headwise=cp_group
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
-        else:
-            nvtx_range_push(suffix="pre_gated_delta_rule")
-            query, key, value, gate, beta, g = self.pre_gated_delta_rule(
-                qkvzba,
-                batch,
-                seq_len,
-                cp_size,
-                cp_group,
-                cu_seqlens_q,
-                packed_seq_params=packed_seq_params,
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="pre_gated_delta_rule")
+        qkv_manager = off_interface(self.offload_gdn_qkv, qkvzba, "gdn_qkv")
+        with qkv_manager as qkvzba:
+            if self.gdn_pre_gated_delta_rule_fusion:
+                nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
+                seq_idx = (
+                    packed_seq_params.seq_idx
+                    if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+                    else None
+                )
+                query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
+                    qkvzba, cu_seqlens_q=cu_seqlens_q, seq_idx=seq_idx, cp_group_headwise=cp_group
+                )
+                kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
+                nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
+            else:
+                nvtx_range_push(suffix="pre_gated_delta_rule")
+                query, key, value, gate, beta, g = self.pre_gated_delta_rule(
+                    qkvzba,
+                    batch,
+                    seq_len,
+                    cp_size,
+                    cp_group,
+                    cu_seqlens_q,
+                    packed_seq_params=packed_seq_params,
+                )
+                kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
+                nvtx_range_pop(suffix="pre_gated_delta_rule")
 
         nvtx_range_push(suffix="gated_delta_rule")
-        core_attn_out, _ = self.gated_delta_rule(
-            **kernel_inputs,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens_q,
+        kernel_inputs["q"] = qkv_manager.group_offload(kernel_inputs["q"])
+        offload_input_name = None
+        if (
+            self.offload_gdn_core_attention
+            and self.training
+            and torch.is_grad_enabled()
+        ):
+            offload_input_name = next(
+                (name for name, t in kernel_inputs.items() if t.requires_grad),
+                None,
+            )
+        core_attn_manager = off_interface(
+            offload_input_name is not None,
+            kernel_inputs[offload_input_name or "q"],
+            "gdn_core_attn",
         )
+        with core_attn_manager as offload_input:
+            kernel_inputs[offload_input_name or "q"] = offload_input
+            core_attn_out, _ = self.gated_delta_rule(
+                **kernel_inputs,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=False,
+                cu_seqlens=cu_seqlens_q,
+            )
         nvtx_range_pop(suffix="gated_delta_rule")
+        core_attn_out = core_attn_manager.group_offload(core_attn_out)
 
         if self.recompute_norm_out:
             self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
@@ -875,55 +899,76 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             packed_seq_params,
         )
 
-        if self.gdn_pre_gated_delta_rule_fusion:
-            nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
-            seq_idx = (
-                packed_seq_params.seq_idx
-                if packed_seq_params is not None
-                and packed_seq_params.qkv_format == 'thd'
-                and cp_size_chunkwise == 1
-                else None
-            )
-            fused_cu_seqlens_q = (
-                cu_seqlens_q
-                if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
-                else None
-            )
-            query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
-                qkvzba,
-                cu_seqlens_q=fused_cu_seqlens_q,
-                seq_idx=seq_idx,
-                cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
-                cp_group_headwise=cp_group_headwise,
-                strict_runtime_validation=strict_runtime_validation,
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
-        else:
-            nvtx_range_push(suffix="pre_gated_delta_rule")
-            query, key, value, gate, beta, g = self.pre_gated_delta_rule(
-                qkvzba,
-                batch,
-                seq_len_post_headwise,
-                cp_size_headwise,
-                cp_group_headwise,
-                cu_seqlens_q,
-                chunkwise_cp_context,
-                packed_seq_params=packed_seq_params,
-            )
-            kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
-            nvtx_range_pop(suffix="pre_gated_delta_rule")
+        qkv_manager = off_interface(self.offload_gdn_qkv, qkvzba, "gdn_qkv")
+        with qkv_manager as qkvzba:
+            if self.gdn_pre_gated_delta_rule_fusion:
+                nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
+                seq_idx = (
+                    packed_seq_params.seq_idx
+                    if packed_seq_params is not None
+                    and packed_seq_params.qkv_format == 'thd'
+                    and cp_size_chunkwise == 1
+                    else None
+                )
+                fused_cu_seqlens_q = (
+                    cu_seqlens_q
+                    if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+                    else None
+                )
+                query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
+                    qkvzba,
+                    cu_seqlens_q=fused_cu_seqlens_q,
+                    seq_idx=seq_idx,
+                    cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
+                    cp_group_headwise=cp_group_headwise,
+                    strict_runtime_validation=strict_runtime_validation,
+                )
+                kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
+                nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
+            else:
+                nvtx_range_push(suffix="pre_gated_delta_rule")
+                query, key, value, gate, beta, g = self.pre_gated_delta_rule(
+                    qkvzba,
+                    batch,
+                    seq_len_post_headwise,
+                    cp_size_headwise,
+                    cp_group_headwise,
+                    cu_seqlens_q,
+                    chunkwise_cp_context,
+                    packed_seq_params=packed_seq_params,
+                )
+                kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
+                nvtx_range_pop(suffix="pre_gated_delta_rule")
 
         nvtx_range_push(suffix="gated_delta_rule")
-        core_attn_out, _ = self.gated_delta_rule(
-            **kernel_inputs,
-            initial_state=None,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=False,
-            cu_seqlens=cu_seqlens_q,
-            **({"cp_context": chunkwise_cp_context} if self.gdn_backend == "fla" else {}),
+        kernel_inputs["q"] = qkv_manager.group_offload(kernel_inputs["q"])
+        offload_input_name = None
+        if (
+            self.offload_gdn_core_attention
+            and self.training
+            and torch.is_grad_enabled()
+        ):
+            offload_input_name = next(
+                (name for name, t in kernel_inputs.items() if t.requires_grad),
+                None,
+            )
+        core_attn_manager = off_interface(
+            offload_input_name is not None,
+            kernel_inputs[offload_input_name or "q"],
+            "gdn_core_attn",
         )
+        with core_attn_manager as offload_input:
+            kernel_inputs[offload_input_name or "q"] = offload_input
+            core_attn_out, _ = self.gated_delta_rule(
+                **kernel_inputs,
+                initial_state=None,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=False,
+                cu_seqlens=cu_seqlens_q,
+                **({"cp_context": chunkwise_cp_context} if self.gdn_backend == "fla" else {}),
+            )
         nvtx_range_pop(suffix="gated_delta_rule")
+        core_attn_out = core_attn_manager.group_offload(core_attn_out)
 
         if self.recompute_norm_out and self.training:
             self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
@@ -956,9 +1001,16 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             )
 
         # Output projection
-        nvtx_range_push(suffix="out_proj")
-        out, out_bias = self.out_proj(norm_out)
-        nvtx_range_pop(suffix="out_proj")
+        out_proj_manager = off_interface(
+            self.offload_gdn_out_proj and not self.recompute_norm_out,
+            norm_out,
+            "gdn_out_proj",
+        )
+        with out_proj_manager as norm_out:
+            nvtx_range_push(suffix="out_proj")
+            out, out_bias = self.out_proj(norm_out)
+            nvtx_range_pop(suffix="out_proj")
+        out = out_proj_manager.group_offload(out)
 
         if self.recompute_norm_out and self.training:
             self.norm_out_checkpoint.discard_output_and_register_recompute(out)

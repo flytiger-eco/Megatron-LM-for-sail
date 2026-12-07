@@ -426,6 +426,15 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         if self.config.recompute_granularity == "selective" and self.config.recompute_modules:
             self.recompute_norm_out = "gdn_norm_out" in self.config.recompute_modules
             self.recompute_gdn = "gdn" in self.config.recompute_modules
+        self.offload_gdn_qkv = self.config.fine_grained_activation_offloading and (
+            "gdn_qkv" in (self.config.offload_modules or ())
+        )
+        self.offload_gdn_core_attention = self.config.fine_grained_activation_offloading and (
+            "gdn_core_attn" in (self.config.offload_modules or ())
+        )
+        self.offload_gdn_out_proj = self.config.fine_grained_activation_offloading and (
+            "gdn_out_proj" in (self.config.offload_modules or ())
+        )
 
         self.out_proj = _build_with_kda_fp8_disabled(
             self.config,
@@ -452,9 +461,20 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         self, norm_out: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Apply a GDN variant's output projection to its normalized recurrence output."""
-        nvtx_range_push(suffix="out_proj")
-        out, out_bias = self.out_proj(norm_out)
-        nvtx_range_pop(suffix="out_proj")
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            FineGrainedActivationOffloadingInterface as off_interface,
+        )
+
+        out_proj_manager = off_interface(
+            self.offload_gdn_out_proj and not self.recompute_norm_out,
+            norm_out,
+            "gdn_out_proj",
+        )
+        with out_proj_manager as norm_out:
+            nvtx_range_push(suffix="out_proj")
+            out, out_bias = self.out_proj(norm_out)
+            nvtx_range_pop(suffix="out_proj")
+        out = out_proj_manager.group_offload(out)
 
         if self.recompute_norm_out:
             self.norm_out_checkpoint.discard_output_and_register_recompute(out)

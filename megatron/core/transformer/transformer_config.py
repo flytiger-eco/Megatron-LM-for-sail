@@ -4848,6 +4848,9 @@ class TransformerConfig(ModelParallelConfig):
                 "mlp_norm",
                 "qkv_linear",
                 "gdp_qkv",
+                "gdn_qkv",
+                "gdn_core_attn",
+                "gdn_out_proj",
                 "shortcut_post_norm",
             }
             invalid_modules = set(self.offload_modules) - allowed_modules
@@ -4855,6 +4858,43 @@ class TransformerConfig(ModelParallelConfig):
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            gdn_offload_modules = {"gdn_qkv", "gdn_core_attn", "gdn_out_proj"} & set(
+                self.offload_modules
+            )
+            if gdn_offload_modules:
+                if self.experimental_attention_variant not in ("gdn", "gated_delta_net"):
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading are only "
+                        "implemented for experimental_attention_variant='gdn'."
+                    )
+                if self.cuda_graph_impl != "none":
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading is not "
+                        "integrated with CUDA graphs yet; disable cuda_graph_impl or "
+                        "drop these offload modules."
+                    )
+                if (
+                    self.recompute_granularity == "selective"
+                    and self.recompute_modules
+                    and "gdn" in self.recompute_modules
+                ):
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading cannot be "
+                        "combined with selective recompute of 'gdn': the checkpointed "
+                        "forward runs without grad tracking, so the offload scopes would "
+                        "never capture activations."
+                    )
+                if (
+                    "gdn_out_proj" in self.offload_modules
+                    and self.recompute_granularity == "selective"
+                    and self.recompute_modules
+                    and "gdn_norm_out" in self.recompute_modules
+                ):
+                    raise ValueError(
+                        "gdn_out_proj offloading cannot be combined with selective "
+                        "recompute of 'gdn_norm_out': the checkpoint owns the "
+                        "normalized activation that out_proj offloads."
+                    )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
                     "attn_proj cannot be set to offload_modules alone without core_attn "
