@@ -385,7 +385,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             packed_seq_params,
         )
 
-        qkv_manager = off_interface(self.offload_gdn_qkv, qkvzba, "gdn_qkv")
+        offload_qkv = (
+            self.offload_gdn_qkv
+            and self.training
+            and torch.is_grad_enabled()
+            and qkvzba.requires_grad
+        )
+        qkv_manager = off_interface(offload_qkv, qkvzba, "gdn_qkv")
         with qkv_manager as qkvzba:
             if self.gdn_pre_gated_delta_rule_fusion:
                 nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")
@@ -899,7 +905,13 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             packed_seq_params,
         )
 
-        qkv_manager = off_interface(self.offload_gdn_qkv, qkvzba, "gdn_qkv")
+        offload_qkv = (
+            self.offload_gdn_qkv
+            and self.training
+            and torch.is_grad_enabled()
+            and qkvzba.requires_grad
+        )
+        qkv_manager = off_interface(offload_qkv, qkvzba, "gdn_qkv")
         with qkv_manager as qkvzba:
             if self.gdn_pre_gated_delta_rule_fusion:
                 nvtx_range_push(suffix="fused_streamed_pre_gated_delta_rule")

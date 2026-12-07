@@ -4862,16 +4862,41 @@ class TransformerConfig(ModelParallelConfig):
                 self.offload_modules
             )
             if gdn_offload_modules:
-                if self.experimental_attention_variant not in ("gdn", "gated_delta_net"):
+                gdn_variant = self.experimental_attention_variant in (
+                    "gdn",
+                    "gated_delta_net",
+                )
+                # Hybrid stacks can select GDN through the "G" layer symbol while
+                # experimental_attention_variant stays None.
+                hybrid_gdn = (
+                    self.experimental_attention_variant is None
+                    and "G" in (self.hybrid_layer_pattern or "")
+                )
+                if not (gdn_variant or hybrid_gdn):
                     raise ValueError(
                         "gdn_qkv, gdn_core_attn and gdn_out_proj offloading are only "
-                        "implemented for experimental_attention_variant='gdn'."
+                        "implemented for Gated Delta Net layers."
                     )
-                if self.cuda_graph_impl != "none":
+                if self.cuda_graph_impl != "none" or self.external_cuda_graph:
                     raise ValueError(
                         "gdn_qkv, gdn_core_attn and gdn_out_proj offloading is not "
-                        "integrated with CUDA graphs yet; disable cuda_graph_impl or "
-                        "drop these offload modules."
+                        "integrated with CUDA graphs yet; disable cuda_graph_impl "
+                        "(and the deprecated external_cuda_graph flag) or drop these "
+                        "offload modules."
+                    )
+                if self.recompute_granularity == "full":
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading cannot be "
+                        "combined with full recompute: the replayed forward runs without "
+                        "grad tracking, so the offload scopes would never capture "
+                        "activations and would run again during backward replay."
+                    )
+                if "gdn_qkv" in self.offload_modules and self.gdn_pre_gated_delta_rule_fusion:
+                    raise ValueError(
+                        "gdn_qkv offloading cannot be combined with "
+                        "gdn_pre_gated_delta_rule_fusion: the fused preprocessing function "
+                        "reads its saved tensors more than once and the output gate aliases "
+                        "the projection storage, so offloading it is unsafe."
                     )
                 if (
                     self.recompute_granularity == "selective"
