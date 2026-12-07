@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="420" viewBox="0 0 980 420">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="24" y="30" font-size="19" font-weight="bold" fill="#111">GDN fine-grained activation offloading — 122B-A10B, TP1/EP64, seq 8192, 8 nodes</text>
+<text x="24" y="50" font-size="12" fill="#555">blue = before this PR · orange = after this PR</text>
+<text x="24" y="96" font-size="15" font-weight="bold" fill="#222">Offloaded activation bytes per rank (MB)</text>
+<line x1="24" y1="360" x2="17024" y2="360" stroke="#999"/>
+<line x1="24" y1="360" x2="17024" y2="360" stroke="#eee"/>
+<text x="16" y="364" font-size="10" fill="#777" text-anchor="end">0</text>
+<line x1="24" y1="298" x2="17024" y2="298" stroke="#eee"/>
+<text x="16" y="302" font-size="10" fill="#777" text-anchor="end">4250</text>
+<line x1="24" y1="235" x2="17024" y2="235" stroke="#eee"/>
+<text x="16" y="239" font-size="10" fill="#777" text-anchor="end">8500</text>
+<line x1="24" y1="173" x2="17024" y2="173" stroke="#eee"/>
+<text x="16" y="177" font-size="10" fill="#777" text-anchor="end">12750</text>
+<line x1="24" y1="110" x2="17024" y2="110" stroke="#eee"/>
+<text x="16" y="114" font-size="10" fill="#777" text-anchor="end">17000</text>
+<rect x="84" y="359" width="46" height="1" fill="#9bb7d4" rx="2"/>
+<text x="107.0" y="354" font-size="11" fill="#333" text-anchor="middle">0</text>
+<rect x="136" y="229" width="46" height="131" fill="#e07b39" rx="2"/>
+<text x="159.0" y="224" font-size="11" fill="#333" text-anchor="middle">8960</text>
+<text x="133" y="376" font-size="12" fill="#333" text-anchor="middle">gdn_qkv</text>
+<rect x="242" y="359" width="46" height="1" fill="#9bb7d4" rx="2"/>
+<text x="265.0" y="354" font-size="11" fill="#333" text-anchor="middle">0</text>
+<rect x="294" y="130" width="46" height="230" fill="#e07b39" rx="2"/>
+<text x="317.0" y="125" font-size="11" fill="#333" text-anchor="middle">15680</text>
+<text x="291" y="376" font-size="12" fill="#333" text-anchor="middle">gdn_core_attn</text>
+<rect x="400" y="359" width="46" height="1" fill="#9bb7d4" rx="2"/>
+<text x="423.0" y="354" font-size="11" fill="#333" text-anchor="middle">0</text>
+<rect x="452" y="295" width="46" height="65" fill="#e07b39" rx="2"/>
+<text x="475.0" y="290" font-size="11" fill="#333" text-anchor="middle">4480</text>
+<text x="449" y="376" font-size="12" fill="#333" text-anchor="middle">gdn_out_proj</text>
+<text x="17024" y="394" font-size="11" fill="#777" text-anchor="end">MB</text>
+<text x="560" y="96" font-size="15" font-weight="bold" fill="#222">Peak GPU memory per rank (MB)</text>
+<line x1="560" y1="360" x2="150560" y2="360" stroke="#999"/>
+<line x1="560" y1="360" x2="150560" y2="360" stroke="#eee"/>
+<text x="552" y="364" font-size="10" fill="#777" text-anchor="end">0</text>
+<line x1="560" y1="298" x2="150560" y2="298" stroke="#eee"/>
+<text x="552" y="302" font-size="10" fill="#777" text-anchor="end">37500</text>
+<line x1="560" y1="235" x2="150560" y2="235" stroke="#eee"/>
+<text x="552" y="239" font-size="10" fill="#777" text-anchor="end">75000</text>
+<line x1="560" y1="173" x2="150560" y2="173" stroke="#eee"/>
+<text x="552" y="177" font-size="10" fill="#777" text-anchor="end">112500</text>
+<line x1="560" y1="110" x2="150560" y2="110" stroke="#eee"/>
+<text x="552" y="114" font-size="10" fill="#777" text-anchor="end">150000</text>
+<rect x="620" y="124" width="46" height="236" fill="#d9534f" rx="2"/>
+<text x="643.0" y="119" font-size="11" fill="#333" text-anchor="middle">141721</text>
+<rect x="672" y="174" width="46" height="186" fill="#5cb85c" rx="2"/>
+<text x="695.0" y="169" font-size="11" fill="#333" text-anchor="middle">111769</text>
+<text x="669" y="376" font-size="12" fill="#333" text-anchor="middle">peak allocated</text>
+<text x="150560" y="394" font-size="11" fill="#777" text-anchor="end">MB</text>
+<text x="24" y="402" font-size="11" fill="#777">Before: iteration 2 raised torch.OutOfMemoryError (tried to allocate 7.58 GiB for unfused fp32 logits). After: 6 iterations complete, TUNE_STATUS OK.</text>
+</svg>
