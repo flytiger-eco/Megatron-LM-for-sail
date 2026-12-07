@@ -152,6 +152,8 @@ ssm = [
 
 [dependency-groups]
 test = [
+    "pyzmq",
+    "pytest-timeout",
     "coverage",
     "nltk",
     "wrapt",
