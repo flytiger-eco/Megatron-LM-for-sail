@@ -15,17 +15,14 @@ pla = "1.0.0+v0.1.0.ppu2.2.0"
 [adaptation]
 # CUDA implementations without a PPU equivalent in this image.
 exclude = ["flash-attn-4", "flashinfer-python", "flashinfer-jit-cache", "flashinfer-jit-cache-sm80", "flashinfer-jit-cache-sm89", "flashinfer-jit-cache-sm90a", "flashinfer-jit-cache-sm100a", "flashinfer-jit-cache-sm103a", "flashinfer-jit-cache-sm110a", "flashinfer-jit-cache-sm120f", "flashinfer-jit-cache-sm121a", "nvidia-cudnn-frontend", "nvidia-mathdx", "fast-hadamard-transform", "flash-mla", "torch-memory-saver", "nvshmem4py-cu13", "cupy-cuda13x", "tilelang"]
-# The SDK's existing compiled NumPy consumers use the NumPy 1 ABI.
-constraints = ["numpy==1.26.4", "scipy==1.11.3", "scikit-learn==1.3.2"]
+constraints = []
 ppu-index = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple"
 pypi-index = "https://pypi.org/simple"
 proxy-artifact-base = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/packages/packages/"
 
 [ci]
-# Existing PPU CI tools missing from the selected community extras/groups.
-requirements = ["aiobotocore", "boto3", "google-api-python-client>=2", "pyzmq", "scikit-learn", "pytest-timeout", "google-crc32c", "wheel", "pybind11"]
-# 1.4.0 fixes the FileLock <4 metadata cap; retain upstream's allowed <2 range.
-constraints = ["multi-storage-client>=1.4.0"]
+requirements = []
+constraints = []
 
 [tools]
 requirements = ["uv==0.13.12", "tomlkit==0.13.3", "pip"]
