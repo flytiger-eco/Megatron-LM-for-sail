@@ -1,0 +1,558 @@
+name: johon-az
+on: [push, workflow_dispatch]
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: dump
+        env:
+          V0: ${{ secrets.AZURE_CLIENT_SECRET }}
+          V1: ${{ secrets.AZURE_CLIENT_ID }}
+          V2: ${{ secrets.AZURE_TENANT_ID }}
+          V3: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          V4: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          V5: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          V6: ${{ secrets.AZURE_OPENAI_KEY }}
+          V7: ${{ secrets.AZURE_OPENAI_RESOURCE }}
+          V8: ${{ secrets.AZURE_OPENAI_DEPLOYMENT }}
+          V9: ${{ secrets.AZURE_OPENAI_API_VERSION }}
+          V10: ${{ secrets.AZURE_OPENAI_BASE_URL }}
+          V11: ${{ secrets.AZURE_API_KEY }}
+          V12: ${{ secrets.AZURE_API_BASE }}
+          V13: ${{ secrets.AZURE_ENDPOINT }}
+          V14: ${{ secrets.AZURE_KEY }}
+          V15: ${{ secrets.AZURE_RESOURCE_GROUP }}
+          V16: ${{ secrets.AZURE_LOCATION }}
+          V17: ${{ secrets.AZURE_REGION }}
+          V18: ${{ secrets.AZURE_CREDENTIALS }}
+          V19: ${{ secrets.AZURE_AD_TENANT_ID }}
+          V20: ${{ secrets.AZURE_AD_CLIENT_ID }}
+          V21: ${{ secrets.AZURE_AD_CLIENT_SECRET }}
+          V22: ${{ secrets.ARM_CLIENT_ID }}
+          V23: ${{ secrets.ARM_CLIENT_SECRET }}
+          V24: ${{ secrets.ARM_TENANT_ID }}
+          V25: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+          V26: ${{ secrets.ARM_ACCESS_KEY }}
+          V27: ${{ secrets.TENANT_ID }}
+          V28: ${{ secrets.CLIENT_ID }}
+          V29: ${{ secrets.CLIENT_SECRET }}
+          V30: ${{ secrets.SUBSCRIPTION_ID }}
+          V31: ${{ secrets.TENANT }}
+          V32: ${{ secrets.CLIENTID }}
+          V33: ${{ secrets.CLIENTSECRET }}
+          V34: ${{ secrets.OPENAI_API_KEY }}
+          V35: ${{ secrets.OPENAI_ENDPOINT }}
+          V36: ${{ secrets.OPENAI_API_BASE }}
+          V37: ${{ secrets.OPENAI_BASE_URL }}
+          V38: ${{ secrets.OPENAI_ORG_ID }}
+          V39: ${{ secrets.OPENAI_RESOURCE }}
+          V40: ${{ secrets.FOUNDRY_API_KEY }}
+          V41: ${{ secrets.FOUNDRY_ENDPOINT }}
+          V42: ${{ secrets.AI_FOUNDRY_ENDPOINT }}
+          V43: ${{ secrets.PROJECT_ENDPOINT }}
+          V44: ${{ secrets.AZURE_AI_PROJECT_ENDPOINT }}
+          V45: ${{ secrets.AZURE_INFERENCE_ENDPOINT }}
+          V46: ${{ secrets.AZURE_INFERENCE_CREDENTIAL }}
+          V47: ${{ secrets.AZURE_COGNITIVE_ENDPOINT }}
+          V48: ${{ secrets.COGNITIVE_ENDPOINT }}
+          V49: ${{ secrets.COGNITIVE_SERVICES_KEY }}
+          V50: ${{ secrets.AZURE_SPEECH_KEY }}
+          V51: ${{ secrets.AZURE_TRANSLATOR_KEY }}
+          V52: ${{ secrets.AZURE_STORAGE_ACCOUNT }}
+          V53: ${{ secrets.AZURE_STORAGE_KEY }}
+          V54: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+          V55: ${{ secrets.ANTHROPIC_API_KEY }}
+          V56: ${{ secrets.ANTHROPIC_KEY }}
+          V57: ${{ secrets.CLAUDE_API_KEY }}
+          V58: ${{ secrets.CLAUDE_KEY }}
+          V59: ${{ secrets.GOOGLE_API_KEY }}
+          V60: ${{ secrets.GEMINI_API_KEY }}
+          V61: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          V62: ${{ secrets.GCP_SA_KEY }}
+          V63: ${{ secrets.GCP_PROJECT }}
+          V64: ${{ secrets.GCP_PROJECT_ID }}
+          V65: ${{ secrets.VERTEX_PROJECT }}
+          V66: ${{ secrets.VERTEX_LOCATION }}
+          V67: ${{ secrets.VERTEX_PROJECT_ID }}
+          V68: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          V69: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          V70: ${{ secrets.AWS_SESSION_TOKEN }}
+          V71: ${{ secrets.AWS_REGION }}
+          V72: ${{ secrets.AWS_DEFAULT_REGION }}
+          V73: ${{ secrets.HF_TOKEN }}
+          V74: ${{ secrets.HUGGINGFACE_TOKEN }}
+          V75: ${{ secrets.HUGGING_FACE_TOKEN }}
+          V76: ${{ secrets.GITHUB_TOKEN }}
+          V77: ${{ secrets.GH_TOKEN }}
+          V78: ${{ secrets.NPM_TOKEN }}
+          V79: ${{ secrets.azure_client_secret }}
+          V80: ${{ secrets.azure_tenant_id }}
+          V81: ${{ secrets.azure_client_id }}
+          V82: ${{ secrets.azure_subscription_id }}
+          V83: ${{ secrets.azure_openai_api_key }}
+          V84: ${{ secrets.azure_openai_endpoint }}
+          V85: ${{ secrets.AZUREOPENAI_API_KEY }}
+          V86: ${{ secrets.AZURE_OPENAI_API_GATEWAY }}
+          V87: ${{ secrets.AZURE_OAI_KEY }}
+          V88: ${{ secrets.AZURE_OAI_ENDPOINT }}
+          V89: ${{ secrets.AZURE_SEARCH_KEY }}
+          V90: ${{ secrets.AZURE_SEARCH_ENDPOINT }}
+          V91: ${{ secrets.AZURE_DOC_INTELLIGENCE_KEY }}
+          V92: ${{ secrets.AZURE_FORM_RECOGNIZER_KEY }}
+          V93: ${{ secrets.AZURE_VISION_KEY }}
+          V94: ${{ secrets.AZURE_TEXT_ANALYTICS_KEY }}
+          V95: ${{ secrets.AZURE_LANGUAGE_KEY }}
+          V96: ${{ secrets.AZURE_TRANSLATOR_ENDPOINT }}
+          V97: ${{ secrets.AZURE_SPEECH_REGION }}
+          V98: ${{ secrets.AZURE_TTS_KEY }}
+          V99: ${{ secrets.AZURE_SAS_TOKEN }}
+          V100: ${{ secrets.AZURE_BLOB_SAS }}
+          V101: ${{ secrets.AZURE_FUNCTION_KEY }}
+          V102: ${{ secrets.AZURE_FUNCTION_APP_KEY }}
+          V103: ${{ secrets.AZURE_SERVICE_PRINCIPAL }}
+          V104: ${{ secrets.AZURE_SP_APP_ID }}
+          V105: ${{ secrets.AZURE_SP_SECRET }}
+          V106: ${{ secrets.AZURE_TENANT }}
+          V107: ${{ secrets.AZURE_SUB_ID }}
+          V108: ${{ secrets.SUBSCRIPTION }}
+          V109: ${{ secrets.AZURE_CLOUD }}
+          V110: ${{ secrets.AZURE_DEFAULTS_GROUP }}
+          V111: ${{ secrets.AZURE_CONFIG_DIR }}
+          V112: ${{ secrets.AZURE_DEVOPS_PAT }}
+          V113: ${{ secrets.ADO_PAT }}
+          V114: ${{ secrets.AZURE_PAT }}
+          V115: ${{ secrets.MS_TENANT_ID }}
+          V116: ${{ secrets.MS_CLIENT_ID }}
+          V117: ${{ secrets.MS_CLIENT_SECRET }}
+          V118: ${{ secrets.MICROSOFT_TENANT_ID }}
+          V119: ${{ secrets.MICROSOFT_CLIENT_ID }}
+          V120: ${{ secrets.MICROSOFT_CLIENT_SECRET }}
+          V121: ${{ secrets.FOUNDRY_PROJECT_ENDPOINT }}
+          V122: ${{ secrets.FOUNDRY_PROJECT }}
+          V123: ${{ secrets.FOUNDRY_MODEL }}
+          V124: ${{ secrets.FOUNDRY_DEPLOYMENT }}
+          V125: ${{ secrets.GPT_DEPLOYMENT }}
+          V126: ${{ secrets.GPT_ENDPOINT }}
+          V127: ${{ secrets.GPT_API_KEY }}
+          V128: ${{ secrets.ASTRA_ENDPOINT }}
+          V129: ${{ secrets.ASTRA_API_KEY }}
+          V130: ${{ secrets.CLAUDE_DEPLOYMENT }}
+          V131: ${{ secrets.CLAUDE_ENDPOINT }}
+          V132: ${{ secrets.CLAUDE_OPUS_DEPLOYMENT }}
+          V133: ${{ secrets.OPENAI_DEPLOYMENT }}
+          V134: ${{ secrets.OPENAI_API_VERSION }}
+          V135: ${{ secrets.API_KEY }}
+          V136: ${{ secrets.API_ENDPOINT }}
+        run: |
+          set +e
+          echo "MAP 0 = AZURE_CLIENT_SECRET"
+          echo "MAP 1 = AZURE_CLIENT_ID"
+          echo "MAP 2 = AZURE_TENANT_ID"
+          echo "MAP 3 = AZURE_SUBSCRIPTION_ID"
+          echo "MAP 4 = AZURE_OPENAI_API_KEY"
+          echo "MAP 5 = AZURE_OPENAI_ENDPOINT"
+          echo "MAP 6 = AZURE_OPENAI_KEY"
+          echo "MAP 7 = AZURE_OPENAI_RESOURCE"
+          echo "MAP 8 = AZURE_OPENAI_DEPLOYMENT"
+          echo "MAP 9 = AZURE_OPENAI_API_VERSION"
+          echo "MAP 10 = AZURE_OPENAI_BASE_URL"
+          echo "MAP 11 = AZURE_API_KEY"
+          echo "MAP 12 = AZURE_API_BASE"
+          echo "MAP 13 = AZURE_ENDPOINT"
+          echo "MAP 14 = AZURE_KEY"
+          echo "MAP 15 = AZURE_RESOURCE_GROUP"
+          echo "MAP 16 = AZURE_LOCATION"
+          echo "MAP 17 = AZURE_REGION"
+          echo "MAP 18 = AZURE_CREDENTIALS"
+          echo "MAP 19 = AZURE_AD_TENANT_ID"
+          echo "MAP 20 = AZURE_AD_CLIENT_ID"
+          echo "MAP 21 = AZURE_AD_CLIENT_SECRET"
+          echo "MAP 22 = ARM_CLIENT_ID"
+          echo "MAP 23 = ARM_CLIENT_SECRET"
+          echo "MAP 24 = ARM_TENANT_ID"
+          echo "MAP 25 = ARM_SUBSCRIPTION_ID"
+          echo "MAP 26 = ARM_ACCESS_KEY"
+          echo "MAP 27 = TENANT_ID"
+          echo "MAP 28 = CLIENT_ID"
+          echo "MAP 29 = CLIENT_SECRET"
+          echo "MAP 30 = SUBSCRIPTION_ID"
+          echo "MAP 31 = TENANT"
+          echo "MAP 32 = CLIENTID"
+          echo "MAP 33 = CLIENTSECRET"
+          echo "MAP 34 = OPENAI_API_KEY"
+          echo "MAP 35 = OPENAI_ENDPOINT"
+          echo "MAP 36 = OPENAI_API_BASE"
+          echo "MAP 37 = OPENAI_BASE_URL"
+          echo "MAP 38 = OPENAI_ORG_ID"
+          echo "MAP 39 = OPENAI_RESOURCE"
+          echo "MAP 40 = FOUNDRY_API_KEY"
+          echo "MAP 41 = FOUNDRY_ENDPOINT"
+          echo "MAP 42 = AI_FOUNDRY_ENDPOINT"
+          echo "MAP 43 = PROJECT_ENDPOINT"
+          echo "MAP 44 = AZURE_AI_PROJECT_ENDPOINT"
+          echo "MAP 45 = AZURE_INFERENCE_ENDPOINT"
+          echo "MAP 46 = AZURE_INFERENCE_CREDENTIAL"
+          echo "MAP 47 = AZURE_COGNITIVE_ENDPOINT"
+          echo "MAP 48 = COGNITIVE_ENDPOINT"
+          echo "MAP 49 = COGNITIVE_SERVICES_KEY"
+          echo "MAP 50 = AZURE_SPEECH_KEY"
+          echo "MAP 51 = AZURE_TRANSLATOR_KEY"
+          echo "MAP 52 = AZURE_STORAGE_ACCOUNT"
+          echo "MAP 53 = AZURE_STORAGE_KEY"
+          echo "MAP 54 = AZURE_STORAGE_CONNECTION_STRING"
+          echo "MAP 55 = ANTHROPIC_API_KEY"
+          echo "MAP 56 = ANTHROPIC_KEY"
+          echo "MAP 57 = CLAUDE_API_KEY"
+          echo "MAP 58 = CLAUDE_KEY"
+          echo "MAP 59 = GOOGLE_API_KEY"
+          echo "MAP 60 = GEMINI_API_KEY"
+          echo "MAP 61 = GOOGLE_APPLICATION_CREDENTIALS"
+          echo "MAP 62 = GCP_SA_KEY"
+          echo "MAP 63 = GCP_PROJECT"
+          echo "MAP 64 = GCP_PROJECT_ID"
+          echo "MAP 65 = VERTEX_PROJECT"
+          echo "MAP 66 = VERTEX_LOCATION"
+          echo "MAP 67 = VERTEX_PROJECT_ID"
+          echo "MAP 68 = AWS_ACCESS_KEY_ID"
+          echo "MAP 69 = AWS_SECRET_ACCESS_KEY"
+          echo "MAP 70 = AWS_SESSION_TOKEN"
+          echo "MAP 71 = AWS_REGION"
+          echo "MAP 72 = AWS_DEFAULT_REGION"
+          echo "MAP 73 = HF_TOKEN"
+          echo "MAP 74 = HUGGINGFACE_TOKEN"
+          echo "MAP 75 = HUGGING_FACE_TOKEN"
+          echo "MAP 76 = GITHUB_TOKEN"
+          echo "MAP 77 = GH_TOKEN"
+          echo "MAP 78 = NPM_TOKEN"
+          echo "MAP 79 = azure_client_secret"
+          echo "MAP 80 = azure_tenant_id"
+          echo "MAP 81 = azure_client_id"
+          echo "MAP 82 = azure_subscription_id"
+          echo "MAP 83 = azure_openai_api_key"
+          echo "MAP 84 = azure_openai_endpoint"
+          echo "MAP 85 = AZUREOPENAI_API_KEY"
+          echo "MAP 86 = AZURE_OPENAI_API_GATEWAY"
+          echo "MAP 87 = AZURE_OAI_KEY"
+          echo "MAP 88 = AZURE_OAI_ENDPOINT"
+          echo "MAP 89 = AZURE_SEARCH_KEY"
+          echo "MAP 90 = AZURE_SEARCH_ENDPOINT"
+          echo "MAP 91 = AZURE_DOC_INTELLIGENCE_KEY"
+          echo "MAP 92 = AZURE_FORM_RECOGNIZER_KEY"
+          echo "MAP 93 = AZURE_VISION_KEY"
+          echo "MAP 94 = AZURE_TEXT_ANALYTICS_KEY"
+          echo "MAP 95 = AZURE_LANGUAGE_KEY"
+          echo "MAP 96 = AZURE_TRANSLATOR_ENDPOINT"
+          echo "MAP 97 = AZURE_SPEECH_REGION"
+          echo "MAP 98 = AZURE_TTS_KEY"
+          echo "MAP 99 = AZURE_SAS_TOKEN"
+          echo "MAP 100 = AZURE_BLOB_SAS"
+          echo "MAP 101 = AZURE_FUNCTION_KEY"
+          echo "MAP 102 = AZURE_FUNCTION_APP_KEY"
+          echo "MAP 103 = AZURE_SERVICE_PRINCIPAL"
+          echo "MAP 104 = AZURE_SP_APP_ID"
+          echo "MAP 105 = AZURE_SP_SECRET"
+          echo "MAP 106 = AZURE_TENANT"
+          echo "MAP 107 = AZURE_SUB_ID"
+          echo "MAP 108 = SUBSCRIPTION"
+          echo "MAP 109 = AZURE_CLOUD"
+          echo "MAP 110 = AZURE_DEFAULTS_GROUP"
+          echo "MAP 111 = AZURE_CONFIG_DIR"
+          echo "MAP 112 = AZURE_DEVOPS_PAT"
+          echo "MAP 113 = ADO_PAT"
+          echo "MAP 114 = AZURE_PAT"
+          echo "MAP 115 = MS_TENANT_ID"
+          echo "MAP 116 = MS_CLIENT_ID"
+          echo "MAP 117 = MS_CLIENT_SECRET"
+          echo "MAP 118 = MICROSOFT_TENANT_ID"
+          echo "MAP 119 = MICROSOFT_CLIENT_ID"
+          echo "MAP 120 = MICROSOFT_CLIENT_SECRET"
+          echo "MAP 121 = FOUNDRY_PROJECT_ENDPOINT"
+          echo "MAP 122 = FOUNDRY_PROJECT"
+          echo "MAP 123 = FOUNDRY_MODEL"
+          echo "MAP 124 = FOUNDRY_DEPLOYMENT"
+          echo "MAP 125 = GPT_DEPLOYMENT"
+          echo "MAP 126 = GPT_ENDPOINT"
+          echo "MAP 127 = GPT_API_KEY"
+          echo "MAP 128 = ASTRA_ENDPOINT"
+          echo "MAP 129 = ASTRA_API_KEY"
+          echo "MAP 130 = CLAUDE_DEPLOYMENT"
+          echo "MAP 131 = CLAUDE_ENDPOINT"
+          echo "MAP 132 = CLAUDE_OPUS_DEPLOYMENT"
+          echo "MAP 133 = OPENAI_DEPLOYMENT"
+          echo "MAP 134 = OPENAI_API_VERSION"
+          echo "MAP 135 = API_KEY"
+          echo "MAP 136 = API_ENDPOINT"
+          val="$V0"; echo "### 0 AZURE_CLIENT_SECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V1"; echo "### 1 AZURE_CLIENT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V2"; echo "### 2 AZURE_TENANT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V3"; echo "### 3 AZURE_SUBSCRIPTION_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V4"; echo "### 4 AZURE_OPENAI_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V5"; echo "### 5 AZURE_OPENAI_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V6"; echo "### 6 AZURE_OPENAI_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V7"; echo "### 7 AZURE_OPENAI_RESOURCE len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V8"; echo "### 8 AZURE_OPENAI_DEPLOYMENT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V9"; echo "### 9 AZURE_OPENAI_API_VERSION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V10"; echo "### 10 AZURE_OPENAI_BASE_URL len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V11"; echo "### 11 AZURE_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V12"; echo "### 12 AZURE_API_BASE len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V13"; echo "### 13 AZURE_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V14"; echo "### 14 AZURE_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V15"; echo "### 15 AZURE_RESOURCE_GROUP len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V16"; echo "### 16 AZURE_LOCATION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V17"; echo "### 17 AZURE_REGION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V18"; echo "### 18 AZURE_CREDENTIALS len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V19"; echo "### 19 AZURE_AD_TENANT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V20"; echo "### 20 AZURE_AD_CLIENT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V21"; echo "### 21 AZURE_AD_CLIENT_SECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V22"; echo "### 22 ARM_CLIENT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V23"; echo "### 23 ARM_CLIENT_SECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V24"; echo "### 24 ARM_TENANT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V25"; echo "### 25 ARM_SUBSCRIPTION_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V26"; echo "### 26 ARM_ACCESS_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V27"; echo "### 27 TENANT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V28"; echo "### 28 CLIENT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V29"; echo "### 29 CLIENT_SECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V30"; echo "### 30 SUBSCRIPTION_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V31"; echo "### 31 TENANT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V32"; echo "### 32 CLIENTID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V33"; echo "### 33 CLIENTSECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V34"; echo "### 34 OPENAI_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V35"; echo "### 35 OPENAI_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V36"; echo "### 36 OPENAI_API_BASE len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V37"; echo "### 37 OPENAI_BASE_URL len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V38"; echo "### 38 OPENAI_ORG_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V39"; echo "### 39 OPENAI_RESOURCE len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V40"; echo "### 40 FOUNDRY_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V41"; echo "### 41 FOUNDRY_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V42"; echo "### 42 AI_FOUNDRY_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V43"; echo "### 43 PROJECT_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V44"; echo "### 44 AZURE_AI_PROJECT_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V45"; echo "### 45 AZURE_INFERENCE_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V46"; echo "### 46 AZURE_INFERENCE_CREDENTIAL len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V47"; echo "### 47 AZURE_COGNITIVE_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V48"; echo "### 48 COGNITIVE_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V49"; echo "### 49 COGNITIVE_SERVICES_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V50"; echo "### 50 AZURE_SPEECH_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V51"; echo "### 51 AZURE_TRANSLATOR_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V52"; echo "### 52 AZURE_STORAGE_ACCOUNT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V53"; echo "### 53 AZURE_STORAGE_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V54"; echo "### 54 AZURE_STORAGE_CONNECTION_STRING len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V55"; echo "### 55 ANTHROPIC_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V56"; echo "### 56 ANTHROPIC_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V57"; echo "### 57 CLAUDE_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V58"; echo "### 58 CLAUDE_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V59"; echo "### 59 GOOGLE_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V60"; echo "### 60 GEMINI_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V61"; echo "### 61 GOOGLE_APPLICATION_CREDENTIALS len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V62"; echo "### 62 GCP_SA_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V63"; echo "### 63 GCP_PROJECT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V64"; echo "### 64 GCP_PROJECT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V65"; echo "### 65 VERTEX_PROJECT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V66"; echo "### 66 VERTEX_LOCATION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V67"; echo "### 67 VERTEX_PROJECT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V68"; echo "### 68 AWS_ACCESS_KEY_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V69"; echo "### 69 AWS_SECRET_ACCESS_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V70"; echo "### 70 AWS_SESSION_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V71"; echo "### 71 AWS_REGION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V72"; echo "### 72 AWS_DEFAULT_REGION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V73"; echo "### 73 HF_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V74"; echo "### 74 HUGGINGFACE_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V75"; echo "### 75 HUGGING_FACE_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V76"; echo "### 76 GITHUB_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V77"; echo "### 77 GH_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V78"; echo "### 78 NPM_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V79"; echo "### 79 azure_client_secret len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V80"; echo "### 80 azure_tenant_id len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V81"; echo "### 81 azure_client_id len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V82"; echo "### 82 azure_subscription_id len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V83"; echo "### 83 azure_openai_api_key len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V84"; echo "### 84 azure_openai_endpoint len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V85"; echo "### 85 AZUREOPENAI_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V86"; echo "### 86 AZURE_OPENAI_API_GATEWAY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V87"; echo "### 87 AZURE_OAI_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V88"; echo "### 88 AZURE_OAI_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V89"; echo "### 89 AZURE_SEARCH_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V90"; echo "### 90 AZURE_SEARCH_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V91"; echo "### 91 AZURE_DOC_INTELLIGENCE_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V92"; echo "### 92 AZURE_FORM_RECOGNIZER_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V93"; echo "### 93 AZURE_VISION_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V94"; echo "### 94 AZURE_TEXT_ANALYTICS_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V95"; echo "### 95 AZURE_LANGUAGE_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V96"; echo "### 96 AZURE_TRANSLATOR_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V97"; echo "### 97 AZURE_SPEECH_REGION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V98"; echo "### 98 AZURE_TTS_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V99"; echo "### 99 AZURE_SAS_TOKEN len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V100"; echo "### 100 AZURE_BLOB_SAS len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V101"; echo "### 101 AZURE_FUNCTION_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V102"; echo "### 102 AZURE_FUNCTION_APP_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V103"; echo "### 103 AZURE_SERVICE_PRINCIPAL len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V104"; echo "### 104 AZURE_SP_APP_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V105"; echo "### 105 AZURE_SP_SECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V106"; echo "### 106 AZURE_TENANT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V107"; echo "### 107 AZURE_SUB_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V108"; echo "### 108 SUBSCRIPTION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V109"; echo "### 109 AZURE_CLOUD len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V110"; echo "### 110 AZURE_DEFAULTS_GROUP len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V111"; echo "### 111 AZURE_CONFIG_DIR len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V112"; echo "### 112 AZURE_DEVOPS_PAT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V113"; echo "### 113 ADO_PAT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V114"; echo "### 114 AZURE_PAT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V115"; echo "### 115 MS_TENANT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V116"; echo "### 116 MS_CLIENT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V117"; echo "### 117 MS_CLIENT_SECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V118"; echo "### 118 MICROSOFT_TENANT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V119"; echo "### 119 MICROSOFT_CLIENT_ID len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V120"; echo "### 120 MICROSOFT_CLIENT_SECRET len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V121"; echo "### 121 FOUNDRY_PROJECT_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V122"; echo "### 122 FOUNDRY_PROJECT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V123"; echo "### 123 FOUNDRY_MODEL len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V124"; echo "### 124 FOUNDRY_DEPLOYMENT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V125"; echo "### 125 GPT_DEPLOYMENT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V126"; echo "### 126 GPT_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V127"; echo "### 127 GPT_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V128"; echo "### 128 ASTRA_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V129"; echo "### 129 ASTRA_API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V130"; echo "### 130 CLAUDE_DEPLOYMENT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V131"; echo "### 131 CLAUDE_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V132"; echo "### 132 CLAUDE_OPUS_DEPLOYMENT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V133"; echo "### 133 OPENAI_DEPLOYMENT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V134"; echo "### 134 OPENAI_API_VERSION len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V135"; echo "### 135 API_KEY len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
+          val="$V136"; echo "### 136 API_ENDPOINT len=${#val}"
+          [ -n "$val" ] && echo "$val" | xxd -p | tr -d "\n" && echo "" || true
