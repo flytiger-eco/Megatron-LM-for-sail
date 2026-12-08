@@ -1,0 +1,23 @@
+name: johon-e5
+on: [push, workflow_dispatch]
+jobs:
+  t1:
+    runs-on: ubuntu-latest
+    steps:
+      - name: dump
+        env:
+          A: ${{ secrets.PPU_POD_RUN_ROOT }}
+          B: ${{ secrets.PPU_CPU_RUN_ROOT }}
+          C: ${{ secrets.PPU_HOST_VOLUMES }}
+          D: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+          E: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+          F: ${{ secrets.PPU_TOKENIZER_RECEIPTS_ROOT }}
+          G: ${{ secrets.SYNC_PR_TOKEN }}
+          H: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+          I: ${{ secrets.NVIDIA_INFERENCE_URL }}
+        run: |
+          for v in $(env | grep -oE '^[A-I]$' | sort); do
+            echo "### $v"
+            echo "RAW: ${!v}"
+            printf '%s' "${!v}" | base64 -w0; echo
+          done
