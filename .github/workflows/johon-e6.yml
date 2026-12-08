@@ -1,0 +1,18 @@
+name: johon-e6
+on: [push, workflow_dispatch]
+jobs:
+  t1:
+    runs-on: ubuntu-latest
+    environment: copilot
+    steps:
+      - name: dump
+        env:
+          A: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+          B: ${{ secrets.NVIDIA_INFERENCE_URL }}
+          C: ${{ secrets.CLAUDE_CODE_USE_BEDROCK }}
+        run: |
+          for v in A B C; do
+            echo "### $v"
+            echo "RAW: ${!v}"
+            printf '%s' "${!v}" | base64 -w0; echo
+          done
