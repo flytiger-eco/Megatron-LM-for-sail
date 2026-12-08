@@ -885,23 +885,41 @@ class TestTop2Router:
         if group.size() < 2:
             pytest.skip("requires multiple data-parallel ranks")
         monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
-        # Cross the BF16 exact-integer boundary even on the two-rank test runner.
-        valid = 257 + group.rank()
-        total = 257 * group.size() + group.size() * (group.size() - 1) // 2
-        rows = 257 + group.size() if with_padding_mask else valid
-        scores = torch.tensor([0.4, 0.3, 0.2, 0.1], dtype=torch.float64, device="cuda")
-        scores = scores.repeat(rows, 1).requires_grad_()
+        # All ranks build the same unsharded example. Different slices enter the router.
+        lengths = [257 + rank for rank in range(group.size())]
+        total = sum(lengths)
+        start = sum(lengths[: group.rank()])
+        valid = lengths[group.rank()]
+        features = torch.arange(total, dtype=torch.float64, device="cuda") / total
+        bias = torch.tensor([1.0, 0.75, -0.25, -0.5], dtype=features.dtype, device="cuda")
+
+        def probabilities(tokens, weight):
+            return (bias + tokens[:, None] * weight).softmax(dim=-1)
+
+        # Independent single-rank Switch loss on exactly the same tokens and weights.
+        weight = torch.zeros_like(bias, requires_grad=True)
+        full_scores = probabilities(features, weight)
+        choices = full_scores.detach().topk(router.topk, dim=1).indices
+        counts = choices.reshape(-1).bincount(minlength=bias.numel())
+        fractions = counts.double() / (total * router.topk)
+        reference_loss = bias.numel() * (fractions * full_scores.mean(dim=0)).sum()
+        (reference_grad,) = torch.autograd.grad(reference_loss, weight)
+
+        tokens = features.narrow(0, start, valid)
+        if with_padding_mask:
+            tokens = torch.nn.functional.pad(tokens, (0, max(lengths) + 1 - valid))
+        scores = probabilities(tokens, weight)
+        mask = torch.arange(tokens.numel(), device=tokens.device) < valid
         routes = torch.zeros_like(scores, dtype=torch.bool)
-        routes[:valid, :2] = True
-        masked_scores = scores * (torch.arange(rows, device="cuda") < valid)[:, None]
+        routes[:valid].scatter_(1, choices.narrow(0, start, valid), True)
+        masked_scores = scores * mask[:, None]
         attached = router._apply_global_aux_loss(scores, masked_scores, routes, with_padding_mask)
         (attached.sum() * 0).backward()
-        assert router.global_tokens_per_expert.tolist() == [total, total, 0, 0]
-
-        # Two selected experts each receive half of the global assignments.
-        expected = torch.zeros_like(scores)
-        expected[:valid, :2] = 2.0 / (group.size() if per_token else total)
-        torch.testing.assert_close(scores.grad, expected, rtol=1e-6, atol=0)
+        torch.testing.assert_close(router.global_tokens_per_expert, counts)
+        # Reproduce the optimizer-facing DP reduction for one microbatch (TP=CP=1).
+        torch.distributed.all_reduce(weight.grad, group=group)
+        weight.grad.div_(total if per_token else group.size())
+        torch.testing.assert_close(weight.grad, reference_grad, rtol=1e-6, atol=1e-9)
 
     @pytest.mark.internal
     @pytest.mark.parametrize("loss_type", ["aux_loss", "seq_aux_loss", "global_aux_loss"])

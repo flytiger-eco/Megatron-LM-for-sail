@@ -767,12 +767,13 @@ class TopKRouter(Router):
             deterministic=self.config.deterministic_mode,
         )
 
-        # Give each DP replica the same backward scale. At equal lengths this is
-        # exactly the original TP x CP token sum. The mean can be fractional.
-        scale_num_tokens = None
-        if self.calculate_per_token_loss:
+        # Each rank contributes a partial global loss. In per-token mode, finalize
+        # normalizes the summed gradients; otherwise DP averages them. Compensate
+        # for that average and keep the reported loss independent of DP size.
+        if not self.calculate_per_token_loss:
             dp_size = self.tp_dp_cp_group.size() // self.tp_cp_group.size()
-            scale_num_tokens = total_num_tokens / dp_size
+            global_aux_loss = global_aux_loss * dp_size
+            global_aux_loss_coeff = global_aux_loss_coeff * dp_size
 
         probs = self.attach_and_log_load_balancing_loss(
             probs,
@@ -781,7 +782,7 @@ class TopKRouter(Router):
             "global_load_balancing_loss",
             self.tp_dp_cp_group,
             needs_dp_avg=False,
-            aux_loss_scale_num_tokens=scale_num_tokens,
+            aux_loss_scale_num_tokens=total_num_tokens,
         )
         return probs
 
