@@ -1,11 +1,11 @@
-<!---
+{/*
    Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
    NVIDIA CORPORATION and its licensors retain all intellectual property
    and proprietary rights in and to this software, related documentation
    and any modifications thereto. Any use, reproduction, disclosure or
    distribution of this software and related documentation without an express
    license agreement from NVIDIA CORPORATION is strictly prohibited.
--->
+*/}
 
 # Fine-Grained Activation Offloading
 
@@ -13,7 +13,7 @@ Contributed in collaboration with RedNote.
 
 Fine-grained activation offloading reduces GPU memory by asynchronously transferring activations to CPU at the granularity of individual submodules within a transformer layer. Unlike layer-level offloading, it allows precise control over which activations to offload, enabling a tradeoff between memory savings and PCIe bandwidth overhead.
 
-Supported offloading modules are `"attn_norm"`, `"qkv_linear"`, `"core_attn"`, `"attn_proj"`, `"mlp_norm"`, `"expert_fc1"`, `"moe_act"`, `"fused_group_mlp"`, and `"shortcut_post_norm"`. They can be combined with fine-grained recomputation to free almost all activations for a transformer layer on the device. `fused_group_mlp` requires `--use-transformer-engine-op-fuser` and offloads the whole fused grouped MLP, so it cannot be combined with `expert_fc1` or `moe_act`. `shortcut_post_norm` requires `--moe-shortcut-connection`.
+Supported offloading modules are `"attn_norm"`, `"qkv_linear"`, `"core_attn"`, `"attn_proj"`, `"mlp_norm"`, `"expert_fc1"`, `"moe_act"`, `"fused_group_mlp"`, `"shortcut_post_norm"`, `"gdn_qkv"`, `"gdn_core_attn"`, and `"gdn_out_proj"`. They can be combined with fine-grained recomputation to free almost all activations for a transformer layer on the device. `fused_group_mlp` requires `--use-transformer-engine-op-fuser` and offloads the whole fused grouped MLP, so it cannot be combined with `expert_fc1` or `moe_act`. `shortcut_post_norm` requires `--moe-shortcut-connection`.
 
 ## User Guide
 
@@ -43,6 +43,9 @@ Each module offloads its **input** activation to CPU during forward and reloads 
 | `moe_act` | Activation function in MoE experts | MoE models only |
 | `fused_group_mlp` | Whole fused grouped MLP | Requires `--use-transformer-engine-op-fuser`; cannot be combined with `expert_fc1` or `moe_act` |
 | `shortcut_post_norm` | Shortcut post-combine normalization | Requires `--moe-shortcut-connection` |
+| `gdn_qkv` | GDN input projection, convolution and kernel-input preparation | `experimental_attention_variant=gdn` only |
+| `gdn_core_attn` | Gated delta rule kernel call | GDN variant only; requires grad-enabled training |
+| `gdn_out_proj` | GDN output projection | GDN variant only; incompatible with selective recompute of `gdn_norm_out` |
 
 When selective `residual_stream` replay is active, its shared checkpoint manager owns the
 connected ShortcutMoE post-norm. In that case `shortcut_post_norm` offloading is skipped for the
@@ -132,12 +135,12 @@ rank into one pinned buffer:
 
 Fine-grained offloading is compatible with CUDA graphs. When CUDA graph is enabled, the following constraints apply:
 
-> **Scope:** The event-boundary integration described in this section is specific to Transformer Engine's per-callable capture (`cuda_graph_impl=transformer_engine`). It does not change MCore's `local` or `full_iteration` CUDA graph runners.
+> **Scope:** The event-boundary integration described in this section is specific to Transformer Engine's per-callable capture (`cuda_graph_impl=transformer_engine`). It does not change MCore's `local` or `full_iteration` CUDA graph runners, and it does not apply to chunk-wise graphs (`cuda_graph_impl=chunk_wise`), which capture the offloads into the whole-block graphs (no `cuda_graph_modules` scope, `attn_norm` and `mlp_norm` can be offloaded); see the chunk-wise section of [cuda_graph.md](cuda_graph.md), which also describes `--fine-grained-offloading-graph-keep-last-group`.
 
 - `attn_norm` and `mlp_norm` **cannot** be offloaded (they cross CUDA graph boundaries).
 - Use an explicit scope containing each captured offloaded region: `attn` for attention-side offload, and add `moe_router` for the recommended partial-MoE delayed-expert setup.
 - Empty `cuda_graph_modules` (TE whole-layer capture) is not yet integrated with the offload event boundary and emits a warning; use explicit partial scopes.
-- `cuda_graph_impl` must be `transformer_engine`.
+- `cuda_graph_impl` must be `transformer_engine` for this per-callable integration.
 - Requires `torch >= 2.9.0` and `transformer_engine >= 2.14.0`.
 
 ```bash

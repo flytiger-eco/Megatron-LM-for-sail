@@ -92,6 +92,18 @@ def broadcast_data_batch(data, device="cuda"):
     src = get_tensor_model_parallel_src_rank()
     group = get_tensor_model_parallel_group()
 
+    # A singleton TP group needs only the device transfer. Broadcasting key,
+    # shape and dtype metadata back to ourselves adds repeated GPU/CPU syncs.
+    if group.size() == 1:
+        return {
+            key: (
+                value.to(device, non_blocking=True)
+                if isinstance(value, torch.Tensor) and value.ndim > 0
+                else None
+            )
+            for key, value in (data or {}).items()
+        }
+
     if data is None:
         data = {}
 
@@ -192,6 +204,8 @@ def pack_or_pad_batch(
     seq_length: Optional[int] = None,
     device="cuda",
     include_pixel_values: bool = True,
+    *,
+    concat_pixel_values=torch.concat,
 ) -> Dict[str, Any]:
     """Pack or pad a ``[B, S]`` batch into ``[1, T]`` THD or ``[B, S]`` BSHD.
 
@@ -268,7 +282,7 @@ def pack_or_pad_batch(
             packed_batch["loss_mask"] = torch.concat(loss_mask_list, dim=0).unsqueeze(0)
             packed_batch["padding_mask"] = padding_mask_thd.unsqueeze(0)
             if include_pixel_values:
-                packed_batch["pixel_values"] = torch.concat(pixel_values_list)
+                packed_batch["pixel_values"] = concat_pixel_values(pixel_values_list)
             packed_batch["image_grid_thw"] = torch.concat(image_grid_thw_list)
             # cu_seqlens / cu_seqlens_padded need to reach non-source TP ranks
             # so each rank can build an identical PackedSeqParams.
@@ -350,7 +364,7 @@ def pack_or_pad_batch(
             positions = torch.arange(target_seqlens).unsqueeze(0)
             padded_batch["padding_mask"] = positions >= torch.tensor(real_seqlens).unsqueeze(1)
         if include_pixel_values:
-            padded_batch["pixel_values"] = torch.concat([x["pixel_values"] for x in batch])
+            padded_batch["pixel_values"] = concat_pixel_values([x["pixel_values"] for x in batch])
         padded_batch["image_grid_thw"] = torch.concat([x["image_grid_thw"] for x in batch])
 
     return broadcast_data_batch(padded_batch, device=device)
@@ -361,7 +375,12 @@ def pack_or_pad_batch(
 # -------------------------------------------------------------------
 
 
-def get_batch(data_iterator: Iterator[list[Dict[str, Any]]], vp_stage: Optional[int] = None):
+def get_batch(
+    data_iterator: Iterator[list[Dict[str, Any]]],
+    vp_stage: Optional[int] = None,
+    *,
+    concat_pixel_values=torch.concat,
+):
     """Get a batch from *data_iterator* and broadcast across TP ranks."""
     device = "cuda"
     args = get_args()
@@ -392,6 +411,7 @@ def get_batch(data_iterator: Iterator[list[Dict[str, Any]]], vp_stage: Optional[
         args.seq_length,
         device=device,
         include_pixel_values=include_pixel_values,
+        concat_pixel_values=concat_pixel_values,
     )
 
     # Fix shapes produced by default_collate.
@@ -473,10 +493,11 @@ def record_vision_model_flops(args, model, batch):
     )
 
 
-def forward_step(data_iterator, model):
+def forward_step(data_iterator, model, return_schedule_plan=False, *, get_batch_fn=None):
     """Forward step for multimodal_dev training."""
     vp_stage = get_attr_wrapped_model(model, "vp_stage")
-    batch = get_batch(data_iterator, vp_stage=vp_stage)
+    batch_provider = get_batch if get_batch_fn is None else get_batch_fn
+    batch = batch_provider(data_iterator, vp_stage=vp_stage)
 
     args = get_args()
     record_vision_model_flops(args, model, batch)
@@ -494,7 +515,7 @@ def forward_step(data_iterator, model):
         pixel_values = pixel_values.bfloat16()
 
     # We don't provide position_ids, now. Let model handle it itself.
-    output_tensor = model(
+    model_inputs = dict(
         input_ids=batch["input_ids"],
         position_ids=batch.get("position_ids"),
         attention_mask=batch.get("attention_mask", None),
@@ -505,6 +526,10 @@ def forward_step(data_iterator, model):
         image_grid_thw=batch.get("image_grid_thw", None),
         packed_seq_params=batch.get("packed_seq_params", None),
     )
+    if return_schedule_plan:
+        output = model.build_schedule_plan(**model_inputs)
+    else:
+        output = model(**model_inputs)
 
     loss_mask = batch.get("loss_mask", None)
     if loss_mask is None:
@@ -521,4 +546,4 @@ def forward_step(data_iterator, model):
             loss_mask, batch.get("packed_seq_params", None)
         )
 
-    return output_tensor, partial(loss_func, loss_mask)
+    return output, partial(loss_func, loss_mask)

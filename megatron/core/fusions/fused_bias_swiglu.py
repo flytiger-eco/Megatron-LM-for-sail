@@ -3,6 +3,7 @@
 
 # pylint: disable=missing-function-docstring, missing-class-docstring
 
+import os
 from functools import cache
 from typing import Optional
 
@@ -13,6 +14,24 @@ from torch._subclasses.fake_tensor import unset_fake_temporarily
 from megatron.core.jit import jit_fuser
 from megatron.core.utils import nvtx_decorator
 
+if os.environ.get("MEGATRON_SWIGLU_USE_CUDAC") == "1":
+    from megatron.core.ops.activation import swiglu_cudac
+else:
+    swiglu_cudac = None
+try:
+    import triton  # noqa: F401  # pylint: disable=unused-import
+
+    HAVE_TRITON = True
+except ImportError:
+    HAVE_TRITON = False
+
+
+def _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale) -> bool:
+    """Whether the bias-free SwiGLU runs through the Triton kernels in fused_swiglu_triton.
+
+    SiTU-GLU (gate/linear tanh clamp) keeps the torch.compile path.
+    """
+    return HAVE_TRITON and input.is_cuda and gate_clamp_scale is None and linear_clamp_scale is None
 
 @cache
 def _probe_clamp_boundaries():
@@ -443,6 +462,10 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
             return weighted_situ_glu(input, weights, gate_clamp_scale, linear_clamp_scale)
         if clamp_value is not None and clamp_value > 0:
             return clamped_weighted_swiglu(input, weights, clamp_value)
+        if not torch.jit.is_scripting() and swiglu_cudac is not None:
+            extension = swiglu_cudac.weighted_extension(input, weights)
+            if extension is not None:
+                return extension.swiglu_cuda(input, None, None, weights)[0]
         return weighted_swiglu(input, weights)
 
     @staticmethod
@@ -456,6 +479,11 @@ class WeightedSwiGLUFunction(torch.autograd.Function):
         elif ctx.clamp_value is not None and ctx.clamp_value > 0:
             tmp, wgrad = clamped_weighted_swiglu_back(grad_output, input, weights, ctx.clamp_value)
         else:
+            if not torch.jit.is_scripting() and swiglu_cudac is not None:
+                extension = swiglu_cudac.weighted_extension(input, weights, grad=grad_output)
+                if extension is not None:
+                    tmp, wgrad = extension.swiglu_cuda(input, grad_output, None, weights)
+                    return tmp, wgrad, None, None, None, None
             tmp, wgrad = weighted_swiglu_back(grad_output, input, weights)
         return tmp, wgrad, None, None, None, None
 
@@ -500,7 +528,23 @@ def bias_swiglu_impl(
     assert len(ori_shape) in [2, 3]
     assert gate_clamp_scale is not None or linear_clamp_scale is None
     assert gate_clamp_scale is None or clamp_value is None
-    input = input.view(-1, ori_shape[-1])
+    input_2d = input.view(-1, ori_shape[-1])
+    if (
+        not torch.jit.is_scripting()
+        and swiglu_cudac is not None
+        and bias is None
+        and not fp8_input_store
+        and not cpu_offload_input
+        and clamp_value is None
+        and gate_clamp_scale is None
+        and linear_clamp_scale is None
+        and input.is_contiguous()
+    ):
+        extension = swiglu_cudac.cuda_extension_plain(input_2d)
+        if extension is not None:
+            output = swiglu_cudac.DenseSwiGLUFunction.apply(input_2d, extension)
+            return output.view(*ori_shape[:-1], ori_shape[-1] // 2)
+    input = input_2d
     if bias is not None:
         output = BiasSwiGLUFunction.apply(
             input,
@@ -511,6 +555,10 @@ def bias_swiglu_impl(
             gate_clamp_scale,
             linear_clamp_scale,
         )
+    elif _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale):
+        from megatron.core.fusions.fused_swiglu_triton import TritonSwiGLUFunction
+
+        output = TritonSwiGLUFunction.apply(input, fp8_input_store, cpu_offload_input, clamp_value)
     else:
         output = SwiGLUFunction.apply(
             input,
@@ -555,6 +603,10 @@ def weighted_bias_swiglu_impl(
     input = propagate_te_grouped_tensor_marker(input, input.view(-1, ori_shape[-1]))
     if bias is not None:
         raise NotImplementedError("Bias is not supported for weighted swiglu fusion")
+    elif _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale):
+        from megatron.core.fusions.fused_swiglu_triton import TritonWeightedSwiGLUFunction
+
+        output = TritonWeightedSwiGLUFunction.apply(input, weights, fp8_input_store, clamp_value)
     else:
         output = WeightedSwiGLUFunction.apply(
             input, weights, fp8_input_store, clamp_value, gate_clamp_scale, linear_clamp_scale

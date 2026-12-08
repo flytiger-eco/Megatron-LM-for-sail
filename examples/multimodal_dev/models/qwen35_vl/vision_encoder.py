@@ -367,14 +367,15 @@ class Qwen35VLVisionEncoder(VisionModule):
         grid_ws = [int(row[2]) for row in grid_thw_list]
         device = self.pos_embed.weight.device
         n = self.num_grid_per_side
+        interpolation_device = self._position_interpolation_device()
 
         idx_list: List[List[int]] = [[] for _ in range(4)]
         weight_list: List[List[float]] = [[] for _ in range(4)]
 
         for t, h, w in grid_thw_list:
             t, h, w = int(t), int(h), int(w)
-            h_idxs = torch.linspace(0, n - 1, h)
-            w_idxs = torch.linspace(0, n - 1, w)
+            h_idxs = torch.linspace(0, n - 1, h, device=interpolation_device)
+            w_idxs = torch.linspace(0, n - 1, w, device=interpolation_device)
 
             h_floor = h_idxs.int()
             w_floor = w_idxs.int()
@@ -601,16 +602,18 @@ class Qwen35VLVisionEncoder(VisionModule):
             emb = torch.cat((rot_freqs, rot_freqs), dim=-1)
             rot_freqs = emb.unsqueeze(1).unsqueeze(1)
 
-        # 4. Transformer blocks with PackedSeqParams
-        packed_seq_params = self._build_packed_seq_params(grid_thw)
-        hidden_states = hidden_states.unsqueeze(1)
-        hidden_states = self.decoder(
-            hidden_states=hidden_states,
-            attention_mask=None,
-            rotary_pos_emb=rot_freqs,
-            packed_seq_params=packed_seq_params,
-        )
-        hidden_states = hidden_states.squeeze(1)
-
-        # 5. Patch merger
+        hidden_states = self._forward_vision_decoder(hidden_states, rot_freqs, grid_thw)
         return self.merger(hidden_states)
+
+    def _forward_vision_decoder(self, hidden_states, rotary_pos_emb, grid_thw):
+        """Apply the vision Transformer blocks to packed image frames."""
+        return self.decoder(
+            hidden_states=hidden_states.unsqueeze(1),
+            attention_mask=None,
+            rotary_pos_emb=rotary_pos_emb,
+            packed_seq_params=self._build_packed_seq_params(grid_thw),
+        ).squeeze(1)
+
+    def _position_interpolation_device(self):
+        """Use PyTorch's default device for position interpolation coordinates."""
+        return None

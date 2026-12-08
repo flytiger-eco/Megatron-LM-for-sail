@@ -63,6 +63,9 @@ def build_model(
     vision_config,
     pre_process: bool = True,
     post_process: bool = True,
+    *,
+    model_cls=None,
+    stack_spec=None,
     **kwargs,
 ):
     """Build a complete Qwen3.5-VL model instance.
@@ -77,6 +80,8 @@ def build_model(
         vision_config: ``TransformerConfig`` for the vision encoder.
         pre_process: First PP stage flag — vision encoder + embedding live here.
         post_process: Last PP stage flag — output projection + loss live here.
+        model_cls: Explicit constructor overriding the CLI implementation selection.
+        stack_spec: Optional decoder stack ModuleSpec.
         **kwargs: Extra keyword arguments (e.g. ``vp_stage``).
 
     Returns:
@@ -122,9 +127,20 @@ def build_model(
 
         vocab_size = get_run_config().tokenizer.padded_vocab_size
 
-    return Qwen35VLModel(
+    implementation = getattr(args, "qwen35_implementation", "native")
+    if implementation not in ("native", "sail"):
+        raise ValueError(f"Unknown Qwen3.5 implementation: {implementation!r}")
+    if model_cls is not None:
+        build = model_cls
+    elif implementation == "sail":
+        from examples.multimodal_dev.models.qwen35_vl.sail_model import SailQwen35VLModel
+
+        build = SailQwen35VLModel
+    else:
+        build = Qwen35VLModel
+    return build(
         language_config=language_config,
-        hybrid_stack_spec=hybrid_stack_spec,
+        hybrid_stack_spec=hybrid_stack_spec if stack_spec is None else stack_spec,
         hybrid_layer_pattern=hybrid_layer_pattern,
         vision_config=vision_config,
         vocab_size=vocab_size,

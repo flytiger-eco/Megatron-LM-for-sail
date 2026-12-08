@@ -13,6 +13,7 @@ import pytest
 
 from megatron.training import argument_utils, arguments, checkpointing, global_vars, training
 from megatron.training.argument_utils import profiling_config_from_args
+from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import ProfilingConfig, StragglerDetectionConfig
 from megatron.training.config.container import ConfigContainerBase
 from megatron.training.state import TrainState
@@ -91,14 +92,27 @@ def inline_profiler(monkeypatch, run_config):
         training.ft_integration, "on_checkpointing_start", Mock(side_effect=BeforeTrainStep)
     )
 
-    def start(config, *, iteration=0, rank=0, tensorboard_dir=None):
+    def start(
+        config,
+        *,
+        iteration=0,
+        rank=0,
+        tensorboard_dir=None,
+        callback_manager=None,
+        run_loop=False,
+        without_updates=False,
+    ):
         run_config.profiling = config
         train_state.iteration = train_state.resume_iteration = iteration
         args.tensorboard_dir = "stale"
         run_config.logger.tensorboard_dir = tensorboard_dir
         monkeypatch.setattr(training.torch.distributed, "get_rank", lambda: rank)
-        with pytest.raises(BeforeTrainStep):
-            training.train(
+        if callback_manager is not None:
+            callback_manager.callback_context.train_state = train_state
+        if run_loop:
+            monkeypatch.setattr(training.ft_integration, "on_checkpointing_start", Mock())
+        with nullcontext() if run_loop else pytest.raises(BeforeTrainStep):
+            return training.train(
                 forward_step_func=Mock(),
                 model=[Mock()],
                 optimizer=None,
@@ -108,6 +122,8 @@ def inline_profiler(monkeypatch, run_config):
                 checkpointing_context={},
                 next_train_iterator=lambda iteration, current: current,
                 run_eval=Mock(),
+                callback_manager=callback_manager,
+                run_train_loop_without_updates=without_updates,
             )
 
     return start
@@ -121,7 +137,7 @@ def test_straggler_setup_uses_native_config(
 ):
     args = training.get_args()
     for config_field in fields(StragglerDetectionConfig):
-        delattr(args, config_field.name)
+        monkeypatch.delattr(args, config_field.name, raising=False)
     run_config.straggler = (
         None
         if enabled is None
@@ -355,8 +371,9 @@ def test_nsys_windows_and_nvtx_use_config(
 
 @pytest.mark.parametrize("start", [0, 2])
 @pytest.mark.parametrize("chakra", [False, True])
+@pytest.mark.parametrize("replace_handler", [False, True])
 def test_pytorch_consumer_inputs_and_resume_progress(
-    monkeypatch, inline_profiler, tmp_path, start, chakra
+    monkeypatch, inline_profiler, tmp_path, start, chakra, replace_handler
 ):
     config = ProfilingConfig(
         use_pytorch_profiler=True,
@@ -370,7 +387,21 @@ def test_pytorch_consumer_inputs_and_resume_progress(
     observer.register_callback.return_value = observer
     backend = Mock()
     backend.execution_trace_observer = observer if chakra else None
+    replacement = Mock()
+    order = Mock()
+    order.attach_mock(backend.start, "start")
+
+    class ReplaceHandler(Callback):
+        def on_pytorch_profiler_setup(self, context):
+            assert callable(context.pytorch_profiler_trace_handler)
+            order.setup()
+            context.pytorch_profiler_trace_handler = replacement
+
+    manager = CallbackManager()
+    if replace_handler:
+        manager.add(ReplaceHandler())
     factory = Mock(return_value=backend)
+    order.attach_mock(factory, "factory")
     schedule = Mock()
     cudart = Mock()
     monkeypatch.setattr(training.torch.cuda, "cudart", cudart)
@@ -379,7 +410,12 @@ def test_pytorch_consumer_inputs_and_resume_progress(
     monkeypatch.setattr(
         training.torch.profiler, "ExecutionTraceObserver", Mock(return_value=observer)
     )
-    inline_profiler(config, iteration=4, tensorboard_dir=str(tmp_path / "tb"))
+    inline_profiler(
+        config, iteration=4, tensorboard_dir=str(tmp_path / "tb"), callback_manager=manager
+    )
+    assert [entry[0] for entry in order.mock_calls] == (
+        ["setup", "factory", "start"] if replace_handler else ["factory", "start"]
+    )
     schedule.assert_called_once_with(
         wait=max(start - 1, 0), warmup=int(start > 0), active=5 - start, repeat=1
     )
@@ -387,9 +423,14 @@ def test_pytorch_consumer_inputs_and_resume_progress(
     assert options["record_shapes"] is True and options["with_stack"] is True
     assert options["execution_trace_observer"] is (observer if chakra else None)
     options["on_trace_ready"](backend)
-    backend.export_chrome_trace.assert_called_once_with(
-        f"{tmp_path}/tb/../torch_profile/rank-0.json.gz"
-    )
+    if replace_handler:
+        assert options["on_trace_ready"] is replacement
+        replacement.assert_called_once_with(backend)
+        backend.export_chrome_trace.assert_not_called()
+    else:
+        backend.export_chrome_trace.assert_called_once_with(
+            f"{tmp_path}/tb/../torch_profile/rank-0.json.gz"
+        )
     # Existing semantics: PyTorch scheduling starts at loop entry on resume;
     # global progress is supplied explicitly for the stop boundary.
     training.post_training_step_callbacks([], None, None, 4, backend, 0)
@@ -400,6 +441,95 @@ def test_pytorch_consumer_inputs_and_resume_progress(
     backend.stop.assert_called_once()
     cudart.assert_not_called()
     assert observer.unregister_callback.call_count == int(chakra)
+
+
+@pytest.mark.parametrize("enabled,ranks", [(False, []), (True, [1])])
+def test_profiler_setup_skips_disabled_or_excluded_ranks(
+    monkeypatch, inline_profiler, enabled, ranks
+):
+    setup = Mock()
+
+    class RecordSetup(Callback):
+        def on_pytorch_profiler_setup(self, context):
+            setup()
+
+    manager = CallbackManager()
+    manager.add(RecordSetup())
+    factory = Mock()
+    monkeypatch.setattr(training.torch.profiler, "profile", factory)
+    inline_profiler(
+        ProfilingConfig(use_pytorch_profiler=enabled, profile_ranks=ranks), callback_manager=manager
+    )
+    setup.assert_not_called()
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode,boundaries", [("complete", [0, 1, 2]), ("skip", [0, 1, 2]), ("exit", [0, 0])]
+)
+def test_train_iteration_boundary_notifies_once_before_teardown(
+    monkeypatch, run_config, inline_profiler, mode, boundaries
+):
+    events = []
+
+    class RecordBoundaries(Callback):
+        def on_train_iteration_boundary(self, context):
+            events.append(("boundary", context.train_state.iteration))
+
+        def on_train_end(self, context):
+            events.append(("end", context.train_state.iteration))
+
+    manager = CallbackManager()
+    manager.add(RecordBoundaries())
+    run_config.train.train_iters = 2
+    run_config.train.iterations_to_skip = [1] if mode == "skip" else []
+    monkeypatch.setattr(run_config, "get_batch_parallel_size", Mock(return_value=1))
+    for name in (
+        "report_memory",
+        "update_num_microbatches",
+        "maybe_verify_choices",
+        "training_log",
+        "post_training_step_callbacks",
+        "_end_otel_train_span",
+        "_end_otel_job_spans",
+        "dummy_train_step",
+    ):
+        monkeypatch.setattr(training, name, Mock(return_value=0))
+    monkeypatch.setattr(training, "is_batch_size_transition", Mock(return_value=False))
+    monkeypatch.setattr(training, "get_current_running_global_batch_size", lambda: 1)
+    monkeypatch.setattr(training, "num_floating_point_operations", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(training, "checkpoint_and_decide_exit", Mock(return_value=False))
+    monkeypatch.setattr(training, "get_tensorboard_writer", lambda: None)
+    monkeypatch.setattr(training, "get_wandb_writer", lambda: None)
+    monkeypatch.setattr(training.torch.distributed, "barrier", Mock())
+    monkeypatch.setattr(training.ft_integration, "on_checkpointing_end", Mock())
+    monkeypatch.setattr(training.ft_integration, "on_training_step_start", Mock())
+    monkeypatch.setattr(training.ft_integration, "on_training_step_end", Mock())
+    monkeypatch.setattr(training.ft_integration, "shutdown", Mock())
+
+    def finalize(*, blocking, **_kwargs):
+        if blocking:
+            events.append(("teardown", training.get_train_state().iteration))
+
+    monkeypatch.setattr(training, "maybe_finalize_async_save", finalize)
+    step = Mock(return_value=({}, 0, False, True, 7, 0, 0, None, 1, None, None, None, 1))
+    monkeypatch.setattr(training, "train_step", step)
+    context = pytest.raises(SystemExit) if mode == "exit" else nullcontext()
+    with context as stopped:
+        inline_profiler(
+            ProfilingConfig(),
+            callback_manager=manager,
+            run_loop=True,
+            without_updates=mode != "exit",
+        )
+    if mode == "exit":
+        assert stopped.value.code == 7
+        step.assert_called_once()
+    assert training.dummy_train_step.call_count == int(mode == "skip")
+    assert events == [("boundary", iteration) for iteration in boundaries] + [
+        ("teardown", boundaries[-1]),
+        ("end", boundaries[-1]),
+    ]
 
 
 @pytest.mark.parametrize("options", [[], ["--profile"], ["--profile", "--use-pytorch-profiler"]])

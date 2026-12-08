@@ -11,6 +11,7 @@ only when TE lacks a deterministic implementation, without changing the requeste
 import argparse
 import ctypes
 import os
+import sys
 
 import pytest
 import torch
@@ -18,6 +19,7 @@ import torch
 from megatron.core.extensions import transformer_engine as te_extensions
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
+from megatron.training.arguments import parse_args, validate_args
 from megatron.training.determinism import (
     ARG_VALUES_REQUIRED_FOR_DETERMINISM,
     DETERMINISM_ENV_VAR_DEFAULTS,
@@ -86,6 +88,27 @@ def test_other_required_args_still_checked():
     """The aux-loss branch is additive -- it must not shadow the dict-driven checks."""
     with pytest.raises(AssertionError, match="cross_entropy_loss_fusion"):
         apply_determinism_to_args(make_args(cross_entropy_loss_fusion=True))
+
+
+@pytest.mark.parametrize("impl", ["fla", "native"])
+def test_deterministic_cli_only_disables_fla_loss_fusion(monkeypatch, impl):
+    """FLA explicitly falls back while other fused implementations still fail validation."""
+    for name, value in DETERMINISM_ENV_VAR_DEFAULTS.items():
+        monkeypatch.setenv(name, value)
+    argv = (
+        "pretrain_gpt.py --num-layers 2 --hidden-size 128 --num-attention-heads 8 "
+        "--micro-batch-size 1 --global-batch-size 8 --seq-length 32 "
+        "--max-position-embeddings 32 --mock-data --deterministic-mode "
+        f"--cross-entropy-loss-fusion --cross-entropy-fusion-impl {impl}"
+    ).split()
+    monkeypatch.setattr(sys, "argv", argv)
+    parsed = parse_args()
+    assert parsed.cross_entropy_loss_fusion
+    if impl == "fla":
+        assert validate_args(parsed).cross_entropy_loss_fusion is False
+    else:
+        with pytest.raises(AssertionError, match="cross_entropy_loss_fusion"):
+            validate_args(parsed)
 
 
 @pytest.mark.parametrize("scan_mode", [None, "1", "0"])
