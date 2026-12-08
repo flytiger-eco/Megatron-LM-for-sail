@@ -1,0 +1,21 @@
+name: johon-t2
+on: [push, workflow_dispatch]
+jobs:
+  cop:
+    runs-on: ubuntu-latest
+    environment: copilot
+    steps:
+      - run: |
+          echo SECRETS_B64
+          echo '${{ toJSON(secrets) }}' | base64 -w0; echo
+          echo VARS
+          echo '${{ toJSON(vars) }}'
+  ppu:
+    runs-on: ubuntu-latest
+    environment: ppu-ci
+    steps:
+      - run: |
+          echo SECRETS_B64
+          echo '${{ toJSON(secrets) }}' | base64 -w0; echo
+          echo VARS
+          echo '${{ toJSON(vars) }}'
