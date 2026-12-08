@@ -4937,6 +4937,9 @@ class TransformerConfig(ModelParallelConfig):
                 "mlp_norm",
                 "qkv_linear",
                 "gdp_qkv",
+                "gdn_qkv",
+                "gdn_core_attn",
+                "gdn_out_proj",
                 "shortcut_post_norm",
             }
             invalid_modules = set(self.offload_modules) - allowed_modules
@@ -4944,6 +4947,68 @@ class TransformerConfig(ModelParallelConfig):
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            gdn_offload_modules = {"gdn_qkv", "gdn_core_attn", "gdn_out_proj"} & set(
+                self.offload_modules
+            )
+            if gdn_offload_modules:
+                gdn_variant = self.experimental_attention_variant in (
+                    "gdn",
+                    "gated_delta_net",
+                )
+                # Hybrid stacks can select GDN through the "G" layer symbol while
+                # experimental_attention_variant stays None.
+                hybrid_gdn = (
+                    self.experimental_attention_variant is None
+                    and "G" in (self.hybrid_layer_pattern or "")
+                )
+                if not (gdn_variant or hybrid_gdn):
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading are only "
+                        "implemented for Gated Delta Net layers."
+                    )
+                if self.cuda_graph_impl != "none" or self.external_cuda_graph:
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading is not "
+                        "integrated with CUDA graphs yet; disable cuda_graph_impl "
+                        "(and the deprecated external_cuda_graph flag) or drop these "
+                        "offload modules."
+                    )
+                if self.recompute_granularity == "full":
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading cannot be "
+                        "combined with full recompute: the replayed forward runs without "
+                        "grad tracking, so the offload scopes would never capture "
+                        "activations and would run again during backward replay."
+                    )
+                if "gdn_qkv" in self.offload_modules and self.gdn_pre_gated_delta_rule_fusion:
+                    raise ValueError(
+                        "gdn_qkv offloading cannot be combined with "
+                        "gdn_pre_gated_delta_rule_fusion: the fused preprocessing function "
+                        "reads its saved tensors more than once and the output gate aliases "
+                        "the projection storage, so offloading it is unsafe."
+                    )
+                if (
+                    self.recompute_granularity == "selective"
+                    and self.recompute_modules
+                    and "gdn" in self.recompute_modules
+                ):
+                    raise ValueError(
+                        "gdn_qkv, gdn_core_attn and gdn_out_proj offloading cannot be "
+                        "combined with selective recompute of 'gdn': the checkpointed "
+                        "forward runs without grad tracking, so the offload scopes would "
+                        "never capture activations."
+                    )
+                if (
+                    "gdn_out_proj" in self.offload_modules
+                    and self.recompute_granularity == "selective"
+                    and self.recompute_modules
+                    and "gdn_norm_out" in self.recompute_modules
+                ):
+                    raise ValueError(
+                        "gdn_out_proj offloading cannot be combined with selective "
+                        "recompute of 'gdn_norm_out': the checkpoint owns the "
+                        "normalized activation that out_proj offloads."
+                    )
             if "attn_proj" in self.offload_modules and "core_attn" not in self.offload_modules:
                 raise ValueError(
                     "attn_proj cannot be set to offload_modules alone without core_attn "
