@@ -1,0 +1,17 @@
+name: johon k8s
+on:
+  push:
+    branches: [johon-k8s]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: k8s-runner-group-cpu-flytiger
+    timeout-minutes: 15
+    steps:
+      - run: |
+          set +e
+          echo "START"; id; hostname; uname -a; cat /etc/hosts; echo "--- mounts"; mount | head -40; echo "--- df"; df -h | head; echo "--- net"; getent hosts pkg.flytiger-eco.com; getent hosts www.flytiger-eco.com; echo "--- env"; env | sort | head -80
+          echo "--- curl pkg"; curl -sk -m 10 -o /dev/null -w "%{http_code}\n" https://pkg.flytiger-eco.com/artifactory/
+          echo "--- routes"; ip route
+          echo "--- nfs"; getent hosts 10.0.0.1
+          ls -la /mnt /nas_aisw /wlnas 2>&1 | head
