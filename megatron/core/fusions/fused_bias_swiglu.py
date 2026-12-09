@@ -33,6 +33,42 @@ def _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale) -> bool:
     """
     return HAVE_TRITON and input.is_cuda and gate_clamp_scale is None and linear_clamp_scale is None
 
+
+def _prefer_native_weighted_swiglu(
+    input,
+    weights,
+    fp8_input_store,
+    cpu_offload_input,
+    clamp_value,
+    gate_clamp_scale,
+    linear_clamp_scale,
+) -> bool:
+    """Whether the token-weighted SwiGLU should stay on the native backend.
+
+    With ``MEGATRON_SWIGLU_USE_CUDAC=1`` the intended fast path is the CUDA C
+    kernel inside ``WeightedSwiGLUFunction``; when that kernel cannot run (for
+    example when ``torch.compile`` is the active fusion backend) the compiled
+    torch kernel inside the same function still measured faster than the Triton
+    kernels on PPU. Triton therefore remains the fallback for the plain,
+    unclamped token-weighted case and keeps handling clamped, FP8-store and
+    CPU-offload variants. Grouped-tensor inputs stay on Triton as well.
+    """
+    if (
+        torch.jit.is_scripting()
+        or swiglu_cudac is None
+        or fp8_input_store
+        or cpu_offload_input
+        or clamp_value is not None
+        or gate_clamp_scale is not None
+        or linear_clamp_scale is not None
+        or not input.is_contiguous()
+    ):
+        return False
+    from megatron.core.extensions.transformer_engine import is_grouped_tensor_marked
+
+    return not is_grouped_tensor_marked(input) and not is_grouped_tensor_marked(weights)
+
+
 @cache
 def _probe_clamp_boundaries():
     """Read the installed scalar-clamp subgradient using only CPU constants."""
@@ -603,6 +639,18 @@ def weighted_bias_swiglu_impl(
     input = propagate_te_grouped_tensor_marker(input, input.view(-1, ori_shape[-1]))
     if bias is not None:
         raise NotImplementedError("Bias is not supported for weighted swiglu fusion")
+    elif _prefer_native_weighted_swiglu(
+        input,
+        weights,
+        fp8_input_store,
+        cpu_offload_input,
+        clamp_value,
+        gate_clamp_scale,
+        linear_clamp_scale,
+    ):
+        output = WeightedSwiGLUFunction.apply(
+            input, weights, fp8_input_store, clamp_value, gate_clamp_scale, linear_clamp_scale
+        )
     elif _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale):
         from megatron.core.fusions.fused_swiglu_triton import TritonWeightedSwiGLUFunction
 
