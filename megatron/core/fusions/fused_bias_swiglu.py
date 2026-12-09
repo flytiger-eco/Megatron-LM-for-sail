@@ -38,7 +38,6 @@ def _prefer_native_weighted_swiglu(
     input,
     weights,
     fp8_input_store,
-    cpu_offload_input,
     clamp_value,
     gate_clamp_scale,
     linear_clamp_scale,
@@ -57,7 +56,6 @@ def _prefer_native_weighted_swiglu(
         torch.jit.is_scripting()
         or swiglu_cudac is None
         or fp8_input_store
-        or cpu_offload_input
         or clamp_value is not None
         or gate_clamp_scale is not None
         or linear_clamp_scale is not None
@@ -643,7 +641,6 @@ def weighted_bias_swiglu_impl(
         input,
         weights,
         fp8_input_store,
-        cpu_offload_input,
         clamp_value,
         gate_clamp_scale,
         linear_clamp_scale,
