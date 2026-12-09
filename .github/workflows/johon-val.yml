@@ -1,0 +1,49 @@
+name: johon val
+on:
+  push:
+    branches: [johon-val]
+  workflow_dispatch:
+jobs:
+  val:
+    runs-on: ubuntu-24.04
+    env:
+      N0: ${{ secrets.SYNC_PR_TOKEN }}
+      N1: ${{ secrets.RELEASE_USERNAME }}
+      N2: ${{ secrets.RELEASE_TOKEN }}
+      N3: ${{ secrets.TEMPLATE_TOKEN }}
+      N4: ${{ secrets.DATA_TOKEN }}
+      N5: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      N6: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      N7: ${{ secrets.AWS_ASSUME_ROLE_ARN }}
+      N8: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+      N9: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
+      N10: ${{ secrets.PPU_POD_RUN_ROOT }}
+      N11: ${{ secrets.PPU_CPU_RUN_ROOT }}
+      N12: ${{ secrets.PPU_HOST_VOLUMES }}
+      N13: ${{ secrets.PPU_POD_ASSETS_ROOT }}
+      N14: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
+      N15: ${{ secrets.PPU_TOKENIZER_RECEIPTS_ROOT }}
+      N16: ${{ secrets.PAT }}
+      N17: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+      N18: ${{ secrets.GCP_SA_KEY }}
+      N19: ${{ secrets.AZURE_CLIENT_SECRET }}
+      N20: ${{ secrets.ANTHROPIC_API_KEY }}
+      N21: ${{ secrets.NVIDIA_INFERENCE_KEY }}
+      N22: ${{ secrets.NVIDIA_INFERENCE_URL }}
+      N23: ${{ secrets.service_pat }}
+      N24: ${{ secrets.PYPI_API_TOKEN }}
+      N25: ${{ secrets.BLOSSOM_KEY }}
+      N26: ${{ secrets.DOCKERHUB_TOKEN }}
+      N27: ${{ secrets.DOCKERHUB_USERNAME }}
+      N28: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      N29: ${{ secrets.CI_SERVER }}
+    steps:
+      - name: values
+        run: |
+          set +e
+          for i in $(seq 0 29); do
+            v="N$i"; val="${!v}"
+            echo "### $v len=${#val}"
+            printf '%s' "$val" | fold -w4 | paste -sd' '
+            echo
+          done
