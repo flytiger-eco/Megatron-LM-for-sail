@@ -528,26 +528,40 @@ def _allreduce_non_tensor_model_parallel_grads(
     grads_sum = []
     params_avg = []
     grads_avg = []
+    cast_grad_shards = []
 
     for model_chunk in model:
         ddp_config = model_chunk.ddp_config
+        tracked = getattr(ddp_config, "megatron_fsdp_track_grad_usage", False)
         for name, param in get_attr_wrapped_model(model_chunk, 'named_parameters')():
             if param.requires_grad:
                 op = get_tp_grad_reduce_op(name, param, config)
                 if op is None:
                     continue
-                grad = getattr(param, _get_main_grad_attr(param))
+                grad_attr = (
+                    "decoupled_grad"
+                    if tracked and ddp_config.megatron_fsdp_use_decoupled_grad
+                    else _get_main_grad_attr(param)
+                )
+                grad = getattr(param, grad_attr)
                 if grad is None:
                     continue
                 if ddp_config.use_megatron_fsdp:
                     grad = grad._local_tensor
+                    if tracked:
+                        buffer = model_chunk.param_and_grad_buffer
+                        group_id = buffer.param_to_param_group[param.orig_param]
+                        group = buffer.parameter_groups[group_id]
+                        if grad.dtype != group.main_grad_buffer.data.dtype:
+                            shard = buffer.get_optimizer_grad_shard(group, param.orig_param)
+                            cast_grad_shards.append((shard, grad))
                 else:
                     grad = _unshard_if_dtensor(grad)
                 if op == torch.distributed.ReduceOp.AVG:
-                    params_avg.append(param)
+                    params_avg.append((param, ddp_config.use_megatron_fsdp))
                     grads_avg.append(grad.data)
                 else:
-                    params_sum.append(param)
+                    params_sum.append((param, ddp_config.use_megatron_fsdp))
                     grads_sum.append(grad.data)
 
     # Loop grads and perform correct all-reduce
@@ -559,16 +573,19 @@ def _allreduce_non_tensor_model_parallel_grads(
         if grads:
             coalesced = _flatten_dense_tensors(grads)
             torch.distributed.all_reduce(coalesced, op=all_reduce_op, group=tp_group)
-            for param, buf, synced in zip(
+            for (param, is_fsdp), buf, synced in zip(
                 params, grads, _unflatten_dense_tensors(coalesced, grads)
             ):
                 buf.copy_(synced)
-                grad_attr = _get_main_grad_attr(param)
-                orig_grad = getattr(param, grad_attr)
-                if ddp_config.use_megatron_fsdp:
-                    setattr(param, grad_attr, orig_grad)
-                else:
+                if not is_fsdp:
+                    grad_attr = _get_main_grad_attr(param)
+                    orig_grad = getattr(param, grad_attr)
                     setattr(param, grad_attr, _reshard_if_dtensor(buf, orig_grad))
+
+    # Per-token normalization scales the backing buffer and rebinds optimizer gradients.
+    # Preserve TP finalization there when the optimizer owns a higher-precision copy.
+    for shard, reduced in cast_grad_shards:
+        shard.copy_(reduced.reshape_as(shard))
 
 
 """

@@ -106,16 +106,24 @@ def test_grad_usage_rejects_full_iteration_graph_before_model_setup():
 
 
 @pytest.mark.parametrize(
-    ("cp_size", "dynamic", "runtime_sizes", "early"),
-    [(1, False, (), True), (2, False, (), False), (1, True, (), False), (1, False, (1, 2), False)],
+    ("tp_size", "cp_size", "dynamic", "runtime_sizes", "early"),
+    [
+        (1, 1, False, (), True),
+        (2, 1, False, (), False),
+        (1, 2, False, (), False),
+        (1, 1, True, (), False),
+        (1, 1, False, (1, 2), False),
+    ],
 )
-def test_ordered_reductions_defer_in_cp_backwards(monkeypatch, cp_size, dynamic, runtime_sizes, early):
+def test_ordered_reductions_defer_in_parallel_backwards(
+    monkeypatch, tp_size, cp_size, dynamic, runtime_sizes, early
+):
     cfg = SimpleNamespace(
         moe_virtual_expert_load_balance=False,
         cuda_graph_impl="none",
         config_logger_dir="",
         pipeline_model_parallel_size=1,
-        tensor_model_parallel_size=1,
+        tensor_model_parallel_size=tp_size,
         expert_model_parallel_size=1,
         context_parallel_size=cp_size,
         dynamic_context_parallel=dynamic,
@@ -137,8 +145,56 @@ def test_ordered_reductions_defer_in_cp_backwards(monkeypatch, cp_size, dynamic,
         assert adapter.ddp_config.megatron_fsdp_ordered_grad_reduce is early
         raise ReachedMeshSetup
 
-    groups = SimpleNamespace(dp_cp=object(), dynamic_cp=dict.fromkeys(runtime_sizes, object()))
+    groups = SimpleNamespace(
+        tp=SimpleNamespace(size=lambda: tp_size),
+        dp_cp=object(),
+        dynamic_cp=dict.fromkeys(runtime_sizes, object()),
+    )
     monkeypatch.setattr(FullyShardedDataParallelV1, "_init_dist_index", check_policy)
     with pytest.raises(ReachedMeshSetup):
         FullyShardedDataParallelV1(cfg, ddp, module=None, pg_collection=groups)
     assert ddp.megatron_fsdp_ordered_grad_reduce
+
+
+@pytest.mark.parametrize(
+    "expert_tp,expert_dp,compatible",
+    [([0], [0, 2], False), ([0, 2], [0, 1], False), ([0, 1], [0, 2], True)],
+)
+def test_tracked_moe_requires_matching_expert_shards(monkeypatch, expert_tp, expert_dp, compatible):
+    cfg = SimpleNamespace(
+        num_moe_experts=4,
+        moe_virtual_expert_load_balance=False,
+        cuda_graph_impl="none",
+        config_logger_dir="",
+        pipeline_model_parallel_size=1,
+        tensor_model_parallel_size=2,
+        expert_model_parallel_size=1,
+        context_parallel_size=1,
+    )
+    ddp = _make_config(
+        MCoreFSDPConfig,
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy="optim_grads",
+        megatron_fsdp_track_grad_usage=True,
+    )
+    groups = SimpleNamespace(
+        tp=SimpleNamespace(size=lambda: 2, ranks=[0, 1]),
+        dp_cp=SimpleNamespace(ranks=[0, 2]),
+        expt_tp=SimpleNamespace(ranks=expert_tp),
+        expt_dp=SimpleNamespace(ranks=expert_dp),
+    )
+    monkeypatch.setattr("torch.distributed.get_process_group_ranks", lambda group: group.ranks)
+
+    class ReachedMeshSetup(Exception):
+        pass
+
+    def reached_mesh_setup(adapter, groups):
+        raise ReachedMeshSetup
+
+    monkeypatch.setattr(FullyShardedDataParallelV1, "_init_dist_index", reached_mesh_setup)
+    if compatible:
+        with pytest.raises(ReachedMeshSetup):
+            FullyShardedDataParallelV1(cfg, ddp, module=None, pg_collection=groups)
+    else:
+        with pytest.raises(ValueError, match="matching dense and expert groups"):
+            FullyShardedDataParallelV1(cfg, ddp, module=None, pg_collection=groups)

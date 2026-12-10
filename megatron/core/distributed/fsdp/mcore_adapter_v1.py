@@ -169,13 +169,15 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
         self.num_moe_experts = getattr(config, "num_moe_experts", None)
 
         if ddp_config.megatron_fsdp_ordered_grad_reduce and (
-            config.context_parallel_size > 1
+            config.tensor_model_parallel_size > 1
+            or config.context_parallel_size > 1
             or config.dynamic_context_parallel
             or any(size > 1 for size in (getattr(pg_collection, "dynamic_cp", None) or {}))
         ):
-            # A rank waiting for an early DP reduction may still owe its peer a CP
-            # backward collective. Drain buckets after backward on CP-capable runs.
-            log_single_rank(logger, logging.INFO, "Using end-of-backward gradient reduction with CP")
+            # An early DP queue wait can block a TP or CP collective needed by a peer.
+            log_single_rank(
+                logger, logging.INFO, "Deferring ordered gradient reduction with TP or CP"
+            )
             ddp_config = copy(ddp_config)
             ddp_config.megatron_fsdp_ordered_grad_reduce = False
         self.ddp_config = ddp_config
@@ -197,6 +199,18 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 raise ValueError(
                     "Tracked tensor shards require TP-local DP pools, static CP1 and EP1."
                 )
+            if self.num_moe_experts and config.tensor_model_parallel_size > 1:
+                # Expert gradient shards finalized over dense TP must line up elementwise.
+                for expert_group, dense_group in (
+                    (pg_collection.expt_tp, pg_collection.tp),
+                    (pg_collection.expt_dp, pg_collection.dp_cp),
+                ):
+                    if expert_group is None or dist.get_process_group_ranks(
+                        expert_group
+                    ) != dist.get_process_group_ranks(dense_group):
+                        raise ValueError(
+                            "Tracked MoE with TP requires matching dense and expert groups."
+                        )
             if (
                 config.expert_model_parallel_size > 1
                 and ddp_config.megatron_fsdp_ordered_grad_reduce

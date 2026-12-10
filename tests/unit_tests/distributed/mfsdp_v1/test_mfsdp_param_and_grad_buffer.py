@@ -527,7 +527,13 @@ def test_ordered_buckets_emit_ready_prefix_and_reset_between_backwards(monkeypat
         assert emitted == list(map(id, params))
 
 
-def test_tp_replica_usage_before_gradient_finalization(grad_usage_process_group, distributed_setup):
+@pytest.mark.parametrize(
+    "grads_dtype,decoupled",
+    [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)],
+)
+def test_tp_replica_usage_before_gradient_finalization(
+    grad_usage_process_group, distributed_setup, grads_dtype, decoupled
+):
     """A single contributor must produce a gradient on both TP lanes for replicated weights."""
     from torch.distributed.device_mesh import init_device_mesh
 
@@ -573,11 +579,13 @@ def test_tp_replica_usage_before_gradient_finalization(grad_usage_process_group,
         data_parallel_sharding_strategy="optim_grads",
         overlap_grad_reduce=True,
         megatron_fsdp_track_grad_usage=True,
+        megatron_fsdp_use_decoupled_grad=decoupled,
+        megatron_fsdp_main_grads_dtype=grads_dtype,
     )
     wrapped = FullyShardedDataParallelV1(
         config,
         ddp,
-        Branch().to(distributed_setup.device),
+        Branch().to(distributed_setup.device, dtype=torch.bfloat16),
         fsdp_unit_modules=[],
         pg_collection=ProcessGroupCollection(tp=tp, dp_cp=dp, expt_tp=tp),
     )
@@ -586,23 +594,29 @@ def test_tp_replica_usage_before_gradient_finalization(grad_usage_process_group,
     wrapped(dist.get_rank() == 0).backward()
     wrapped.finish_grad_sync()
     masters = dict(wrapped.param_and_grad_buffer.optimizer_named_parameters)
+    grad_attr = "decoupled_grad" if decoupled else "grad"
     # Empty ZeRO-2 shards have no local grad on either TP lane. Agree on validity
     # before finalization so a regression fails here instead of hanging in a collective.
     valid = all(
         masters[name].orig_param._fsdp_has_global_grad
-        and (masters[name].grad is not None) == (masters[name].to_local().numel() > 0)
+        and (getattr(masters[name], grad_attr) is not None)
+        == (masters[name].to_local().numel() > 0)
         for name in ("summed", "averaged")
     )
     ready = torch.tensor(valid, device=distributed_setup.device, dtype=torch.int32)
     dist.all_reduce(ready, op=dist.ReduceOp.MIN)
     assert ready.item() == 1
-    assert masters["unused"].grad is None
+    assert getattr(masters["unused"], grad_attr) is None
     shard = masters["shard"]
     assert shard.orig_param._fsdp_has_global_grad == (tp.rank() == 0)
-    assert (shard.grad is not None) == (tp.rank() == 0 and shard.to_local().numel() > 0)
+    has_local_shard = tp.rank() == 0 and shard.to_local().numel() > 0
+    assert (getattr(shard, grad_attr) is not None) == has_local_shard
     _allreduce_non_tensor_model_parallel_grads([wrapped], config, tp_group=tp)
-    for name, expected in (("summed", 1.0), ("averaged", 0.5)):
-        if masters[name].to_local().numel() == 0:
-            continue
-        local = masters[name].grad.to_local()
-        torch.testing.assert_close(local, torch.full_like(local, expected))
+    for factor in (1.0, 0.25):
+        wrapped.scale_gradients(factor)
+        for name, expected in (("summed", 1.0), ("averaged", 0.5)):
+            if masters[name].to_local().numel() == 0:
+                continue
+            local = getattr(masters[name], grad_attr).to_local()
+            assert local.dtype == (grads_dtype if decoupled else torch.float32)
+            torch.testing.assert_close(local, torch.full_like(local, expected * factor))
