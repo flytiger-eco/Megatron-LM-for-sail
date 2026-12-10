@@ -335,6 +335,29 @@ def test_shortcut_router_receives_runtime_cp():
     )
 
 
+@pytest.mark.parametrize("precomputed_counts", [False, True])
+def test_exact_unpadded_count_across_uneven_ranks(monkeypatch, precomputed_counts):
+    group = _ProcessGroup(2)
+    routes = torch.tensor([[True, False]])
+    peer_counts = torch.tensor([1, 1])
+
+    def add_peer_counts(tensor, group):
+        return tensor + peer_counts
+
+    monkeypatch.setattr(moe_utils, "reduce_from_tensor_model_parallel_region", add_peer_counts)
+    counts, local, total = get_tokens_per_expert_and_token_count(
+        None if precomputed_counts else routes,
+        reduce_group=group,
+        topk=1,
+        local_tokens_per_expert=routes.sum(0) if precomputed_counts else None,
+        num_local_tokens=1,
+        require_exact_counts=True,
+    )
+    assert counts.tolist() == [2, 1]
+    assert local == 1
+    assert total == 3
+
+
 def test_token_count_reduction_keeps_local_count_with_in_place_reduce(monkeypatch):
     """The TP reduction all-reduces contiguous tensors in place. Local valid-token
     counts must stay per-rank; otherwise downstream per-token-loss scaling re-reduces

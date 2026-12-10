@@ -819,6 +819,7 @@ class TopKRouter(Router):
                 reduce_group=self.tp_dp_cp_group,
                 with_padding_mask=with_padding_mask,
                 topk=self.topk,
+                require_exact_counts=True,
                 local_tokens_per_expert=local_tokens_per_expert,
                 num_local_tokens=scores_for_aux_loss.shape[0],
             )
