@@ -211,9 +211,9 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                         raise ValueError(
                             "Tracked MoE with TP requires matching dense and expert groups."
                         )
-            if (
-                config.expert_model_parallel_size > 1
-                and ddp_config.megatron_fsdp_ordered_grad_reduce
+            # Even at EP1, router collectives may replay during activation recomputation.
+            if ddp_config.megatron_fsdp_ordered_grad_reduce and (
+                self.num_moe_experts is not None or config.expert_model_parallel_size > 1
             ):
                 raise ValueError(
                     "Early ordered gradient reduction currently supports dense replica pools."

@@ -156,6 +156,32 @@ def test_ordered_reductions_defer_in_parallel_backwards(
     assert ddp.megatron_fsdp_ordered_grad_reduce
 
 
+def test_ep1_moe_rejects_early_ordered_reduction():
+    cfg = SimpleNamespace(
+        num_moe_experts=4,
+        moe_virtual_expert_load_balance=False,
+        cuda_graph_impl="none",
+        config_logger_dir="",
+        pipeline_model_parallel_size=1,
+        tensor_model_parallel_size=1,
+        expert_model_parallel_size=1,
+        context_parallel_size=1,
+        dynamic_context_parallel=False,
+    )
+    ddp = _make_config(
+        MCoreFSDPConfig,
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy="optim_grads",
+        overlap_grad_reduce=True,
+        megatron_fsdp_track_grad_usage=True,
+        megatron_fsdp_ordered_grad_reduce=True,
+    )
+    with pytest.raises(ValueError, match="dense replica pools"):
+        FullyShardedDataParallelV1(
+            cfg, ddp, module=None, pg_collection=SimpleNamespace(dp_cp=object())
+        )
+
+
 @pytest.mark.parametrize(
     "expert_tp,expert_dp,compatible",
     [([0], [0, 2], False), ([0, 2], [0, 1], False), ([0, 1], [0, 2], True)],

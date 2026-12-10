@@ -527,14 +527,15 @@ def test_ordered_buckets_emit_ready_prefix_and_reset_between_backwards(monkeypat
         assert emitted == list(map(id, params))
 
 
+@pytest.mark.parametrize("tracking", [True, False])
 @pytest.mark.parametrize(
     "grads_dtype,decoupled",
     [(torch.float32, False), (torch.bfloat16, False), (torch.bfloat16, True)],
 )
 def test_tp_replica_usage_before_gradient_finalization(
-    grad_usage_process_group, distributed_setup, grads_dtype, decoupled
+    grad_usage_process_group, distributed_setup, grads_dtype, decoupled, tracking
 ):
-    """A single contributor must produce a gradient on both TP lanes for replicated weights."""
+    """TP SUM and AVG survive scaling and rebinding with or without conditional usage."""
     from torch.distributed.device_mesh import init_device_mesh
 
     from megatron.core.distributed.finalize_model_grads import (
@@ -578,7 +579,7 @@ def test_tp_replica_usage_before_gradient_finalization(
         use_megatron_fsdp=True,
         data_parallel_sharding_strategy="optim_grads",
         overlap_grad_reduce=True,
-        megatron_fsdp_track_grad_usage=True,
+        megatron_fsdp_track_grad_usage=tracking,
         megatron_fsdp_use_decoupled_grad=decoupled,
         megatron_fsdp_main_grads_dtype=grads_dtype,
     )
@@ -591,14 +592,19 @@ def test_tp_replica_usage_before_gradient_finalization(
     )
     wrapped.zero_grad_buffer()
     wrapped.start_param_sync(force_sync=True)
-    wrapped(dist.get_rank() == 0).backward()
+    if tracking:
+        wrapped(dist.get_rank() == 0).backward()
+    else:
+        # All ranks execute the same graph. After DP SUM, their TP lanes contribute 1 and 3.
+        contribution = (2 * tp.rank() + 1) if dp.rank() == 0 else 0
+        (wrapped(True) * contribution).backward()
     wrapped.finish_grad_sync()
     masters = dict(wrapped.param_and_grad_buffer.optimizer_named_parameters)
     grad_attr = "decoupled_grad" if decoupled else "grad"
     # Empty ZeRO-2 shards have no local grad on either TP lane. Agree on validity
     # before finalization so a regression fails here instead of hanging in a collective.
     valid = all(
-        masters[name].orig_param._fsdp_has_global_grad
+        (not tracking or masters[name].orig_param._fsdp_has_global_grad)
         and (getattr(masters[name], grad_attr) is not None)
         == (masters[name].to_local().numel() > 0)
         for name in ("summed", "averaged")
@@ -606,15 +612,17 @@ def test_tp_replica_usage_before_gradient_finalization(
     ready = torch.tensor(valid, device=distributed_setup.device, dtype=torch.int32)
     dist.all_reduce(ready, op=dist.ReduceOp.MIN)
     assert ready.item() == 1
-    assert getattr(masters["unused"], grad_attr) is None
-    shard = masters["shard"]
-    assert shard.orig_param._fsdp_has_global_grad == (tp.rank() == 0)
-    has_local_shard = tp.rank() == 0 and shard.to_local().numel() > 0
-    assert (getattr(shard, grad_attr) is not None) == has_local_shard
+    if tracking:
+        assert getattr(masters["unused"], grad_attr) is None
+        shard = masters["shard"]
+        assert shard.orig_param._fsdp_has_global_grad == (tp.rank() == 0)
+        has_local_shard = tp.rank() == 0 and shard.to_local().numel() > 0
+        assert (getattr(shard, grad_attr) is not None) == has_local_shard
     _allreduce_non_tensor_model_parallel_grads([wrapped], config, tp_group=tp)
+    expected_sum = 1.0 if tracking else 4.0
     for factor in (1.0, 0.25):
         wrapped.scale_gradients(factor)
-        for name, expected in (("summed", 1.0), ("averaged", 0.5)):
+        for name, expected in (("summed", expected_sum), ("averaged", expected_sum / 2)):
             if masters[name].to_local().numel() == 0:
                 continue
             local = getattr(masters[name], grad_attr).to_local()

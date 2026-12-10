@@ -532,7 +532,7 @@ def _allreduce_non_tensor_model_parallel_grads(
 
     for model_chunk in model:
         ddp_config = model_chunk.ddp_config
-        tracked = getattr(ddp_config, "megatron_fsdp_track_grad_usage", False)
+        fsdp_v1 = ddp_config.use_megatron_fsdp and ddp_config.megatron_fsdp_version == 1
         for name, param in get_attr_wrapped_model(model_chunk, 'named_parameters')():
             if param.requires_grad:
                 op = get_tp_grad_reduce_op(name, param, config)
@@ -540,7 +540,7 @@ def _allreduce_non_tensor_model_parallel_grads(
                     continue
                 grad_attr = (
                     "decoupled_grad"
-                    if tracked and ddp_config.megatron_fsdp_use_decoupled_grad
+                    if fsdp_v1 and ddp_config.megatron_fsdp_use_decoupled_grad
                     else _get_main_grad_attr(param)
                 )
                 grad = getattr(param, grad_attr)
@@ -548,7 +548,7 @@ def _allreduce_non_tensor_model_parallel_grads(
                     continue
                 if ddp_config.use_megatron_fsdp:
                     grad = grad._local_tensor
-                    if tracked:
+                    if fsdp_v1:
                         buffer = model_chunk.param_and_grad_buffer
                         group_id = buffer.param_to_param_group[param.orig_param]
                         group = buffer.parameter_groups[group_id]
