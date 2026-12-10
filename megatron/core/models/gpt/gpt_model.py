@@ -1248,7 +1248,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
 
         projection_indices = None
         if (
-            self.config.project_only_supervised_tokens
+            getattr(self.config, "project_only_supervised_tokens", False)
             # Captured heads need static shapes; MXFP8 heads need aligned GEMM rows.
             and self.config.cuda_graph_impl not in ("chunk_wise", "full_iteration")
             and not is_mxfp8_output_proj_active(self.config)
