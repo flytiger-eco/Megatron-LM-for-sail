@@ -720,6 +720,21 @@ class TestTop2Router:
         Utils.destroy_model_parallel()
 
     @pytest.mark.internal
+    @pytest.mark.parametrize("dtype, count", [(torch.bfloat16, 257), (torch.float16, 2049)])
+    def test_global_aux_counters_survive_module_cast(self, dtype, count):
+        config = dataclasses.replace(
+            self.transformer_config, moe_router_load_balancing_type="global_aux_loss",
+            moe_aux_loss_coeff=1.0,
+        )
+        router = TopKRouter(config, pg_collection=get_default_pg_collection()).cuda()
+        router.global_tokens_per_expert.fill_(count)
+        router.ga_steps.fill_(count)
+        router.to(dtype=dtype)
+        for counter in (router.global_tokens_per_expert, router.ga_steps):
+            assert counter.dtype == torch.int64
+            assert torch.all(counter == count)
+
+    @pytest.mark.internal
     def test_constructor(self):
         assert isinstance(self.router, Router)
 
