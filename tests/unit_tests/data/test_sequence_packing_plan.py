@@ -100,3 +100,45 @@ def test_empty_pack_uses_a_precreated_group_when_cp1_is_unavailable(monkeypatch)
     monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda item: item.ranks)
     plan = SequencePackingPlan((((100,), (100,), (), ()),), True)
     assert plan.cp_group(0, pg) is pg.dynamic_cp[2]
+
+
+def test_balancing_preserves_native_microbatch_membership():
+    cfg = config(True)
+    pg = ProcessGroupCollection(
+        tp=group(1),
+        pp=group(1),
+        cp=group(1),
+        dp=group(2),
+        dp_cp=group(2),
+        dynamic_cp={1: group(1), 2: group(2)},
+    )
+    rows = [(91, 9), (31, 8), (52, 5), (93, 4), (40, 7), (20, 6), (11, 3), (17, 2)]
+    plan = build_sequence_packing_plan(rows, cfg, pg_collection=pg, logical_micro_batch_size=2)
+    assert plan.preserves_microbatches
+    assert plan.assignments == (((91, 20), (40, 31)), ((52, 17), (11, 93)))
+    # A rank that cannot fit its original row falls back to the native dynamic plan.
+    rows[0] = (91, 90)
+    fallback = build_sequence_packing_plan(rows, cfg, pg_collection=pg, logical_micro_batch_size=2)
+    assert not fallback.preserves_microbatches
+    assert (
+        fallback.assignments == build_sequence_packing_plan(rows, cfg, pg_collection=pg).assignments
+    )
+
+
+def test_logical_microbatch_defers_to_native_scheduler_with_a_sequence_limit():
+    cfg = config(True)
+    cfg.thd_max_packed_sequences = 1
+    pg = ProcessGroupCollection(
+        tp=group(1),
+        pp=group(1),
+        cp=group(1),
+        dp=group(2),
+        dp_cp=group(2),
+        dynamic_cp={1: group(1), 2: group(2)},
+    )
+    plan = build_sequence_packing_plan(
+        [(i, 4) for i in range(4)], cfg, pg_collection=pg, logical_micro_batch_size=2
+    )
+    assert not plan.preserves_microbatches
+    native = build_sequence_packing_plan([(i, 4) for i in range(4)], cfg, pg_collection=pg)
+    assert plan.assignments == native.assignments
