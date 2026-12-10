@@ -813,7 +813,7 @@ class TopKRouter(Router):
 
         # Global aux loss intentionally uses the full static TP x DP x CP domain.
         # Dynamic CP subgroups only affect local aux/seq-aux domains.
-        global_tokens_per_expert, local_num_tokens, total_num_tokens = (
+        global_tokens_per_expert, _, total_num_tokens = (
             get_tokens_per_expert_and_token_count(
                 routing_map=routing_map,
                 reduce_group=self.tp_dp_cp_group,
@@ -839,6 +839,14 @@ class TopKRouter(Router):
             deterministic=self.config.deterministic_mode,
         )
 
+        # Each rank contributes a partial global loss. In per-token mode, finalize
+        # normalizes the summed gradients; otherwise DP averages them. Compensate
+        # for that average and keep the reported loss independent of DP size.
+        if not self.calculate_per_token_loss:
+            dp_size = self.tp_dp_cp_group.size() // self.tp_cp_group.size()
+            global_aux_loss = global_aux_loss * dp_size
+            global_aux_loss_coeff = global_aux_loss_coeff * dp_size
+
         probs = self.attach_and_log_load_balancing_loss(
             probs,
             global_aux_loss_coeff,
@@ -846,13 +854,7 @@ class TopKRouter(Router):
             "global_load_balancing_loss",
             self.tp_dp_cp_group,
             needs_dp_avg=False,
-            valid_token_count=local_num_tokens,
-            # The global aux-loss statistics/logging domain is TP x DP x CP, but
-            # per-token-loss gradient normalization already reduces the denominator
-            # across DP x CP in finalize_model_grads.  Scale the aux-loss numerator
-            # over TP x CP only, matching the original static behavior while still
-            # using an exact valid-token count when padding is present.
-            aux_loss_scale_reduce_groups=(self.tp_cp_group,),
+            aux_loss_scale_num_tokens=total_num_tokens,
         )
         return probs
 
