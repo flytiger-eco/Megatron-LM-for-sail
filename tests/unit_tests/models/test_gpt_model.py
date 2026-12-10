@@ -1134,12 +1134,13 @@ def test_gpt_builder_uses_experimental_mtp_spec_for_empty_decoder_stage():
 
 
 @pytest.mark.parametrize("all_ignored", [False, True])
-def test_supervised_projection_retains_losses_and_gradients(all_ignored):
+@pytest.mark.parametrize("head_mode", ["eager", "chunk_wise", "full_iteration", "mxfp8"])
+def test_supervised_projection_retains_losses_and_gradients(all_ignored, head_mode, monkeypatch):
     from types import SimpleNamespace
 
-    hidden = torch.arange(24, dtype=torch.float64).view(6, 1, 4).div(20).requires_grad_()
+    hidden = torch.arange(128, dtype=torch.float64).view(32, 1, 4).div(20).requires_grad_()
     weight = torch.arange(20, dtype=torch.float64).view(5, 4).div(20).requires_grad_()
-    labels = torch.tensor([[1, -100, 3, -100, -100, 2]])
+    labels = torch.tensor([[1, -100, -100, -100]]).repeat(1, 8)
     if all_ignored:
         labels.fill_(-100)
     calls = []
@@ -1158,6 +1159,10 @@ def test_supervised_projection_retains_losses_and_gradients(all_ignored):
         tensor_model_parallel_size=1,
         config_logger_dir="",
         project_only_supervised_tokens=False,
+        cuda_graph_impl=head_mode if head_mode in ("chunk_wise", "full_iteration") else "none",
+        fp8_output_proj=head_mode == "mxfp8",
+        fp8="hybrid",
+        fp8_recipe="mxfp8",
     )
     model = SimpleNamespace(
         config=cfg,
@@ -1169,6 +1174,14 @@ def test_supervised_projection_retains_losses_and_gradients(all_ignored):
         compute_language_model_loss=ce,
         _scale_logits=lambda x: x,
     )
+    if head_mode != "eager":
+        def reject_nonzero(*args, **kwargs):
+            pytest.fail("A captured or alignment-sensitive head attempted dynamic row selection")
+
+        monkeypatch.setattr(torch.Tensor, "nonzero", reject_nonzero)
+    if head_mode == "mxfp8":
+        monkeypatch.setattr("megatron.core.fp8_utils.HAVE_TE", True)
+
     outputs = []
     for enabled in (False, True):
         cfg.project_only_supervised_tokens = enabled
@@ -1176,6 +1189,6 @@ def test_supervised_projection_retains_losses_and_gradients(all_ignored):
             model, hidden, None, None, labels, None, None, None, loss_mask=(labels >= 0).float()
         )
         outputs.append((loss, *torch.autograd.grad(loss.sum(), (hidden, weight))))
-    assert calls == [6, 6 if all_ignored else 3]
+    assert calls == [32, 8 if head_mode == "eager" and not all_ignored else 32]
     for full, selected in zip(*outputs):
         torch.testing.assert_close(full, selected, atol=1e-12, rtol=1e-12)
