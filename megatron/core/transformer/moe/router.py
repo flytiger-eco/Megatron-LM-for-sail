@@ -291,20 +291,20 @@ class TopKRouter(Router):
             self.qb_histogram = None
             self.qb_bin_bounds = None
 
-        # Initialize global tokens per expert for global aux loss
+        # Integer counters stay exact when the containing module is cast to BF16/FP16.
         if self.get_aux_loss_coeff("global_aux_loss") > 0:
             self.register_buffer(
                 'global_tokens_per_expert',
                 torch.zeros(
                     self.config.num_moe_experts,
-                    dtype=torch.float32,
+                    dtype=torch.int64,
                     device=torch.cuda.current_device(),
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 'ga_steps',
-                torch.tensor(0, dtype=torch.float32, device=torch.cuda.current_device()),
+                torch.tensor(0, dtype=torch.int64, device=torch.cuda.current_device()),
                 persistent=False,
             )
         else:
@@ -801,6 +801,7 @@ class TopKRouter(Router):
         routing_map: Optional[torch.Tensor],
         with_padding_mask: bool = False,
         local_tokens_per_expert: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         """Apply the global auxiliary loss for the given scores and routing map.
 
@@ -811,6 +812,8 @@ class TopKRouter(Router):
         if global_aux_loss_coeff == 0:
             return probs
 
+        packed_rows = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+
         # Global aux loss intentionally uses the full static TP x DP x CP domain.
         # Dynamic CP subgroups only affect local aux/seq-aux domains.
         global_tokens_per_expert, local_num_tokens, total_num_tokens = (
@@ -819,17 +822,18 @@ class TopKRouter(Router):
                 reduce_group=self.tp_dp_cp_group,
                 with_padding_mask=with_padding_mask,
                 topk=self.topk,
+                require_exact_counts=packed_rows,
                 local_tokens_per_expert=local_tokens_per_expert,
                 num_local_tokens=scores_for_aux_loss.shape[0],
             )
         )
         self.global_tokens_per_expert += global_tokens_per_expert
         self.ga_steps += 1
-        averated_tokens_per_expert = self.global_tokens_per_expert / self.ga_steps
+        mean_tokens_per_expert = self.global_tokens_per_expert.float() / self.ga_steps
 
         global_aux_loss = switch_load_balancing_loss_func(
             probs=scores_for_aux_loss,
-            tokens_per_expert=averated_tokens_per_expert,
+            tokens_per_expert=mean_tokens_per_expert,
             total_num_tokens=total_num_tokens,
             topk=self.topk,
             num_experts=self.config.num_moe_experts,
@@ -837,6 +841,14 @@ class TopKRouter(Router):
             fused=self.config.moe_router_aux_loss_fusion,
             deterministic=self.config.deterministic_mode,
         )
+
+        # Each rank contributes a partial global loss. In per-token mode, finalize
+        # normalizes the summed gradients; otherwise DP averages them. Compensate
+        # for that average and keep the reported loss independent of DP size.
+        if not self.calculate_per_token_loss:
+            dp_size = self.tp_dp_cp_group.size() // self.tp_cp_group.size()
+            global_aux_loss = global_aux_loss * dp_size
+            global_aux_loss_coeff = global_aux_loss_coeff * dp_size
 
         probs = self.attach_and_log_load_balancing_loss(
             probs,
@@ -846,12 +858,7 @@ class TopKRouter(Router):
             self.tp_dp_cp_group,
             needs_dp_avg=False,
             valid_token_count=local_num_tokens,
-            # The global aux-loss statistics/logging domain is TP x DP x CP, but
-            # per-token-loss gradient normalization already reduces the denominator
-            # across DP x CP in finalize_model_grads.  Scale the aux-loss numerator
-            # over TP x CP only, matching the original static behavior while still
-            # using an exact valid-token count when padding is present.
-            aux_loss_scale_reduce_groups=(self.tp_cp_group,),
+            aux_loss_scale_num_tokens=total_num_tokens,
         )
         return probs
 
@@ -1259,7 +1266,11 @@ class TopKRouter(Router):
             local_tokens_per_expert=aux_tokens_per_expert,
         )
         probs = self._apply_global_aux_loss(
-            probs, scores_for_aux_loss, None, local_tokens_per_expert=aux_tokens_per_expert
+            probs,
+            scores_for_aux_loss,
+            None,
+            local_tokens_per_expert=aux_tokens_per_expert,
+            packed_seq_params=packed_seq_params,
         )
         return probs, top_indices
 
@@ -1478,6 +1489,7 @@ class TopKRouter(Router):
                     scores_for_aux_loss,
                     routing_map_for_aux_loss,
                     with_padding_mask=padding_mask is not None,
+                    packed_seq_params=packed_seq_params,
                 )
 
         # Optionally apply expert bias
