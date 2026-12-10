@@ -132,6 +132,9 @@ class TransformerConfig(ModelParallelConfig):
     num_layers: int = field(default=0, metadata={"argparse_meta": {"default": None}})
     """Number of transformer layers in a transformer block."""
 
+    project_only_supervised_tokens: bool = False
+    """Project only loss-bearing tokens for single-row, TP1 packed training batches."""
+
     mtp_num_layers: Optional[int] = None
     """Number of Multi-Token Prediction (MTP) Layers.
     MTP extends the prediction scope to multiple future tokens at each position.

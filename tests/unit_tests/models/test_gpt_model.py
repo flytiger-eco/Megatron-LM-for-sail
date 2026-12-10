@@ -1131,3 +1131,64 @@ def test_gpt_builder_uses_experimental_mtp_spec_for_empty_decoder_stage():
     mock_experimental_specs.assert_called_once_with(config=config)
     mock_generic_spec.assert_not_called()
     assert mock_get_mtp.call_args.args[1] is expected_spec
+
+
+@pytest.mark.parametrize("all_ignored", [False, True])
+@pytest.mark.parametrize("head_mode", ["eager", "chunk_wise", "full_iteration", "mxfp8"])
+def test_supervised_projection_retains_losses_and_gradients(all_ignored, head_mode, monkeypatch):
+    from types import SimpleNamespace
+
+    hidden = torch.arange(128, dtype=torch.float64).view(32, 1, 4).div(20).requires_grad_()
+    weight = torch.arange(20, dtype=torch.float64).view(5, 4).div(20).requires_grad_()
+    labels = torch.tensor([[1, -100, -100, -100]]).repeat(1, 8)
+    if all_ignored:
+        labels.fill_(-100)
+    calls = []
+
+    def output(input_, **kwargs):
+        calls.append(input_.shape[0])
+        return torch.nn.functional.linear(input_, weight), None
+
+    def ce(target, logits):
+        return torch.nn.functional.cross_entropy(
+            logits[:, 0], target[0], reduction="none", ignore_index=-100
+        ).view_as(target)
+
+    cfg = SimpleNamespace(
+        mtp_num_layers=None,
+        tensor_model_parallel_size=1,
+        config_logger_dir="",
+        project_only_supervised_tokens=False,
+        cuda_graph_impl=head_mode if head_mode in ("chunk_wise", "full_iteration") else "none",
+        fp8_output_proj=head_mode == "mxfp8",
+        fp8="hybrid",
+        fp8_recipe="mxfp8",
+    )
+    model = SimpleNamespace(
+        config=cfg,
+        training=True,
+        post_process=True,
+        share_embeddings_and_output_weights=False,
+        output_layer=output,
+        fuse_linear_cross_entropy=False,
+        compute_language_model_loss=ce,
+        _scale_logits=lambda x: x,
+    )
+    if head_mode != "eager":
+        def reject_nonzero(*args, **kwargs):
+            pytest.fail("A captured or alignment-sensitive head attempted dynamic row selection")
+
+        monkeypatch.setattr(torch.Tensor, "nonzero", reject_nonzero)
+    if head_mode == "mxfp8":
+        monkeypatch.setattr("megatron.core.fp8_utils.HAVE_TE", True)
+
+    outputs = []
+    for enabled in (False, True):
+        cfg.project_only_supervised_tokens = enabled
+        loss = GPTModel._postprocess(
+            model, hidden, None, None, labels, None, None, None, loss_mask=(labels >= 0).float()
+        )
+        outputs.append((loss, *torch.autograd.grad(loss.sum(), (hidden, weight))))
+    assert calls == [32, 8 if head_mode == "eager" and not all_ignored else 32]
+    for full, selected in zip(*outputs):
+        torch.testing.assert_close(full, selected, atol=1e-12, rtol=1e-12)
