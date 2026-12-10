@@ -16,6 +16,7 @@
 
 import logging
 import random
+from copy import copy
 from typing import Dict, List, Optional, Tuple, Type
 
 import numpy as np
@@ -30,6 +31,7 @@ from megatron.core.distributed.data_parallel_base import _BaseDataParallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
+from megatron.core.tensor_parallel.utils import get_tp_grad_reduce_op
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -166,6 +168,16 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
 
         self.num_moe_experts = getattr(config, "num_moe_experts", None)
 
+        if ddp_config.megatron_fsdp_ordered_grad_reduce and (
+            config.context_parallel_size > 1
+            or config.dynamic_context_parallel
+            or any(size > 1 for size in (getattr(pg_collection, "dynamic_cp", None) or {}))
+        ):
+            # A rank waiting for an early DP reduction may still owe its peer a CP
+            # backward collective. Drain buckets after backward on CP-capable runs.
+            log_single_rank(logger, logging.INFO, "Using end-of-backward gradient reduction with CP")
+            ddp_config = copy(ddp_config)
+            ddp_config.megatron_fsdp_ordered_grad_reduce = False
         self.ddp_config = ddp_config
         if ddp_config.megatron_fsdp_track_grad_usage:
             if config.cuda_graph_impl == "full_iteration":
@@ -314,6 +326,15 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
             ),
         )
         self.param_and_grad_buffer = self.module.param_and_grad_buffer
+        if ddp_config.megatron_fsdp_track_grad_usage and self.tp_group.size() > 1:
+            self.module.tp_grad_usage_group = self.tp_group
+            self.module.tp_grad_usage_params = [
+                param.orig_param
+                for name, param in sorted(
+                    self.param_and_grad_buffer.optimizer_named_parameters, key=lambda item: item[0]
+                )
+                if param.requires_grad and get_tp_grad_reduce_op(name, param, config) is not None
+            ]
         self.no_sync = self.module.no_sync
         self.start_param_sync = self.module.start_param_sync
         self.start_grad_sync = self.module.start_grad_sync

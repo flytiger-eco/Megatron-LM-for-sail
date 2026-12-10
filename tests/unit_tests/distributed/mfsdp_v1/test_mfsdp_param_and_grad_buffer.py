@@ -251,7 +251,9 @@ def test_global_gradient_usage_includes_remote_only_parameters(monkeypatch):
         optimizer_named_parameters=list(zip(["a", "b", "c"], masters)),
         update_main_grads=lambda: None,
     )
-    state = SimpleNamespace(param_and_grad_buffer=buffer, device="cpu", grad_usage_group=pool)
+    state = SimpleNamespace(
+        param_and_grad_buffer=buffer, device="cpu", grad_usage_group=pool, tp_grad_usage_params=()
+    )
     MegatronFSDP._apply_global_grad_usage(state)
     assert local._fsdp_has_global_grad is True
     assert remote._fsdp_has_global_grad is True
@@ -475,6 +477,7 @@ def test_expert_usage_only_crosses_expert_data_replicas(monkeypatch, edp_size):
         param_and_grad_buffer=buffer,
         device="cpu",
         grad_usage_group=pool,
+        tp_grad_usage_params=(),
         dist_index=SimpleNamespace(get_dp_group=lambda **_: edp),
     )
     MegatronFSDP._apply_global_grad_usage(model)
@@ -522,3 +525,84 @@ def test_ordered_buckets_emit_ready_prefix_and_reset_between_backwards(monkeypat
         assert emitted[0] == id(params[0])
         queue.finish(params)
         assert emitted == list(map(id, params))
+
+
+def test_tp_replica_usage_before_gradient_finalization(grad_usage_process_group, distributed_setup):
+    """A single contributor must produce a gradient on both TP lanes for replicated weights."""
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from megatron.core.distributed.finalize_model_grads import (
+        _allreduce_non_tensor_model_parallel_grads,
+    )
+    from megatron.core.distributed.fsdp.mcore_adapter_v1 import FullyShardedDataParallelV1
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+    dist = torch.distributed
+    size = distributed_setup.world_size
+    if not torch.cuda.is_available() or size < 4 or size % 2:
+        pytest.skip("Requires TP2 and at least two DP replicas")
+    mesh = init_device_mesh("cuda", (dist.get_world_size() // 2, 2), mesh_dim_names=("dp", "tp"))
+    tp, dp = mesh["tp"].get_group(), mesh["dp"].get_group()
+
+    class Branch(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            for name in ("anchor", "summed", "averaged", "shard", "unused"):
+                self.register_parameter(name, torch.nn.Parameter(torch.ones(512)))
+            self.summed.sum_gradients_across_tp_domain = True
+            self.averaged.average_gradients_across_tp_domain = True
+            self.unused.sum_gradients_across_tp_domain = True
+
+        def forward(self, used_here):
+            loss = self.anchor.sum()
+            if used_here:
+                loss = loss + self.summed.sum() + self.averaged.sum() + self.shard.sum()
+            return loss
+
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=8,
+        num_attention_heads=2,
+        tensor_model_parallel_size=2,
+        calculate_per_token_loss=True,
+        gradient_accumulation_fusion=False,
+    )
+    ddp = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy="optim_grads",
+        overlap_grad_reduce=True,
+        megatron_fsdp_track_grad_usage=True,
+    )
+    wrapped = FullyShardedDataParallelV1(
+        config,
+        ddp,
+        Branch().to(distributed_setup.device),
+        fsdp_unit_modules=[],
+        pg_collection=ProcessGroupCollection(tp=tp, dp_cp=dp, expt_tp=tp),
+    )
+    wrapped.zero_grad_buffer()
+    wrapped.start_param_sync(force_sync=True)
+    wrapped(dist.get_rank() == 0).backward()
+    wrapped.finish_grad_sync()
+    masters = dict(wrapped.param_and_grad_buffer.optimizer_named_parameters)
+    # Empty ZeRO-2 shards have no local grad on either TP lane. Agree on validity
+    # before finalization so a regression fails here instead of hanging in a collective.
+    valid = all(
+        masters[name].orig_param._fsdp_has_global_grad
+        and (masters[name].grad is not None) == (masters[name].to_local().numel() > 0)
+        for name in ("summed", "averaged")
+    )
+    ready = torch.tensor(valid, device=distributed_setup.device, dtype=torch.int32)
+    dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+    assert ready.item() == 1
+    assert masters["unused"].grad is None
+    shard = masters["shard"]
+    assert shard.orig_param._fsdp_has_global_grad == (tp.rank() == 0)
+    assert (shard.grad is not None) == (tp.rank() == 0 and shard.to_local().numel() > 0)
+    _allreduce_non_tensor_model_parallel_grads([wrapped], config, tp_group=tp)
+    for name, expected in (("summed", 1.0), ("averaged", 0.5)):
+        if masters[name].to_local().numel() == 0:
+            continue
+        local = masters[name].grad.to_local()
+        torch.testing.assert_close(local, torch.full_like(local, expected))

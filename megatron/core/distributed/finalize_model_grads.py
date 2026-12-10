@@ -24,6 +24,7 @@ from megatron.core.pipeline_parallel.utils import (
     is_pp_last_stage,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.utils import get_tp_grad_reduce_op
 
 from .. import parallel_state
 from ..transformer.moe.moe_utils import (
@@ -532,35 +533,22 @@ def _allreduce_non_tensor_model_parallel_grads(
         ddp_config = model_chunk.ddp_config
         for name, param in get_attr_wrapped_model(model_chunk, 'named_parameters')():
             if param.requires_grad:
-                # Check if this param needs average reduction (average_gradients_across_tp_domain)
-                if getattr(param, "average_gradients_across_tp_domain", False):
-                    grad_attr = _get_main_grad_attr(param)
-                    grad = getattr(param, grad_attr)
-                    if grad is None:
-                        continue
+                op = get_tp_grad_reduce_op(name, param, config)
+                if op is None:
+                    continue
+                grad = getattr(param, _get_main_grad_attr(param))
+                if grad is None:
+                    continue
+                if ddp_config.use_megatron_fsdp:
+                    grad = grad._local_tensor
+                else:
+                    grad = _unshard_if_dtensor(grad)
+                if op == torch.distributed.ReduceOp.AVG:
                     params_avg.append(param)
-                    if ddp_config.use_megatron_fsdp:
-                        grads_avg.append(grad._local_tensor.data)
-                    else:
-                        grad = _unshard_if_dtensor(grad)
-                        grads_avg.append(grad.data)
-                # Check if this param needs sum reduction (sequence parallel, qk_layernorm,
-                # or sum_gradients_across_tp_domain)
-                elif (
-                    (config.sequence_parallel and getattr(param, "sequence_parallel", False))
-                    or (config.qk_layernorm and ("q_layernorm" in name or "k_layernorm" in name))
-                    or getattr(param, "sum_gradients_across_tp_domain", False)
-                ):
-                    grad_attr = _get_main_grad_attr(param)
-                    grad = getattr(param, grad_attr)
-                    if grad is None:
-                        continue
+                    grads_avg.append(grad.data)
+                else:
                     params_sum.append(param)
-                    if ddp_config.use_megatron_fsdp:
-                        grads_sum.append(grad._local_tensor.data)
-                    else:
-                        grad = _unshard_if_dtensor(grad)
-                        grads_sum.append(grad.data)
+                    grads_sum.append(grad.data)
 
     # Loop grads and perform correct all-reduce
     for params, grads, all_reduce_op in zip(

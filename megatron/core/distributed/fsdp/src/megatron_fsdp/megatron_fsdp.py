@@ -274,6 +274,8 @@ class MegatronFSDP(torch.nn.Module):
             self.ddp_config = ddp_config
         self.track_grad_usage = getattr(self.ddp_config, "megatron_fsdp_track_grad_usage", False)
         self.grad_usage_group = grad_usage_group
+        self.tp_grad_usage_params = ()
+        self.tp_grad_usage_group = None
         if self.track_grad_usage:
             if grad_usage_group is None:
                 raise ValueError(
@@ -1521,6 +1523,16 @@ class MegatronFSDP(torch.nn.Module):
             expert_group = self.dist_index.get_dp_group(is_expert_parallel=True)
             replicated = torch.distributed.get_world_size(expert_group) > 1
             used.update(replica_usage(experts, expert_group if replicated else None))
+        if self.tp_grad_usage_params:
+            # DP usage is shard-local. TP-finalized gradients must be present on
+            # every TP lane when any replica contributed, including a zero on idle lanes.
+            flags = torch.tensor(
+                [used[p] for p in self.tp_grad_usage_params], dtype=torch.int32, device=self.device
+            )
+            torch.distributed.all_reduce(
+                flags, op=torch.distributed.ReduceOp.MAX, group=self.tp_grad_usage_group
+            )
+            used.update(zip(self.tp_grad_usage_params, flags.cpu().tolist()))
         for _, master in self.param_and_grad_buffer.optimizer_named_parameters:
             original = master.orig_param
             original._fsdp_has_global_grad = bool(used.get(original, False))

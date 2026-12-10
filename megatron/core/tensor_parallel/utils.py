@@ -19,6 +19,19 @@ except Exception:
     dist_all_gather_func = torch.distributed._all_gather_base
 
 
+def get_tp_grad_reduce_op(name, param, config):
+    """Return the TP reduction applied to this parameter during gradient finalization."""
+    if getattr(param, "average_gradients_across_tp_domain", False):
+        return torch.distributed.ReduceOp.AVG
+    if (
+        (config.sequence_parallel and getattr(param, "sequence_parallel", False))
+        or (config.qk_layernorm and ("q_layernorm" in name or "k_layernorm" in name))
+        or getattr(param, "sum_gradients_across_tp_domain", False)
+    ):
+        return torch.distributed.ReduceOp.SUM
+    return None
+
+
 def split_tensor_along_last_dim(
     tensor: torch.Tensor, num_partitions: int, contiguous_split_chunks: bool = False
 ) -> List[torch.Tensor]:

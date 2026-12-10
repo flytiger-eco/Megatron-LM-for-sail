@@ -129,7 +129,8 @@ class DistributedDataParallelConfig:
     """Megatron-FSDP implementation version. Valid values are 1 and 2."""
 
     megatron_fsdp_ordered_grad_reduce: bool = False
-    """Issue ready ZeRO-2 buckets in a replica-independent order during backward."""
+    """Issue ready ZeRO-2 buckets in a fixed order during backward. With static CP>1
+    or dynamic CP, the adapter defers reduction until backward has finished."""
 
     megatron_fsdp_track_grad_usage: bool = False
     """Track conditional parameter usage in V1 to skip globally unused masters and moments.
@@ -137,7 +138,7 @@ class DistributedDataParallelConfig:
     ZeRO-2 uses a fixed DPxCP pool per tensor shard at PP1. Expert parameters
     synchronize usage across replicas of the same expert. By default, the root
     backward callback zero-fills unused gradients and drains all buckets. Dense
-    models can enable megatron_fsdp_ordered_grad_reduce to drain ready buckets
+    models at fixed CP1 can enable megatron_fsdp_ordered_grad_reduce to drain ready buckets
     earlier. Tracking requires unpooled gradient buffers and eager backward hooks.
     """
 

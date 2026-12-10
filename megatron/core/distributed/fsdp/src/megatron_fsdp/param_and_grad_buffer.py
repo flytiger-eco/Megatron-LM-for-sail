@@ -3614,6 +3614,7 @@ class ParamAndGradBuffer:
                             # replace the module's own ones, to sum the TP-partial gradients of
                             # TP-replicated parameters such as GatedDeltaNet's out_norm.
                             "sum_gradients_across_tp_domain",
+                            "average_gradients_across_tp_domain",
                         ]:
                             if hasattr(orig_param, attr_name):
                                 setattr(param, attr_name, getattr(orig_param, attr_name))

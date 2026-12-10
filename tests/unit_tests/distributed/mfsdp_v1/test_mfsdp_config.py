@@ -103,3 +103,42 @@ def test_grad_usage_rejects_full_iteration_graph_before_model_setup():
     cfg = SimpleNamespace(moe_virtual_expert_load_balance=False, cuda_graph_impl="full_iteration")
     with pytest.raises(ValueError, match="full-iteration CUDA graphs"):
         FullyShardedDataParallelV1(cfg, ddp, module=None)
+
+
+@pytest.mark.parametrize(
+    ("cp_size", "dynamic", "runtime_sizes", "early"),
+    [(1, False, (), True), (2, False, (), False), (1, True, (), False), (1, False, (1, 2), False)],
+)
+def test_ordered_reductions_defer_in_cp_backwards(monkeypatch, cp_size, dynamic, runtime_sizes, early):
+    cfg = SimpleNamespace(
+        moe_virtual_expert_load_balance=False,
+        cuda_graph_impl="none",
+        config_logger_dir="",
+        pipeline_model_parallel_size=1,
+        tensor_model_parallel_size=1,
+        expert_model_parallel_size=1,
+        context_parallel_size=cp_size,
+        dynamic_context_parallel=dynamic,
+    )
+    ddp = _make_config(
+        MCoreFSDPConfig,
+        use_megatron_fsdp=True,
+        data_parallel_sharding_strategy="optim_grads",
+        overlap_grad_reduce=True,
+        megatron_fsdp_track_grad_usage=True,
+        megatron_fsdp_ordered_grad_reduce=True,
+    )
+
+    class ReachedMeshSetup(Exception):
+        pass
+
+    def check_policy(adapter, groups):
+        assert adapter.ddp_config.megatron_fsdp_track_grad_usage
+        assert adapter.ddp_config.megatron_fsdp_ordered_grad_reduce is early
+        raise ReachedMeshSetup
+
+    groups = SimpleNamespace(dp_cp=object(), dynamic_cp=dict.fromkeys(runtime_sizes, object()))
+    monkeypatch.setattr(FullyShardedDataParallelV1, "_init_dist_index", check_policy)
+    with pytest.raises(ReachedMeshSetup):
+        FullyShardedDataParallelV1(cfg, ddp, module=None, pg_collection=groups)
+    assert ddp.megatron_fsdp_ordered_grad_reduce
