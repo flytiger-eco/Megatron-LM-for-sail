@@ -18,6 +18,7 @@ from .mixed_precision import (
     fp8_discard_transpose_cache,
     is_float8tensor,
 )
+from .ordered_gradients import _OrderedGradients
 from .param_and_grad_buffer import (
     AllGatherPipeline,
     BucketingPolicy,
@@ -599,6 +600,11 @@ class MegatronFSDP(torch.nn.Module):
             None
         """
 
+        ordered_gradients = (
+            _OrderedGradients(self)
+            if getattr(self.ddp_config, "megatron_fsdp_ordered_grad_reduce", False)
+            else None
+        )
         # Initialize module training state.
         for m in root_module.modules():
             setattr(m, "_training_state", TrainingState.IDLE)
@@ -851,7 +857,9 @@ class MegatronFSDP(torch.nn.Module):
             else:
                 params_to_reduce = [p for p in param_list if self._reduces_grad_every_backward(p)]
 
-            if params_to_reduce and not self.track_grad_usage:
+            if ordered_gradients is not None and params_to_reduce:
+                ordered_gradients.submit(params_to_reduce)
+            elif params_to_reduce and not self.track_grad_usage:
                 # Launch asynchronous reduce-scatter of gradients before the optimizer
                 # step. This requires a later call to finish_grad_sync() to wait for
                 # completion.
@@ -988,14 +996,17 @@ class MegatronFSDP(torch.nn.Module):
                     params_to_reduce = [
                         p for p in ordered_params if self._reduces_grad_every_backward(p)
                     ]
-                self.grad_reduce_pipeline.reduce_gradients(
-                    params_to_reduce,
-                    suggested_queue_capacity=self.suggested_RS_queue_capacity,
-                    outer_fsdp_group_grad_reduce=(
-                        self.dist_index.use_hybrid_fsdp
-                        and (is_last_microbatch or self.model_auto_sync)
-                    ),
-                )
+                if ordered_gradients is not None:
+                    ordered_gradients.finish(params_to_reduce)
+                else:
+                    self.grad_reduce_pipeline.reduce_gradients(
+                        params_to_reduce,
+                        suggested_queue_capacity=self.suggested_RS_queue_capacity,
+                        outer_fsdp_group_grad_reduce=(
+                            self.dist_index.use_hybrid_fsdp
+                            and (is_last_microbatch or self.model_auto_sync)
+                        ),
+                    )
                 self.grad_reduce_pipeline.reset()
 
             # Reset root_pre_backward_hook_issued flag.

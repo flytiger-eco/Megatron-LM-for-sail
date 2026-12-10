@@ -185,6 +185,13 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 raise ValueError(
                     "Tracked tensor shards require TP-local DP pools, static CP1 and EP1."
                 )
+            if (
+                config.expert_model_parallel_size > 1
+                and ddp_config.megatron_fsdp_ordered_grad_reduce
+            ):
+                raise ValueError(
+                    "Early ordered gradient reduction currently supports dense replica pools."
+                )
             if config.expert_model_parallel_size > 1 and (
                 config.context_parallel_size != 1
                 or config.tensor_model_parallel_size != 1
