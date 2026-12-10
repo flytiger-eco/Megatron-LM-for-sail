@@ -107,6 +107,12 @@ class TestParallelAttentionWithPackedSequence:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    def test_router_offsets_stay_out_of_te_attention(self):
+        offsets = torch.tensor([0, 2, 2, 5], dtype=torch.int32)
+        params = PackedSeqParams(router_cu_seqlens=offsets)
+        assert params.router_cu_seqlens is offsets
+        assert "router_cu_seqlens" not in self.parallel_attention.core_attention.kept_packed_seq_params
+
     def test_cpu_forward(self):
         # we can't currently do this because the global memory buffer is on GPU
         pass
