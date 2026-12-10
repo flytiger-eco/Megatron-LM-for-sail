@@ -1489,22 +1489,27 @@ class MegatronFSDP(torch.nn.Module):
 
     def _apply_global_grad_usage(self):
         """Keep globally unused gradients as None with pack-independent fixed-pool collectives."""
-        parameters = sorted(
-            [
-                param
-                for group in self.param_and_grad_buffer.parameter_groups
-                if group.requires_grad
-                for param in group.params
-            ],
-            key=lambda param: self.param_and_grad_buffer.param_to_name[param],
-        )
-        flags = torch.tensor(
-            [int(getattr(param, "_fsdp_local_grad_used", False)) for param in parameters],
-            dtype=torch.int32,
-            device=self.device,
-        )
-        torch.distributed.all_reduce(flags, group=self.grad_usage_group)
-        used = dict(zip(parameters, flags.cpu().tolist()))
+        buffer = self.param_and_grad_buffer
+        dense, experts = [], []
+        for group in buffer.parameter_groups:
+            if group.requires_grad:
+                (experts if group.is_expert_param else dense).extend(group.params)
+
+        def replica_usage(parameters, group):
+            parameters.sort(key=buffer.param_to_name.__getitem__)
+            local = [bool(getattr(p, "_fsdp_local_grad_used", False)) for p in parameters]
+            if group is not None:
+                flags = torch.tensor(local, dtype=torch.int32, device=self.device)
+                torch.distributed.all_reduce(flags, group=group)
+                local = flags.cpu().tolist()
+            return dict(zip(parameters, local))
+
+        used = replica_usage(dense, self.grad_usage_group) if dense else {}
+        if experts:
+            # Different EP ranks own different parameters; only EDP ranks are replicas.
+            expert_group = self.dist_index.get_dp_group(is_expert_parallel=True)
+            replicated = torch.distributed.get_world_size(expert_group) > 1
+            used.update(replica_usage(experts, expert_group if replicated else None))
         for _, master in self.param_and_grad_buffer.optimizer_named_parameters:
             original = master.orig_param
             original._fsdp_has_global_grad = bool(used.get(original, False))

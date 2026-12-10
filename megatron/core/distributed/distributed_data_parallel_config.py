@@ -131,10 +131,10 @@ class DistributedDataParallelConfig:
     megatron_fsdp_track_grad_usage: bool = False
     """Track conditional parameter usage in V1 to skip globally unused masters and moments.
 
-    Currently requires a caller-owned fixed DPxCP pool and ZeRO2 with TP1/PP1/EP1.
-    Reductions run in fixed bucket order at each backward's root callback, retaining
-    full gradient buckets until then and disabling backward/communication overlap.
-    Persistent communication-buffer pools and CUDA graph mode are not supported.
+    ZeRO-2 uses a fixed DPxCP pool per tensor shard at PP1. Expert parameters
+    synchronize usage across replicas of the same expert. The root backward callback
+    zero-fills unused gradients and drains all buckets in fixed order.
+    Tracking requires unpooled gradient buffers and eager backward hooks.
     """
 
     overlap_outer_communication: bool = False
