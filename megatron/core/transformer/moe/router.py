@@ -801,6 +801,7 @@ class TopKRouter(Router):
         routing_map: Optional[torch.Tensor],
         with_padding_mask: bool = False,
         local_tokens_per_expert: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         """Apply the global auxiliary loss for the given scores and routing map.
 
@@ -811,15 +812,17 @@ class TopKRouter(Router):
         if global_aux_loss_coeff == 0:
             return probs
 
+        packed_rows = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+
         # Global aux loss intentionally uses the full static TP x DP x CP domain.
         # Dynamic CP subgroups only affect local aux/seq-aux domains.
-        global_tokens_per_expert, _, total_num_tokens = (
+        global_tokens_per_expert, local_num_tokens, total_num_tokens = (
             get_tokens_per_expert_and_token_count(
                 routing_map=routing_map,
                 reduce_group=self.tp_dp_cp_group,
                 with_padding_mask=with_padding_mask,
                 topk=self.topk,
-                require_exact_counts=True,
+                require_exact_counts=packed_rows,
                 local_tokens_per_expert=local_tokens_per_expert,
                 num_local_tokens=scores_for_aux_loss.shape[0],
             )
@@ -854,6 +857,7 @@ class TopKRouter(Router):
             "global_load_balancing_loss",
             self.tp_dp_cp_group,
             needs_dp_avg=False,
+            valid_token_count=local_num_tokens,
             aux_loss_scale_num_tokens=total_num_tokens,
         )
         return probs
@@ -1262,7 +1266,11 @@ class TopKRouter(Router):
             local_tokens_per_expert=aux_tokens_per_expert,
         )
         probs = self._apply_global_aux_loss(
-            probs, scores_for_aux_loss, None, local_tokens_per_expert=aux_tokens_per_expert
+            probs,
+            scores_for_aux_loss,
+            None,
+            local_tokens_per_expert=aux_tokens_per_expert,
+            packed_seq_params=packed_seq_params,
         )
         return probs, top_indices
 
@@ -1481,6 +1489,7 @@ class TopKRouter(Router):
                     scores_for_aux_loss,
                     routing_map_for_aux_loss,
                     with_padding_mask=padding_mask is not None,
+                    packed_seq_params=packed_seq_params,
                 )
 
         # Optionally apply expert bias
