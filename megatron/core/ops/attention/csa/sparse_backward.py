@@ -2,17 +2,32 @@
 
 """FP32 sparse-attention derivatives with fused two-branch KV accumulation."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
 
+_USE_FUSED_SOFTMAX = os.environ.get("MCORE_CSA_FUSED_SOFTMAX_BACKWARD") == "1"
+if _USE_FUSED_SOFTMAX:
+    from .softmax_backward import fused_attention_gradients
+
 
 @triton.jit
-def _accumulate_kv(DK, DV, IDS, DKV, EDGES: tl.constexpr, DIM: tl.constexpr, ROWS: tl.constexpr):
+def _accumulate_kv(
+    DK,
+    DV,
+    IDS,
+    DKV,
+    EDGES: tl.constexpr,
+    DIM: tl.constexpr,
+    ROWS: tl.constexpr,
+    BLOCK_DIM: tl.constexpr,
+):
     edges = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    columns = tl.arange(0, DIM)
+    columns = tl.arange(0, BLOCK_DIM)
     ids = tl.load(IDS + edges, mask=edges < EDGES, other=-1)
-    mask = (edges[:, None] < EDGES) & (ids[:, None] >= 0)
+    mask = (edges[:, None] < EDGES) & (ids[:, None] >= 0) & (columns[None, :] < DIM)
     offsets = edges[:, None] * DIM + columns[None, :]
     dk = tl.load(DK + offsets, mask=mask, other=0)
     dv = tl.load(DV + offsets, mask=mask, other=0)
@@ -22,6 +37,8 @@ def _accumulate_kv(DK, DV, IDS, DKV, EDGES: tl.constexpr, DIM: tl.constexpr, ROW
 
 def attention_gradients(q, kv, d_out, sink, indices, scale, lengths):
     """Return the two FP32 KV contributions before destination-row accumulation."""
+    if _USE_FUSED_SOFTMAX and 0 < indices.shape[-1] <= 8192 and q.shape[0] > 0:
+        return fused_attention_gradients(q, kv, d_out, sink, indices, scale, lengths)
     if lengths is not None:
         positions = torch.arange(indices.shape[-1], device=indices.device)
         indices = indices.masked_fill(positions[None, :] >= lengths[:, None], -1)
@@ -63,6 +80,14 @@ def fused_native_backward(q, kv, out, d_out, lse, sink, indices, softmax_scale, 
         # Keep the compact tile for the small dimensions used by numerical probes.
         rows, warps = (2, 16) if kv.shape[-1] == 512 else (8, 8)
         _accumulate_kv[(triton.cdiv(edges, rows),)](
-            dk, dv, indices, dkv, edges, kv.shape[-1], rows, num_warps=warps
+            dk,
+            dv,
+            indices,
+            dkv,
+            edges,
+            kv.shape[-1],
+            rows,
+            triton.next_power_of_2(kv.shape[-1]),
+            num_warps=warps,
         )
         return dq.to(q.dtype), dkv.to(kv.dtype), dsink.to(sink.dtype)
