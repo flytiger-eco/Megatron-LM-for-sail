@@ -5,9 +5,9 @@
 # Build from the repository root with docker build -f docker/Dockerfile.sdk.2.2.1-ppu .
 # PPU SDK 2.2.1 / PyTorch 2.13.0 / Ubuntu 24.04 / CUDA 13.0 / Python 3.12.
 # Pinned from sdk2.2.1-2.13.0-ubuntu24.04-cuda13.0-py312-20261103.
-# The 0.20 uv.lock pins Transformer Engine 2.21.0 and PyTorch 2.14.1; Flytiger
-# publishes neither for this runtime yet, so the image keeps the validated
-# TE 2.18.0 / PyTorch 2.13.0 stack.
+# The 0.20 uv.lock pins Transformer Engine 2.21.0 and PyTorch 2.14.1. Flytiger
+# now publishes TE 2.21.0 for the torch 2.13 runtime on SDK 2.2.1, so the image
+# installs it on the validated 2.2.1 / PyTorch 2.13.0 stack.
 ARG PPU_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch@sha256:6301b0696fcf1ac9e97118680841869007554d12ae985aa4b727aa87a4c65488
 FROM ${PPU_IMAGE} AS dependencies
 USER root
@@ -63,12 +63,11 @@ from packaging.requirements import Requirement
 if os.environ.get('PPU_VERSION') != '2.2.1' or md.version('torch').split('+')[0] != '2.13.0':
     raise RuntimeError('This image requires PPU SDK 2.2.1 and PyTorch 2.13.0')
 
-# Flytiger selects these SDK 2.2.0 wheels for the SDK 2.2.1 runtime.
-# TE 2.18 has no dedicated ppu2.2.1 build and no 2.21 build exists for this
-# runtime; keep the published versions explicit.
+# TE 2.21 uses its native ppu2.2.1 build. The other native packages keep the
+# validated SDK 2.2.0 wheels this runtime already shipped with.
 native = [
-    'transformer-engine==2.18.0+v0.2.0.ppu2.2.0',
-    'nvidia-cudnn-frontend==1.26.0',
+    'transformer-engine==2.21.0+v0.1.0.ppu2.2.1',
+    'nvidia-cudnn-frontend==1.29.1',
     'flash-attn==2.8.2+v0.2.0.ppu2.2.0',
     'mamba-ssm==2.3.1+v0.1.0.ppu2.2.0',
     'causal-conv1d==1.7.0+v0.1.0.ppu2.2.0',

@@ -3,10 +3,12 @@
 # Megatron-LM source tree lives in /opt/megatron-lm and is installed editable,
 # matching how upstream runs training.
 # Build from the repository root with docker build -f docker/Dockerfile.sdk.2.2.0-ppu .
-# The 0.20 uv.lock pins Transformer Engine 2.21.0 and PyTorch 2.14.1; Flytiger
-# publishes neither for this runtime yet, so the image keeps the validated
-# TE 2.18.0 / PyTorch 2.13.0 stack.
-ARG PPU_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch@sha256:cfecb7a38dd83afc6a302f72ad05423863bb892e0ab7b1cc6173ca3b871a133c
+# PPU SDK 2.2.0 / PyTorch 2.11.0 / Ubuntu 24.04 / CUDA 13.0 / Python 3.12.
+# Pinned from sdk2.2.0-2.11.0-ubuntu24.04-cuda13.0-py312-20261001.
+# The 0.20 uv.lock pins Transformer Engine 2.21.0 and PyTorch 2.14.1. Flytiger
+# now publishes TE 2.21.0 for the torch 2.11 runtime, so the image installs it
+# on the PyTorch 2.11.0 SDK 2.2.0 stack.
+ARG PPU_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch@sha256:14cc28956995d73ca56e27b1649c333ca1d7d719ee9466bad6ef9f84bd652e28
 FROM ${PPU_IMAGE} AS dependencies
 USER root
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
@@ -58,8 +60,8 @@ from pathlib import Path
 from packaging.requirements import Requirement
 
 native = [
-    'transformer-engine==2.18.0+v0.2.0.ppu2.2.0',
-    'nvidia-cudnn-frontend==1.26.0',
+    'transformer-engine==2.21.0+v0.1.0.ppu2.2.0',
+    'nvidia-cudnn-frontend==1.29.1',
     'flash-attn==2.8.2+v0.2.0.ppu2.2.0',
     'mamba-ssm==2.3.1+v0.1.0.ppu2.2.0',
     'causal-conv1d==1.7.0+v0.1.0.ppu2.2.0',
