@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 import weakref
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
@@ -25,6 +26,7 @@ from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fusions.fused_bias_geglu import quick_gelu, weighted_bias_quick_geglu_impl
 from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
+from megatron.core.fusions.swiglu_warmup import prewarm_weighted_bias_swiglu
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, validate_mxfp8_tensor
 from megatron.core.inference.quantization.utils import resolve_mxfp8_backend
 from megatron.core.inference.utils import InferenceMode
@@ -280,6 +282,16 @@ class TEGroupedMLP(MegatronModule):
             name (str | None): module instance name passed top-down from its paranet module
         """
         super().__init__(config=config)
+        self._prewarm_swiglu = os.environ.get("MCORE_MOE_SWIGLU_PREWARM") == "1"
+        self._swiglu_prewarm_result = None
+        if self._prewarm_swiglu and not (
+            config.params_dtype == torch.bfloat16
+            and config.bias_activation_fusion
+            and config.gated_linear_unit
+            and config.activation_func == F.silu
+            and not config.use_te_activation_func
+        ):
+            raise ValueError("SwiGLU prewarm requires a BF16 model with fused weighted SwiGLU")
         self.num_local_experts = num_local_experts
         self.input_size = self.config.hidden_size
         assert not (
@@ -1005,6 +1017,14 @@ class TEGroupedMLP(MegatronModule):
         Return:
             output (torch.Tensor): The output of the local experts.
         """
+
+        if self._prewarm_swiglu and self.training and torch.is_grad_enabled():
+            self._swiglu_prewarm_result = prewarm_weighted_bias_swiglu(
+                permuted_local_hidden_states,
+                not_none(self.config.moe_ffn_hidden_size)
+                // (self.tp_group.size() if self.tp_group is not None else 1),
+                self.config.activation_func_clamp_value,
+            )
 
         # Call fused impl if enabled
         if self._with_fused_impl:

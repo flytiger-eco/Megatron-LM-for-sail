@@ -88,6 +88,12 @@ except ImportError:
         HAVE_TE = False
 
 
+if HAVE_TE and os.environ.get("MCORE_TE_PERMUTE_BLOCK_SIZE"):
+    from megatron.core.extensions.te_permutation import configure_permutation_block_size
+
+    configure_permutation_block_size(int(os.environ["MCORE_TE_PERMUTE_BLOCK_SIZE"]))
+
+
 def _get_te_linear_attention() -> type[torch.nn.Module] | None:
     """Return TE's GatedDeltaNetAttention (Gated DeltaNet) module, if available."""
     if not HAVE_TE:
