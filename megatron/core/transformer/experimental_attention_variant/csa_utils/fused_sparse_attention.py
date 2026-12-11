@@ -41,6 +41,14 @@ from ..dsa_cudnn_kernels import (
 )
 from .csa_teacher_lse import csa_teacher_lse_unsupported_reason, fused_csa_teacher_lse
 
+if os.environ.get("MCORE_CSA_FUSED_COMPACT") == "1":
+    from megatron.core.ops.attention.csa.compact_indices import (
+        compact_indices as _native_compact_topk,
+    )
+else:
+    _native_compact_topk = _compact_valid_topk_indices
+
+
 # ---------------------------------------------------------------------------
 # Lazy kernel imports
 # ---------------------------------------------------------------------------
@@ -467,7 +475,7 @@ def _compact_flat_topk_idxs(global_idxs: Tensor) -> Tuple[Tensor, Tensor]:
         raise ValueError(f"global_idxs must be 2-D (rows, topk), got {tuple(global_idxs.shape)}")
 
     if os.environ.get("DSV41_NATIVE_INDEXER") == "1":
-        compact_idxs, topk_length = _compact_valid_topk_indices(global_idxs.int())
+        compact_idxs, topk_length = _native_compact_topk(global_idxs.int())
     elif global_idxs.is_cuda:
         _ensure_dsa_namespace()
         result = _DSA.compactify_wrapper(global_idxs)
