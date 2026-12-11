@@ -16,6 +16,7 @@
 
 import logging
 import random
+from copy import copy
 from typing import Dict, List, Optional, Tuple, Type
 
 import numpy as np
@@ -30,6 +31,7 @@ from megatron.core.distributed.data_parallel_base import _BaseDataParallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
+from megatron.core.tensor_parallel.utils import get_tp_grad_reduce_op
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -166,6 +168,18 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
 
         self.num_moe_experts = getattr(config, "num_moe_experts", None)
 
+        if ddp_config.megatron_fsdp_ordered_grad_reduce and (
+            config.tensor_model_parallel_size > 1
+            or config.context_parallel_size > 1
+            or config.dynamic_context_parallel
+            or any(size > 1 for size in (getattr(pg_collection, "dynamic_cp", None) or {}))
+        ):
+            # An early DP queue wait can block a TP or CP collective needed by a peer.
+            log_single_rank(
+                logger, logging.INFO, "Deferring ordered gradient reduction with TP or CP"
+            )
+            ddp_config = copy(ddp_config)
+            ddp_config.megatron_fsdp_ordered_grad_reduce = False
         self.ddp_config = ddp_config
         if ddp_config.megatron_fsdp_track_grad_usage:
             if config.cuda_graph_impl == "full_iteration":
@@ -174,12 +188,47 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
                 )
             if pg_collection is None or pg_collection.dp_cp is None:
                 raise ValueError("Gradient usage tracking requires an explicit fixed DPxCP group.")
-            if (
-                config.tensor_model_parallel_size != 1
-                or config.pipeline_model_parallel_size != 1
+            if config.pipeline_model_parallel_size != 1:
+                raise ValueError("Gradient usage tracking requires a single pipeline stage.")
+            if config.tensor_model_parallel_size > 1 and (
+                config.context_parallel_size != 1
                 or config.expert_model_parallel_size != 1
+                or pg_collection.tp is None
+                or pg_collection.tp.size() != config.tensor_model_parallel_size
             ):
-                raise ValueError("Gradient usage tracking currently requires TP1/PP1/EP1.")
+                raise ValueError(
+                    "Tracked tensor shards require TP-local DP pools, static CP1 and EP1."
+                )
+            if self.num_moe_experts and config.tensor_model_parallel_size > 1:
+                # Expert gradient shards finalized over dense TP must line up elementwise.
+                for expert_group, dense_group in (
+                    (pg_collection.expt_tp, pg_collection.tp),
+                    (pg_collection.expt_dp, pg_collection.dp_cp),
+                ):
+                    if expert_group is None or dist.get_process_group_ranks(
+                        expert_group
+                    ) != dist.get_process_group_ranks(dense_group):
+                        raise ValueError(
+                            "Tracked MoE with TP requires matching dense and expert groups."
+                        )
+            # Even at EP1, router collectives may replay during activation recomputation.
+            if ddp_config.megatron_fsdp_ordered_grad_reduce and (
+                self.num_moe_experts is not None or config.expert_model_parallel_size > 1
+            ):
+                raise ValueError(
+                    "Early ordered gradient reduction currently supports dense replica pools."
+                )
+            if config.expert_model_parallel_size > 1 and (
+                config.context_parallel_size != 1
+                or config.tensor_model_parallel_size != 1
+                or getattr(config, "expert_tensor_parallel_size", 1) not in (1, None)
+                or pg_collection.expt_dp is None
+                or pg_collection.ep is None
+                or pg_collection.ep.size() != config.expert_model_parallel_size
+            ):
+                raise ValueError(
+                    "Tracked experts require TP1/ETP1, static CP1 and explicit EP/EDP groups."
+                )
         log_single_rank(
             logger,
             logging.INFO,
@@ -291,6 +340,15 @@ class FullyShardedDataParallelV1(_BaseDataParallel):
             ),
         )
         self.param_and_grad_buffer = self.module.param_and_grad_buffer
+        if ddp_config.megatron_fsdp_track_grad_usage and self.tp_group.size() > 1:
+            self.module.tp_grad_usage_group = self.tp_group
+            self.module.tp_grad_usage_params = [
+                param.orig_param
+                for name, param in sorted(
+                    self.param_and_grad_buffer.optimizer_named_parameters, key=lambda item: item[0]
+                )
+                if param.requires_grad and get_tp_grad_reduce_op(name, param, config) is not None
+            ]
         self.no_sync = self.module.no_sync
         self.start_param_sync = self.module.start_param_sync
         self.start_grad_sync = self.module.start_grad_sync

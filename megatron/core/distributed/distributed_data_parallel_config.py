@@ -128,13 +128,18 @@ class DistributedDataParallelConfig:
     megatron_fsdp_version: int = 1
     """Megatron-FSDP implementation version. Valid values are 1 and 2."""
 
+    megatron_fsdp_ordered_grad_reduce: bool = False
+    """Issue ready ZeRO-2 buckets in a fixed order during backward. With TP>1, static CP>1
+    or dynamic CP, the adapter defers reduction until backward has finished."""
+
     megatron_fsdp_track_grad_usage: bool = False
     """Track conditional parameter usage in V1 to skip globally unused masters and moments.
 
-    Currently requires a caller-owned fixed DPxCP pool and ZeRO2 with TP1/PP1/EP1.
-    Reductions run in fixed bucket order at each backward's root callback, retaining
-    full gradient buckets until then and disabling backward/communication overlap.
-    Persistent communication-buffer pools and CUDA graph mode are not supported.
+    ZeRO-2 uses a fixed DPxCP pool per tensor shard at PP1. Expert parameters
+    synchronize usage across replicas of the same expert. By default, the root
+    backward callback zero-fills unused gradients and drains all buckets. Dense
+    models at TP1 and fixed CP1 can enable megatron_fsdp_ordered_grad_reduce to drain ready buckets
+    earlier. Tracking requires unpooled gradient buffers and eager backward hooks.
     """
 
     overlap_outer_communication: bool = False
@@ -446,6 +451,12 @@ class DistributedDataParallelConfig:
                 )
         if self.megatron_fsdp_version not in (1, 2):
             raise ValueError("megatron_fsdp_version must be either 1 or 2")
+        if self.megatron_fsdp_ordered_grad_reduce and not (
+            self.megatron_fsdp_track_grad_usage and self.overlap_grad_reduce
+        ):
+            raise ValueError(
+                "Ordered gradient reduction requires tracked ZeRO-2 and gradient overlap."
+            )
         if self.megatron_fsdp_track_grad_usage and (
             not self.use_megatron_fsdp
             or self.megatron_fsdp_version != 1

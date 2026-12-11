@@ -3614,6 +3614,7 @@ class ParamAndGradBuffer:
                             # replace the module's own ones, to sum the TP-partial gradients of
                             # TP-replicated parameters such as GatedDeltaNet's out_norm.
                             "sum_gradients_across_tp_domain",
+                            "average_gradients_across_tp_domain",
                         ]:
                             if hasattr(orig_param, attr_name):
                                 setattr(param, attr_name, getattr(orig_param, attr_name))
@@ -3639,6 +3640,14 @@ class ParamAndGradBuffer:
                 named_parameters.append((param_name, dist_param))
 
         return named_parameters
+
+    @staticmethod
+    def get_optimizer_grad_shard(group, orig_param):
+        """Return the backing gradient slice used for local optimizer updates and scaling."""
+        gbuf = group.main_grad_buffer
+        return gbuf.get_item(
+            gbuf.param_idx[orig_param], only_shard=group.sharding_strategy != "no_shard"
+        )
 
     def update_main_grads(self):
         """
@@ -3668,10 +3677,7 @@ class ParamAndGradBuffer:
             sharded_optimizer_state = group.sharding_strategy != "no_shard"
 
             # Retrieve the gradient from the gradient buffer.
-            item_id = group.main_grad_buffer.param_idx[orig_param]
-            optimizer_grad = group.main_grad_buffer.get_item(
-                item_id, only_shard=sharded_optimizer_state
-            )
+            optimizer_grad = self.get_optimizer_grad_shard(group, orig_param)
             if group.main_weight_buffer is not None and not self.use_decoupled_grad:
                 # Convert the gradient to the main weight data-type for optimization.
                 # Not needed for decoupled gradients, because the precision-aware
