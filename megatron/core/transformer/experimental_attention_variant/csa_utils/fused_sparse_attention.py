@@ -22,6 +22,7 @@ Public API:
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from typing import Optional, Tuple
 
@@ -33,7 +34,11 @@ from megatron.core.ops.attention.csa.output_rope import (
     undo_output_rope_for_backward,
 )
 
-from ..dsa_cudnn_kernels import _get_head_padding, _pad_attn_target_heads
+from ..dsa_cudnn_kernels import (
+    _compact_valid_topk_indices,
+    _get_head_padding,
+    _pad_attn_target_heads,
+)
 from .csa_teacher_lse import csa_teacher_lse_unsupported_reason, fused_csa_teacher_lse
 
 # ---------------------------------------------------------------------------
@@ -127,17 +132,13 @@ def _csa_fwd_flash_mla(
             attn_sink_padded[:actual_num_heads] = attn_sink
             attn_sink = attn_sink_padded
 
+    flash_kwargs = dict(d_v=d_v, attn_sink=attn_sink, topk_length=topk_length)
+    # PPU FlashMLA uses the three-output API without an indexer_topk keyword.
+    # Keep the extended API for callers requesting a partial indexer LSE.
+    if indexer_topk > 0:
+        flash_kwargs["indexer_topk"] = indexer_topk
     with torch.cuda.nvtx.range("flash_mla_sparse_fwd"):
-        res = _flash_mla_sparse_fwd(
-            q,
-            kv_3d,
-            indices,
-            softmax_scale,
-            d_v=d_v,
-            attn_sink=attn_sink,
-            topk_length=topk_length,
-            indexer_topk=indexer_topk,
-        )
+        res = _flash_mla_sparse_fwd(q, kv_3d, indices, softmax_scale, **flash_kwargs)
         if indexer_topk > 0:
             out, _max_logits, lse, lse_indexer = res
         else:
@@ -228,6 +229,41 @@ def _csa_sparse_attention_backward(
         dq = dq[:, :actual_num_heads, :].contiguous()
         d_sink = d_sink[:actual_num_heads].contiguous()
     return dq, dkv, d_sink
+
+
+def _native_sparse_attention_backward(
+    q, kv, out, d_out, lse, attn_sink, topk_idxs, softmax_scale, topk_length
+):
+    """Recompute native CSA2 gradients for the PR's packed FlashMLA forward."""
+    from ..csa import unfused_compressed_sparse_attn as reference
+
+    indices = topk_idxs
+    if topk_length is not None:
+        positions = torch.arange(indices.shape[-1], device=indices.device)
+        indices = indices.masked_fill(positions[None, :] >= topk_length[:, None], -1)
+    with torch.cuda.nvtx.range("native_sparse_attention_backward"), torch.enable_grad():
+        query = q.detach().requires_grad_()
+        # Keep repeated-KV accumulation in FP32 before converting the final gradient.
+        table = kv.detach().float().requires_grad_()
+        sink = attn_sink.detach().requires_grad_()
+        output = reference(
+            query.unsqueeze(1), table.unsqueeze(1), sink, indices.unsqueeze(0), softmax_scale
+        )
+        dq, dkv, dsink = torch.autograd.grad(
+            output, (query, table, sink), d_out.reshape(q.shape[0], 1, -1)
+        )
+    return dq, dkv.to(kv.dtype), dsink
+
+
+# Bind the requested backward once, before packed_sparse_attention imports it.
+# Unset flags retain the existing cuDNN path on other installations.
+if os.environ.get("DSV41_NATIVE_ATTENTION_BACKWARD") == "1":
+    if os.environ.get("MCORE_CSA_FUSED_KV_BACKWARD") == "1":
+        from megatron.core.ops.attention.csa.sparse_backward import (
+            fused_native_backward as _csa_sparse_attention_backward,
+        )
+    else:
+        _csa_sparse_attention_backward = _native_sparse_attention_backward
 
 
 def _teacher_lse_chunk_rows(
@@ -430,7 +466,9 @@ def _compact_flat_topk_idxs(global_idxs: Tensor) -> Tuple[Tensor, Tensor]:
     if global_idxs.ndim != 2:
         raise ValueError(f"global_idxs must be 2-D (rows, topk), got {tuple(global_idxs.shape)}")
 
-    if global_idxs.is_cuda:
+    if os.environ.get("DSV41_NATIVE_INDEXER") == "1":
+        compact_idxs, topk_length = _compact_valid_topk_indices(global_idxs.int())
+    elif global_idxs.is_cuda:
         _ensure_dsa_namespace()
         result = _DSA.compactify_wrapper(global_idxs)
         compact_idxs, topk_length = result["indices"], result["topk_length"]

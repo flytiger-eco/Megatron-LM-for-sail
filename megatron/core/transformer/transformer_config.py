@@ -434,10 +434,14 @@ class TransformerConfig(ModelParallelConfig):
     dsv4_version: Literal["v4", "v4.1"] = "v4"
     """Attention architecture. V4.1 uses CSA2 with explicit cross-layer sharing."""
 
-    csa2_kv_source_layers: list[int] | None = None
+    csa2_kv_source_layers: list[int] | None = field(
+        default=None, metadata={"argparse_meta": {"nargs": "*"}}
+    )
     """Zero-based stack layer indices producing global KV and indexer K."""
 
-    csa2_index_source_layers: list[int] | None = None
+    csa2_index_source_layers: list[int] | None = field(
+        default=None, metadata={"argparse_meta": {"nargs": "*"}}
+    )
     """Zero-based stack layer indices computing new sparse indices."""
 
     csa2_candidate_source_layer: int | None = None

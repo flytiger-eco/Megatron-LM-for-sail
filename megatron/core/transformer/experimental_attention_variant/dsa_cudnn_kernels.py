@@ -339,17 +339,14 @@ def _current_sm() -> Tuple[int, int]:
 
 def _get_topk_alignment() -> int:
     """Minimum top-K alignment required by the active FlashMLA sparse-prefill kernel."""
-    sm = _current_sm()
-    if sm[0] >= 9:
-        return 512
-    raise RuntimeError(f"cudnn fused DSA requires SM90+ (Hopper or later), got SM{sm[0]}{sm[1]}.")
+    return 512
 
 
 def _flash_mla_head_padding(num_heads: int) -> Optional[int]:
     """Padded query-head count FlashMLA supports for ``num_heads``, or None if unsupported.
 
-    Returns None when the device is pre-SM90 or the head count cannot be aligned, so callers
-    can decline (return None) and fall back to the unfused path instead of raising.
+    Returns None when the head count cannot be aligned, so callers can decline
+    and fall back to the unfused path instead of raising.
     """
     sm = _current_sm()
     if sm[0] >= 10:
@@ -359,10 +356,8 @@ def _flash_mla_head_padding(num_heads: int) -> Optional[int]:
             if num_heads < padded_heads and padded_heads % num_heads == 0:
                 return padded_heads
         head_align = 128
-    elif sm[0] >= 9:
-        head_align = 64
     else:
-        return None
+        head_align = 64
 
     if num_heads % head_align == 0:
         return num_heads
@@ -374,10 +369,6 @@ def _flash_mla_head_padding(num_heads: int) -> Optional[int]:
 def _get_head_padding(num_heads: int) -> int:
     """Return the query-head count supported by the FlashMLA sparse prefill kernel."""
     sm = _current_sm()
-    if sm[0] < 9:
-        raise RuntimeError(
-            f"cudnn fused DSA requires SM90+ (Hopper or later), got SM{sm[0]}{sm[1]}."
-        )
     padded = _flash_mla_head_padding(num_heads)
     if padded is None:
         head_align = 128 if sm[0] >= 10 else 64

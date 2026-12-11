@@ -12,6 +12,7 @@ no activation state or inference caches.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -725,9 +726,11 @@ class CSA2Indexer(MegatronModule):
         self.head_dim = config.dsa_indexer_head_dim
         self.topk = config.dsa_indexer_topk
         self.owns_k = owns_k
-        self.use_fused_kernels = getattr(
-            config, "dsa_kernel_backend", "none"
-        ) == "cudnn" and use_fused_dsa_kernels(config)
+        self.use_fused_kernels = (
+            getattr(config, "dsa_kernel_backend", "none") == "cudnn"
+            and use_fused_dsa_kernels(config)
+            and os.environ.get("DSV41_NATIVE_INDEXER") != "1"
+        )
         self.precision = getattr(config, "dsa_indexer_precision", "bf16")
         if self.precision == "mxfp8" and not self.use_fused_kernels:
             raise ValueError("CSA2 MXFP8 selection requires the fused indexer backend")
@@ -1427,8 +1430,13 @@ class CompressedSparseAttention2(MegatronModule):
         if scores.shape[-1] == 0 or (thd_layout is not None and query.shape[0] == 0):
             # No complete compression group: preserve zero gradients for the indexer.
             return scores.sum() * 0
+        teacher_query = query.unsqueeze(1) if thd_layout is not None else query
         non_compressed_lse = _compute_unfused_csa_non_compressed_lse(
-            query, local_kv, self.attn_sink, window_indices, self.softmax_scale
+            teacher_query,
+            local_kv.unsqueeze(1) if thd_layout is not None else local_kv,
+            self.attn_sink,
+            window_indices.unsqueeze(0) if thd_layout is not None else window_indices,
+            self.softmax_scale,
         )
         mask = torch.zeros_like(scores).masked_fill(torch.isneginf(scores), -torch.inf)
         num_heads = query.shape[1] if thd_layout is not None else query.shape[2]
@@ -1442,7 +1450,7 @@ class CompressedSparseAttention2(MegatronModule):
             # The shared helper adds masks in place; keep the scoring/selection tensor intact.
             scores.clone(),
             global_indices,
-            query.detach(),
+            teacher_query.detach(),
             global_kv.detach().unsqueeze(2).expand(-1, -1, num_heads, -1),
             self.softmax_scale,
             self.config.dsa_indexer_loss_coeff,
