@@ -85,6 +85,25 @@ from .optimizer_config import (
 logger = logging.getLogger(__name__)
 
 
+def _split_fsdp_param_groups_by_model_dtype(param_groups):
+    """Keep TE Adam tensor lists homogeneous when FSDP uses native gradients.
+
+    FSDP main parameters can all be FP32 while their native decoupled gradients
+    retain the original model dtype. TE groups its tensor lists by parameter
+    dtype, so keep different original dtypes in separate optimizer groups.
+    Copy every group option to retain the learning-rate and decay policies.
+    """
+    result = []
+    for group in param_groups:
+        groups_by_dtype = {}
+        for param in group["params"]:
+            model_dtype = getattr(param, "orig_param", param).dtype
+            groups_by_dtype.setdefault((param.dtype, model_dtype), []).append(param)
+        for params in groups_by_dtype.values():
+            result.append({**group, "params": params})
+    return result
+
+
 def get_standard_config_overrides(config: OptimizerConfig) -> Dict[ParamKey, ParamGroupOverride]:
     """Get standard config overrides for the optimizer, handling decoupled LR and common wd skips.
 
@@ -1321,6 +1340,9 @@ def get_megatron_optimizer(
                     process_group=param_group_process_group,
                 )
 
+            if config.use_precision_aware_optimizer and not is_mfsdp_v2:
+                param_groups = _split_fsdp_param_groups_by_model_dtype(param_groups)
+
             optimizer_part = _get_megatron_optimizer_based_on_param_groups(
                 config=config,
                 model_chunks=model_chunk,
@@ -1346,6 +1368,8 @@ def get_megatron_optimizer(
                 # applied to the Megatron-FSDP main weight and extended to FusedAdam
                 # main weights. Override this here.
                 setattr(optimizer_part.optimizer, "master_weights", False)
+                # Remainders apply only to TE-owned BF16 master weights.
+                setattr(optimizer_part.optimizer, "store_param_remainders", False)
                 # Megatron-FSDP always uses a decoupled gradient when using FusedAdam.
                 setattr(optimizer_part.optimizer, "use_decoupled_grad", True)
 
