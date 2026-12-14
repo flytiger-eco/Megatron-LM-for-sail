@@ -1162,6 +1162,24 @@ def tensor_a2a_hp2cp(
     return tensor
 
 
+def _pack_cp_heads(x: torch.Tensor, split_sections: tuple[int, ...], cp_size: int) -> torch.Tensor:
+    """Pack THD projections directly into destination-major all-to-all rows.
+
+    Each projection has its own head partition. Move that partition axis to
+    the front as a view, then concatenate once instead of gathering every
+    column and copying the full projection again to pack the send buffer.
+    """
+    assert all(
+        width % cp_size == 0 for width in split_sections
+    ), f"split_sections {split_sections} must be divisible by cp_size {cp_size} for GDN"
+    tokens = x.size(0) * x.size(1)
+    parts = [
+        part.reshape(tokens, cp_size, width // cp_size).transpose(0, 1)
+        for part, width in zip(x.split(split_sections, dim=-1), split_sections)
+    ]
+    return torch.cat(parts, dim=-1).reshape(tokens * cp_size, x.size(-1) // cp_size)
+
+
 def a2a_cp_to_hp(
     qkvzba: torch.Tensor,
     in_proj_split_sections: tuple[int, ...],
@@ -1188,25 +1206,23 @@ def a2a_cp_to_hp(
         The hidden-parallel tensor and the sequence-dim inverse permutation to hand to
         :func:`a2a_hp_to_cp` (``None`` outside the ``thd`` + CP>1 case).
     """
-    if cp_size > 1:
-        # Pre-permute head dim so a single unsectioned a2a is equivalent to per-section a2a.
-        head_perm = _build_head_perm_for_split_sections(
-            in_proj_split_sections, cp_size, qkvzba.device
-        )
-        qkvzba = _CPPermutation.apply(qkvzba, -1, head_perm, None)
-
     thd_cp_a2a_inv = None
-    if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-        qkvzba = tensor_a2a_cp2hp(
-            qkvzba, seq_dim=0, head_dim=-1, cp_group=cp_group, undo_attention_load_balancing=False
-        )
+    if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
         if cp_size > 1:
-            # Permute at the seq dim so that a single unsectioned a2a
-            # is equivalent to per-sequence a2a.
-            # This also folds the ``_undo_attention_load_balancing`` step.
+            assert cp_group is not None and cp_group.size() == cp_size
+            send = _pack_cp_heads(qkvzba, in_proj_split_sections, cp_size)
+            qkvzba = tensor_parallel.all_to_all(cp_group, send).view(
+                qkvzba.size(0) * cp_size, qkvzba.size(1), qkvzba.size(2) // cp_size
+            )
+            # Restore per-sequence token order after the head exchange.
             thd_cp_a2a_idx, thd_cp_a2a_inv = _build_thd_cp_a2a_perm(cu_seqlens_q, cp_size, seq_len)
             qkvzba = _CPPermutation.apply(qkvzba, 0, thd_cp_a2a_idx, thd_cp_a2a_inv)
     else:
+        if cp_size > 1:
+            head_perm = _build_head_perm_for_split_sections(
+                in_proj_split_sections, cp_size, qkvzba.device
+            )
+            qkvzba = _CPPermutation.apply(qkvzba, -1, head_perm, None)
         qkvzba = tensor_a2a_cp2hp(qkvzba, seq_dim=0, head_dim=-1, cp_group=cp_group)
 
     return qkvzba, thd_cp_a2a_inv
