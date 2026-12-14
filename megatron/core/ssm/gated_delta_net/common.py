@@ -896,6 +896,33 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
         self.out_proj.backward_dw()
 
 
+class _CPPermutation(torch.autograd.Function):
+    """Reorder a full CP dimension with a bijective index.
+
+    Each input has exactly one output, so the transpose of this operation is
+    the inverse permutation. General index_select backward must accumulate
+    repeated indices, which is unnecessary for these layout conversions.
+    """
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, dim: int, index: torch.Tensor, inverse: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Use the existing forward layout and retain only the backward metadata."""
+        ctx.dim = dim
+        ctx.save_for_backward(index if inverse is None else None, inverse)
+        return x.index_select(dim, index)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None, None, None]:
+        """Gather gradients in input order, reusing the THD inverse when available."""
+        index, inverse = ctx.saved_tensors
+        if inverse is None:
+            inverse = torch.empty_like(index)
+            inverse[index] = torch.arange(index.numel(), device=index.device)
+        return grad_output.index_select(ctx.dim, inverse), None, None, None
+
+
 def _build_thd_cp_a2a_perm(
     cu_seqlens: torch.Tensor, cp_size: int, t_global: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1166,7 +1193,7 @@ def a2a_cp_to_hp(
         head_perm = _build_head_perm_for_split_sections(
             in_proj_split_sections, cp_size, qkvzba.device
         )
-        qkvzba = qkvzba.index_select(-1, head_perm)
+        qkvzba = _CPPermutation.apply(qkvzba, -1, head_perm, None)
 
     thd_cp_a2a_inv = None
     if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
@@ -1178,7 +1205,7 @@ def a2a_cp_to_hp(
             # is equivalent to per-sequence a2a.
             # This also folds the ``_undo_attention_load_balancing`` step.
             thd_cp_a2a_idx, thd_cp_a2a_inv = _build_thd_cp_a2a_perm(cu_seqlens_q, cp_size, seq_len)
-            qkvzba = qkvzba.index_select(0, thd_cp_a2a_idx)
+            qkvzba = _CPPermutation.apply(qkvzba, 0, thd_cp_a2a_idx, thd_cp_a2a_inv)
     else:
         qkvzba = tensor_a2a_cp2hp(qkvzba, seq_dim=0, head_dim=-1, cp_group=cp_group)
 
@@ -1209,7 +1236,7 @@ def a2a_hp_to_cp(
     if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
         if cp_size > 1:
             assert thd_cp_a2a_inv is not None
-            norm_out = norm_out.index_select(0, thd_cp_a2a_inv)
+            norm_out = _CPPermutation.apply(norm_out, 0, thd_cp_a2a_inv, None)
         norm_out = tensor_a2a_hp2cp(
             norm_out, seq_dim=0, head_dim=-1, cp_group=cp_group, redo_attention_load_balancing=False
         )
