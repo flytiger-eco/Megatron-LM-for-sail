@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Check deterministic Miles tile selection."""
+"""Check deterministic QSA tile selection."""
 
 import pytest
 import torch
@@ -12,7 +12,7 @@ from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exac
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
-def test_miles_single_tile_replay():
+def test_qsa_single_tile_replay():
     starts = torch.arange(0, 32, 4, device="cuda", dtype=torch.int32)
     sel = (torch.arange(32, device="cuda")[:, None] >= starts).byte()
 
@@ -26,7 +26,7 @@ def test_miles_single_tile_replay():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
-def test_miles_tile_index_replay():
+def test_qsa_tile_index_replay():
     # A packed document begins at token 61. Its first block spans tiles 0 and 1.
     # An unselected empty tail block starts outside the grid.
     first = torch.tensor([61, 125, 192], device="cuda", dtype=torch.int32)
