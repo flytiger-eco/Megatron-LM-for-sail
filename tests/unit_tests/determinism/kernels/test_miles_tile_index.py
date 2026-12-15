@@ -23,3 +23,22 @@ def test_miles_single_tile_replay():
     assert counts.tolist() == [1]
     assert ids.tolist() == [[0]]
     assert_replays_bit_exact(tile_map, (sel, starts), backward=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires an accelerator")
+def test_miles_tile_index_replay():
+    # A packed document begins at token 61. Its first block spans tiles 0 and 1.
+    # An unselected empty tail block starts outside the grid.
+    first = torch.tensor([61, 125, 192], device="cuda", dtype=torch.int32)
+    last = torch.tensor([64, 128, 191], device="cuda", dtype=torch.int32)
+    sel = torch.zeros((192, 3), device="cuda", dtype=torch.uint8)
+    sel[64, 0] = 1
+    sel[128, 1] = 1
+
+    def tile_map(flags, starts, ends):
+        return build_tile_index(flags, starts, ends, 64, 64, 4)
+
+    ids, counts = tile_map(sel, first, last)
+    assert counts.tolist() == [0, 2, 2]
+    assert ids[1:].tolist() == [[0, 1], [1, 2]]
+    assert_replays_bit_exact(tile_map, (sel, first, last), backward=False)
