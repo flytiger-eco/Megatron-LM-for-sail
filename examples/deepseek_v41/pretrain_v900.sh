@@ -3,10 +3,16 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-export NVTE_V900_TRITON_MXFP8=1
 export NVTE_USE_CUTLASS_GROUPED_GEMM=1
 export NVTE_USE_CUTLASS_GROUPED_GEMM_RTC=1
 export NVTE_FORCE_RTC_NO_FALLBACK=1
+
+case "${V900_DTYPE:-mxfp8}" in
+  mxfp8) precision=(--fp8-format e4m3 --fp8-recipe mxfp8 --dsa-indexer-precision mxfp8
+                    --moe-megakernel-backend te_mxfp8) ;;
+  bf16) precision=(--dsa-indexer-precision bf16) ;;
+  *) echo "V900_DTYPE must be bf16 or mxfp8" >&2; exit 2 ;;
+esac
 
 case "${1:-chain}" in
   chain|wide)
@@ -54,13 +60,13 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 pretrain_hybrid.
   --csa2-kv-source-layers "${kv[@]}" --csa2-index-source-layers "${idx[@]}" \
   --csa2-candidate-source-layer "$source_id" --dsa-indexer-head-dim 128 \
   --no-dsa-indexer-rotate-activation --dsa-kernel-backend none \
-  --dsa-indexer-precision mxfp8 --dsa-indexer-loss-coeff 0.01 \
+  --dsa-indexer-loss-coeff 0.01 \
   --enable-mhc-connections --mhc-single-pass --mhc-num-residual-streams 4 \
   --num-experts 8 --moe-router-dtype fp32 \
   --moe-router-score-function sqrtsoftplus --moe-router-enable-expert-bias \
-  --moe-grouped-gemm --moe-megakernel-backend te_mxfp8 \
+  --moe-grouped-gemm "${precision[@]}" \
   --moe-token-dispatcher-type alltoall --swiglu --disable-bias-linear \
-  --attention-dropout 0 --hidden-dropout 0 --bf16 --fp8-format e4m3 --fp8-recipe mxfp8 \
+  --attention-dropout 0 --hidden-dropout 0 --bf16 \
   --no-rope-fusion --no-gradient-accumulation-fusion --no-bias-swiglu-fusion \
   --seq-length 2048 --max-position-embeddings 2048 --micro-batch-size 4 \
   --global-batch-size 4 --train-iters "${2:-3}" --lr "$lr" --log-interval 1 \

@@ -3,22 +3,19 @@
 """Validation of the logical CSA2 layer schedule, independent of stack layout."""
 
 import math
-import os
 
 import torch
 
+from megatron.core.utils import is_v900_dense_rtc_enabled
+
 
 def use_v900_selection(config) -> bool:
-    """Opt in only for the native, non-packed V900 reference path."""
-    if config.dsa_kernel_backend != "none" or os.getenv("NVTE_V900_TRITON_MXFP8") != "1":
-        return False
-    from transformer_engine.pytorch.utils import is_ppu_device
-
+    """Use V900 RTC for native SBHD MXFP8 selection only."""
     return (
-        is_ppu_device()
-        and torch.cuda.get_device_capability() == (9, 0)
+        config.dsa_kernel_backend == "none"
         and config.params_dtype == torch.bfloat16
         and config.dsa_indexer_head_dim % 32 == 0
+        and is_v900_dense_rtc_enabled()
     )
 
 

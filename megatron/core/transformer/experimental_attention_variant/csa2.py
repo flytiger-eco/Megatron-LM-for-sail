@@ -942,7 +942,7 @@ class CSA2Indexer(MegatronModule):
                 valid = valid & candidates
             return scores.masked_fill(~valid, -torch.inf)
         if v900_selection:
-            from transformer_engine.pytorch.cpp_extensions.v900_mxfp8 import indexer_scores
+            from transformer_engine.pytorch.cpp_extensions.v900_gemm import indexer_scores
 
             scores = indexer_scores(q, k, scaled_weights)
         else:
