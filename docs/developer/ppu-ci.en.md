@@ -11,23 +11,23 @@ M890 golden values, and result aggregation. Model tests remain in the upstream d
 ```mermaid
 flowchart TD
     S[Existing sync workflow: publication succeeds] --> A[cicd-ppu: admission and pinned SHA]
-    P[main/dev push, PR, merge queue] --> A
+    P[main/dev push, merge queue] --> A
+    I[Writer comments /ci and the current PR head SHA] --> A
     A --> Q{Docs or CI orchestration only PR?}
     Q -->|Yes| X[Skip device tests]
     Q -->|No| C[ppu-execute: read recipes and plan]
     C --> D[CPU: asset preflight]
-    C --> E[CPU: build and verify runtime bundle]
+    D --> E[CPU: build and verify runtime bundle]
     E --> B[Stage bundle on NAS; validate on one PPU]
     B --> U[SAIL Pod: UT]
     U -->|Pass| F[SAIL Pod: upstream FT driver and comparators]
-    D --> F
     F --> R[Aggregate results and update status]
 ```
 
 - Synchronization keeps the existing candidate-PR flow for main and direct
   publication for dev. After publication, `sync_request` calls `cicd-ppu.yml`
   directly, without relying on a `GITHUB_TOKEN` push to trigger Actions.
-- Ordinary pushes, synchronization, and PRs without scope labels run UT quick
+- Ordinary pushes, synchronization, and authorized PRs without scope labels run UT quick
   and FT L0 once, with a 30-minute training budget per case. `Run tests` selects
   lightweight observation; `Run functional tests` expands numerical testing to L1.
 - Documentation and orchestration-only PRs skip device tests. Image, dependency,
@@ -37,16 +37,38 @@ flowchart TD
 - Manual `cicd-ppu.yml` dispatch supports a single UT bucket, FT assets, or FT
   regression. Assets mode does not train; release tags currently run UT only.
   Manual diagnostics use the trusted main/dev branches.
-- `ppu-control-tests.yml` runs CPU script regressions for relevant PR paths or
-  manual dispatch. It is independent of Build/UT/FT and does not consume PPUs.
+- `ppu-control-tests.yml` runs CPU script regressions on relevant PR changes
+  (including `pyproject.toml` and `uv.lock`) or manual dispatch. It is independent of Build/UT/FT and does not consume PPUs.
 
 `ppu_policy.py` owns the shared policy. `ppu_pr_authorize.py` reads GitHub state,
 pins head/base/merge SHAs, and rechecks them after queueing so that stale results
-cannot apply to a newer commit. SAIL retains `pull_request_target` without NVIDIA's
-copy-pr-bot or runners. Control code comes from a trusted branch; tested code uses
-the pinned target SHA.
+cannot apply to a newer commit.
 
-## Retrying and manually testing a PR
+## Requesting PPU checks on a PR
+
+Resolve conflicts and review any automatic CPU checks before marking a same-repository
+PR ready. A maintainer can then post a new top-level comment. Replace the example
+with the full current head SHA.
+
+```text
+/ci 0123456789abcdef0123456789abcdef01234567
+```
+
+A commit URL also works, as in
+`/ci https://github.com/flytiger-eco/Megatron-LM-for-sail/commit/<40-character SHA>`.
+The commenter needs write, maintain or admin access. Each new commit needs a fresh
+command. Edits, pushes to the PR branch, label changes and marking a PR ready do
+not start PR device tests. Apply scope labels before commenting. Drafts and forks
+do not run on devices. Manual branch diagnostics no longer accept PR numbers.
+
+The default branch handles new `issue_comment` events. It checks the live comment,
+permission and current PR head. Main handles its own PRs and delegates dev PRs
+to `cicd-ppu.yml@dev` for independent authorization. The merge parents must match
+the current base and head in order. Results belong to the head commit.
+Deploy the reusable workflow on dev before the main comment and sync callers.
+Restore the main callers first when rolling back.
+
+## Retrying a PR
 
 PPU Build, UT, and FT receive a 7140-minute (119-hour) cluster-task budget,
 including resource queueing, startup, and execution. The outer self-hosted job
@@ -67,17 +89,8 @@ The retrying user must have repository write access. An old run cannot overwrite
 if the PR head has changed, run the current PR instead. If a partial retry finds a changed base
 or test scope, use **Re-run all jobs** to regenerate the plan.
 
-To start a new run, select `main` under Actions → CICD Megatron-LM (PPU) → Run workflow,
-enter only `pr_number`, and keep the other defaults. CI resolves the current head/base SHAs.
-The optional `pr_sha` and `pr_base_sha` inputs must be supplied together when pinning the initial request.
-
-```bash
-gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main -f pr_number=123
-```
-
-GitHub retries use the original workflow version. Runs created before this fix was merged need
-one fresh dispatch through the entry point above. Golden capture retries preserve the selected
-source SHA; review the provenance included with the candidate artifact.
+GitHub retries use the original workflow version. After rollout, post a fresh
+command for the current head to use the new workflow.
 
 ## Maintenance entry points
 
@@ -116,7 +129,12 @@ Python environment to `/opt/ppu-ci-venv`, separate from the cluster-task workspa
 at `/opt/megatron-lm`. uv reads the tested revision's `pyproject.toml` and `uv.lock`,
 then applies PPU pins, ABI constraints, and CI tools from
 `.github/docker/ppu-dependencies.toml` before locking and installing the environment.
-Ordinary dependencies follow upstream declarations. PyPI artifacts use the Flytiger
+The virtual project retains base dependencies, the selected extras and groups,
+and their included groups. Unselected inference or documentation roots do not
+participate in resolution. Selected requirements still follow their branch's
+upstream declarations. A conflict with the SDK fails the build. A cached older
+environment cannot establish compatibility with a changed dependency set.
+PyPI artifacts use the Flytiger
 proxy with uv's locked hash checks. The cache includes the upstream lock and PPU
 profile; uv checks installed versions against the adapted lock before testing.
 Dependency installation and source compilation happen on CPU during the build,
@@ -157,6 +175,23 @@ windows and supported metrics. The adapter records input digests and results;
 aggregation checks result binding, repetitions, and execution completeness without
 rerunning numerical comparison or checking out the tested source.
 
+### Capture M890 golden candidates
+
+Dispatch `cicd-ppu.yml` with write access on the target branch (`main` or `dev`).
+Set `functional_capture_ref` to that same branch and `functional_capture_sha` to
+its current full SHA. For dev, change existing commands to `--ref dev`. If the
+branch advances while waiting, start a new capture on the updated SHA.
+
+Set `test_kind=functional`, `functional_mode=regression`, `functional_repeat=1` and
+`functional_scope=L0` or `all`. Batch capture selects eligible cases with existing
+references on that branch. For a first capture, explicitly name an active recipe
+with a supported configuration in `functional_cases=model/case`. Resume cases must
+also pass step coverage and two-phase comparison.
+
+Download `ppu-m890-goldens` and check the source branch, SHA, cases and `complete`
+in `provenance.json`. Capture checks candidate integrity. Review the differences
+and propose the new references in a separate PR against the source branch.
+
 ## Minimum validation
 
 Install the dependencies declared in `ppu-control-tests.yml` in a Python 3.12 CPU
@@ -184,8 +219,8 @@ Check UT `failed=0`; for FT, check `numerical_validation=true`, `numeric_passed=
 and `numeric_failed=0`. CPU regressions, asset checks, and cache hits do not establish
 training accuracy or performance acceptance.
 
-Locate failures by stage: authorize / configure / assets / runtime-environment /
-UT / FT. Retain logs and the corresponding SHA. Retry only identified infrastructure
+The execution summary lists the target and control commits and each stage's result.
+Start with the first failed stage. Skipped stages did not run. Retry only identified infrastructure
 failures within the remaining case budget; do not hide numerical failures with
 retries or golden changes. Keep historical debugging records in Git and Actions
 rather than accumulating run logs in this maintenance guide.

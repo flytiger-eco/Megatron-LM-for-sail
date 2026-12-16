@@ -14,6 +14,153 @@ from test_ppu_quick import ROOT, auth, ci, context
 BRANCHES = ("main", "dev")
 
 
+def request_event(github, body=None):
+    repo = github.pull["base"]["repo"]
+    github.comment = {
+        "id": 456,
+        "user": {"id": 42, "login": "maintainer", "type": "User"},
+        "body": body or "/ci " + github.pull["head"]["sha"],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "issue_url": f"https://api.github.com/repos/{repo['full_name']}/issues/7",
+    }
+    return {
+        "action": "created",
+        "repository": repo.copy(),
+        "issue": {"number": 7, "pull_request": {"url": "pulls/7"}},
+        "comment": copy.deepcopy(github.comment),
+    }
+
+
+@pytest.mark.parametrize("branch", BRANCHES)
+@pytest.mark.parametrize("permission", ["write", "maintain", "admin"])
+@pytest.mark.parametrize("url", [True, False])
+def test_ci_comment_checks_write_access_and_pins_merge(branch, permission, url):
+    github = FakeGitHub()
+    github.permission = permission
+    github.pull["base"]["ref"] = branch
+    ctx = context("issue_comment")
+    prefix = f"https://github.com/{ctx['repository']}/commit/" if url else ""
+    event = request_event(github, "/ci " + prefix + github.pull["head"]["sha"])
+    github.pull["labels"] = [{"name": "Run functional tests"}]
+    result = auth.authorize(event, {}, ctx, github)
+    assert "collaborators/maintainer/permission" in github.calls
+    assert result["allowed"] and not result["manual_pr"] and result["comment_id"] == 456
+    assert result["base_ref"] == f"refs/heads/{branch}"
+    assert result["target_sha"] == github.pull["merge_commit_sha"]
+    assert result["functional_policy"]["functional_scope"] == "L1"
+    config = ci.select_config(event, "issue_comment", {"build": False, "unit_test": False})
+    assert config["trigger_kind"] == "pr" and config["build"] and config["unit_test"]
+    github.pull["draft"] = True
+    assert auth.authorize(event, {}, ctx, github)["decision"] == "draft"
+
+
+@pytest.mark.parametrize("body", [
+    "/ci", "/ci HEAD", "/ci " + "a" * 7, "/ci " + "b" * 40, "/ci " + "a" * 41,
+    "/ci https://github.com/other/fork/commit/" + "a" * 40,
+    "/ci " + "a" * 40 + "\nsecond line", "quoted /ci " + "a" * 40,
+    "/ci " + "a" * 40 + " --full", "/ci $(id)", "/ok to test " + "a" * 40,
+])
+def test_ci_requires_one_exact_current_head(body):
+    github = FakeGitHub()
+    with pytest.raises(ValueError):
+        auth.authorize(request_event(github, body), {}, context("issue_comment"), github)
+    assert not github.writes
+
+
+@pytest.mark.parametrize("change", [
+    "read", "triage", "none", "bot", "actor", "issue", "edited", "edited_live",
+    "wrong_issue", "fork", "closed", "ref", "workflow", "changed_head", "denied_retry",
+])
+def test_ci_rejects_untrusted_or_changed_request(change):
+    github = FakeGitHub()
+    ctx = context("issue_comment")
+    event = request_event(github)
+    if change in ("read", "triage", "none"):
+        github.permission = change
+    elif change == "bot":
+        event["comment"]["user"]["type"] = "Bot"
+    elif change == "actor":
+        ctx["actor"] = "other"
+    elif change == "issue":
+        del event["issue"]["pull_request"]
+    elif change == "edited":
+        event["action"] = "edited"
+    elif change == "edited_live":
+        github.comment["updated_at"] = "2026-01-02T00:00:00Z"
+    elif change == "wrong_issue":
+        github.comment["issue_url"] += "0"
+    elif change == "fork":
+        github.pull["head"]["repo"]["full_name"] = "other/fork"
+    elif change == "closed":
+        github.pull["state"] = "closed"
+    elif change == "ref":
+        ctx["ref"] = "refs/heads/dev"
+    elif change == "workflow":
+        ctx["workflow_ref"] = ctx["workflow_ref"].replace("cicd-ppu", "other")
+    elif change == "changed_head":
+        github.pull["head"]["sha"] = "9" * 40
+    else:
+        ctx.update(run_attempt="2", triggering_actor="reader")
+        github.mutate = lambda path: setattr(github, "permission", "read") if "reader" in path else None
+    with pytest.raises(ValueError):
+        auth.authorize(event, {}, ctx, github)
+    assert not github.writes
+
+
+@pytest.mark.parametrize("event,inputs", [
+    ("pull_request_target", {}), ("workflow_run", {}),
+    ("workflow_dispatch", {"pr_number": "7"}), ("workflow_dispatch", {"pr_sha": "a" * 40}),
+])
+def test_cli_rejects_old_pr_entry_points(monkeypatch, event, inputs):
+    ctx = context(event)
+    for key in ("event_name", "ref", "sha", "repository", "actor", "triggering_actor", "run_id", "run_attempt"):
+        monkeypatch.setenv("GITHUB_" + key.upper(), ctx[key])
+    for key in ("workflow_ref", "control_sha"):
+        monkeypatch.setenv("PPU_" + key.upper(), ctx[key])
+    monkeypatch.setenv("PPU_CALLER_SHA", ctx["sha"])
+    monkeypatch.setenv("PPU_JOB_WORKFLOW_REF", ctx["workflow_ref"])
+    monkeypatch.setenv("PPU_INPUTS", json.dumps(inputs))
+    monkeypatch.setattr(sys, "argv", ["ppu_pr_authorize.py", "authorize"])
+    with pytest.raises(ValueError, match="PR tests require /ci"):
+        auth.main()
+
+
+@pytest.mark.parametrize("branch", BRANCHES)
+def test_route_outputs_only_verified_pr_base(tmp_path, monkeypatch, branch):
+    github = FakeGitHub()
+    github.pull["base"]["ref"] = branch
+    event = request_event(github)
+    ctx = context("issue_comment")
+    for key in ("event_name", "ref", "sha", "repository", "actor", "triggering_actor", "run_id", "run_attempt"):
+        monkeypatch.setenv("GITHUB_" + key.upper(), ctx[key])
+    for key in ("workflow_ref", "control_sha"):
+        monkeypatch.setenv("PPU_" + key.upper(), ctx[key])
+    path = tmp_path / "event.json"
+    path.write_text(json.dumps(event))
+    output = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(auth, "github_api", github)
+    monkeypatch.setattr(sys, "argv", ["ppu_pr_authorize.py", "route"])
+    auth.main()
+    assert output.read_text() == f"base={branch}\n"
+    github.permission = "triage"
+    with pytest.raises(ValueError, match="write"):
+        auth.main()
+    assert output.read_text() == f"base={branch}\n"
+
+
+def test_ci_rechecks_permission_before_execution(monkeypatch):
+    github = FakeGitHub()
+    result = auth.authorize(request_event(github), {}, context("issue_comment"), github)
+    monkeypatch.setenv("GITHUB_RUN_ID", result["run_id"])
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    github.permission = "read"
+    with pytest.raises(ValueError, match="write"):
+        auth.resume_authorization(result, github)
+
+
 @pytest.mark.parametrize("branch", BRANCHES)
 def test_manual_dispatch_is_bound_to_its_trusted_workflow(branch):
     ref = f"refs/heads/{branch}"
@@ -47,6 +194,25 @@ def test_manual_dispatch_rejects_other_refs(ref):
         auth.authorize({}, {}, context(ref=ref), FakeGitHub())
 
 
+@pytest.mark.parametrize("workflow,job", [
+    ("ppu-execute", "functional-assets"), ("ppu-execute", "build"),
+    ("ppu-ut", "test"), ("ppu-ut", "result"),
+    ("ppu-functional", "test"), ("ppu-functional", "result"),
+])
+def test_device_and_result_jobs_use_only_the_trusted_plan(workflow, job):
+    path = ROOT / ".github/workflows" / f"{workflow}.yml"
+    steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
+    assert not any(step.get("uses", "").startswith("actions/checkout") for step in steps)
+    assert steps[0]["uses"] == "actions/download-artifact@v4"
+    assert steps[0]["with"]["name"] == "${{ inputs.artifact_prefix }}ppu-plan"
+    assert steps[0]["with"]["path"] == ".ppu-ci"
+    scripts = "\n".join(step.get("run", "") for step in steps)
+    assert "control/.github/scripts/" not in scripts
+    if job in ("test", "build"):
+        assert ".ppu-ci/control/ppu_pr_authorize.py guard" in scripts
+        assert ".ppu-ci/control/ppu_ci_container.py verify-image" in scripts
+
+
 def test_combined_functional_job_requires_successful_unit_tests():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
     condition = workflow["jobs"]["functional-tests"]["if"]
@@ -59,6 +225,47 @@ def test_combined_functional_job_requires_successful_unit_tests():
         "queue": "max",
         "cancel-in-progress": False,
     }
+
+
+@pytest.mark.parametrize(
+    "failure", ["", "functional-assets", "runtime-environment", "unit-tests", "functional-tests"]
+)
+def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
+    script = workflow["jobs"]["result"]["steps"][0]["run"]
+    summary, outputs = tmp_path / "summary", tmp_path / "outputs"
+    stages = {
+        "configure": "CONFIGURE_RESULT",
+        "functional-assets": "ASSETS_RESULT",
+        "admit-build": "ADMISSION_RESULT",
+        "runtime-environment": "RUNTIME_RESULT",
+        "build": "BUILD_RESULT",
+        "unit-tests": "UT_RESULT",
+        "functional-tests": "FT_RESULT",
+    }
+    env = {
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "GITHUB_OUTPUT": str(outputs),
+        "UT_ENABLED": "true",
+        "TEST_KIND": "combined",
+        "FUNCTIONAL_SUCCESS": "false" if failure else "true",
+        "TARGET_SHA": "a" * 40,
+        "CONTROL_SHA": "b" * 40,
+        "ARTIFACT_PREFIX": "sync-dev-",
+    }
+    outcome = "success"
+    for stage, key in stages.items():
+        env[key] = "failure" if stage == failure else outcome
+        if stage == failure:
+            outcome = "skipped"
+    run = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env)
+    assert run.returncode == int(bool(failure))
+    assert outputs.read_text().splitlines() == [
+        f"failed_stage={failure}",
+        f"execution_success={str(not failure).lower()}",
+    ]
+    for stage, key in stages.items():
+        assert f"| {stage} | {env[key]} |" in summary.read_text()
 
 
 @pytest.mark.parametrize("branch", BRANCHES)
