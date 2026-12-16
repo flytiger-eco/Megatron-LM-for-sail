@@ -418,6 +418,17 @@ class DSv4HybridAttention(Attention):
             return self.linear_o_group_proj(input_)
         weight = self._linear_o_group_proj_weight
         if (
+            env_flag("NVTE_V900_TRITON_MXFP8", False)
+            and self.config.fp8 == "e4m3"
+            and self.config.fp8_recipe == "mxfp8"
+            and self.config.dsv4_version == "v4.1"
+        ):
+            from transformer_engine.pytorch.cpp_extensions.v900_mxfp8 import grouped_projection
+            from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+            if FP8GlobalStateManager.is_fp8_enabled():
+                return grouped_projection(input_, weight)
+        if (
             _GROUP_PROJ_BMM
             and input_.is_cuda
             and input_.numel() > 0

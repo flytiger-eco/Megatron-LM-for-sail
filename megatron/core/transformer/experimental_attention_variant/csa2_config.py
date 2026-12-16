@@ -3,8 +3,23 @@
 """Validation of the logical CSA2 layer schedule, independent of stack layout."""
 
 import math
+import os
 
 import torch
+
+
+def use_v900_selection(config) -> bool:
+    """Opt in only for the native, non-packed V900 reference path."""
+    if config.dsa_kernel_backend != "none" or os.getenv("NVTE_V900_TRITON_MXFP8") != "1":
+        return False
+    from transformer_engine.pytorch.utils import is_ppu_device
+
+    return (
+        is_ppu_device()
+        and torch.cuda.get_device_capability() == (9, 0)
+        and config.params_dtype == torch.bfloat16
+        and config.dsa_indexer_head_dim % 32 == 0
+    )
 
 
 def validate_csa2_config(config) -> None:
@@ -43,7 +58,7 @@ def validate_csa2_config(config) -> None:
         raise NotImplementedError("CSA2 does not support FP4 or custom weight QAT")
     if config.dsa_indexer_precision not in ("bf16", "mxfp8"):
         raise ValueError("CSA2 indexer precision must be bf16 or mxfp8")
-    if config.dsa_indexer_precision == "mxfp8":
+    if config.dsa_indexer_precision == "mxfp8" and not use_v900_selection(config):
         if config.dsa_kernel_backend != "cudnn":
             raise ValueError("CSA2 MXFP8 selection requires the cuDNN backend")
         if torch.cuda.get_device_capability()[0] < 10:
