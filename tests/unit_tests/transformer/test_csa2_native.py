@@ -1,4 +1,4 @@
-"""Reference checks for the packed CSA2 indexer."""
+"""Reference checks for the packed CSA2 indexer and compact KV gradient."""
 
 from types import SimpleNamespace
 
@@ -67,3 +67,30 @@ def test_chunked_dense_loss_masked_rows():
     (expected,) = torch.autograd.grad(ref, scores)
     torch.testing.assert_close(grad, expected, atol=1e-5, rtol=1e-4)
     assert not torch.count_nonzero(grad[:2])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires accelerator")
+def test_native_sparse_backward_repeated_keys():
+    from megatron.core.ops.attention.csa.sparse_backward import fused_native_backward
+
+    torch.manual_seed(41)
+    q = torch.randn(8, 64, 512, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(10, 512, device="cuda", dtype=q.dtype)
+    dout = torch.randn_like(q)
+    sink = torch.randn(64, device="cuda")
+    ids = torch.randint(0, 10, (8, 32), dtype=torch.int32, device="cuda")
+    ids[:, ::5] = -1
+    lengths = torch.arange(8, dtype=torch.int32, device="cuda") * 4
+    scale = 512**-0.5
+    outputs = fused_native_backward(q, kv, None, dout, None, sink, ids, scale, lengths)
+    q_ref, kv_ref, sink_ref = (t.float().detach().requires_grad_() for t in (q, kv, sink))
+    selected = kv_ref[ids.clamp_min(0).long()]
+    dots = torch.bmm(q_ref, selected.transpose(1, 2)) * scale
+    valid = (ids >= 0) & (torch.arange(32, device="cuda") < lengths[:, None])
+    dots = dots.masked_fill(~valid[:, None, :], -torch.inf)
+    logits = torch.cat([dots, sink_ref[None, :, None].expand(8, -1, 1)], -1)
+    out = torch.bmm(logits.softmax(-1)[..., :-1], selected)
+    expected = torch.autograd.grad(out, (q_ref, kv_ref, sink_ref), dout.float())
+    for value, ref in zip(outputs, expected):
+        target = ref.to(value.dtype).float()
+        assert (value.float() - target).norm() < 0.002 * target.norm().clamp_min(1e-12)
