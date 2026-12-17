@@ -666,3 +666,6 @@ if __name__ == "__main__":
         forward_step,
         store=store,
     )
+    # Release communicators on all ranks before interpreter teardown.
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
