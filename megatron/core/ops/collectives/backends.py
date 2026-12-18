@@ -13,13 +13,49 @@ from megatron.core.ops._backends import require
 
 _MODE = "NVTE_MOE_FUSED_TRANSPORT"
 # All ranks enter bootstrap exactly once per EP group, irrespective of config
-# copies and local object lifetimes. Active TE objects own their group.
+# copies and local object lifetimes. TE transports reference their group weakly
+# so destroyed custom groups can expire automatically.
 _transports = WeakKeyDictionary()
 
 
-def clear_moe_transports():
-    """Release active TE references before destroying model parallel groups."""
+def _close_transport(transport):
+    if transport is None:
+        return
+    close = getattr(transport, "close", None)
+    if callable(close):
+        close()
+
+
+def clear_moe_transports(group=None):
+    """Release cached TE transports and workspaces for one EP group or all groups."""
+    if group is not None:
+        try:
+            transport = _transports.pop(group, None)
+        except TypeError:
+            return
+        _close_transport(transport)
+        return
+    transports = list(_transports.values())
     _transports.clear()
+    first_error = None
+    for transport in transports:
+        try:
+            _close_transport(transport)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
+def _is_simulated_group(group) -> bool:
+    """Return True for fake or non-c10d groups that have no real EP peers."""
+    if not isinstance(group, dist.ProcessGroup):
+        return True
+    try:
+        return dist.get_backend(group) == "fake"
+    except (RuntimeError, ValueError):
+        return True
 
 
 def _validate_config(config, groups):
@@ -109,7 +145,12 @@ def select_moe_transport(config, pg_collection):
     """
     group = pg_collection.ep
     mode = os.environ.get(_MODE, "0")
-    if group is None or not dist.is_initialized() or group.size() == 1:
+    if (
+        group is None
+        or not dist.is_initialized()
+        or group.size() == 1
+        or _is_simulated_group(group)
+    ):
         if mode == "0":
             return None
         raise RuntimeError(f"{_MODE}={mode} requires an initialized EP8 group")

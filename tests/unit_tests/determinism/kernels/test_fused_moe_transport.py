@@ -3,6 +3,7 @@
 """Selection, lifecycle and bitwise checks for the optional alltoall transport."""
 
 import copy
+import gc
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,6 +26,7 @@ from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import bytes_equal, seeded
 from tests.unit_tests.test_utilities import Utils
+from tools.checkpoint.utils import _ConverterFakeProcessGroup
 
 _MODE = "NVTE_MOE_FUSED_TRANSPORT"
 
@@ -54,9 +56,11 @@ def _config(fused=True):
     )
 
 
-def _groups():
-    groups = SimpleNamespace(ep=Mock(), tp=Mock(), expt_tp=Mock(), tp_ep=Mock())
-    groups.ep.size.return_value = 8
+def _groups(ep=None):
+    if ep is None:
+        ep = Mock(spec=dist.ProcessGroup)
+        ep.size.return_value = 8
+    groups = SimpleNamespace(ep=ep, tp=Mock(), expt_tp=Mock(), tp_ep=Mock())
     groups.tp.size.return_value = groups.expt_tp.size.return_value = 1
     return groups
 
@@ -65,6 +69,7 @@ def _groups():
 def policy(monkeypatch):
     # Exercise construction even on hosts with no optional TE import.
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "nccl")
     config = _config(fused=False)
     config.moe_permute_fusion = True
     return config
@@ -95,6 +100,58 @@ def test_required_api_and_remote_failure(monkeypatch, policy):
     monkeypatch.setattr(backends, "_agree", lambda group, value: [value, b"1"])
     with pytest.raises(RuntimeError, match="Inconsistent"):
         backends.select_moe_transport(config, groups)
+
+
+@pytest.mark.parametrize("kind", ["converter_fake", "fake_backend"])
+def test_simulated_groups_skip_rendezvous(monkeypatch, policy, kind):
+    config = policy
+    agree = Mock(side_effect=AssertionError("simulated group entered store rendezvous"))
+    monkeypatch.setattr(backends, "_agree", agree)
+    if kind == "converter_fake":
+        groups = _groups(ep=_ConverterFakeProcessGroup(rank=0, size=8))
+    else:
+        fake_pg = Mock(spec=dist.ProcessGroup)
+        fake_pg.size.return_value = 8
+        monkeypatch.setattr(dist, "get_backend", lambda group: "fake")
+        groups = _groups(ep=fake_pg)
+    for mode in (None, "0"):
+        monkeypatch.delenv(_MODE, raising=False)
+        if mode is not None:
+            monkeypatch.setenv(_MODE, mode)
+        assert backends.select_moe_transport(config, groups) is None
+    monkeypatch.setenv(_MODE, "1")
+    with pytest.raises(RuntimeError, match=_MODE):
+        backends.select_moe_transport(config, groups)
+    agree.assert_not_called()
+
+
+def test_clear_moe_transports_is_group_scoped_and_closes():
+    group_a = Mock(spec=dist.ProcessGroup)
+    group_b = Mock(spec=dist.ProcessGroup)
+    transport_a = Mock()
+    transport_b = Mock()
+    try:
+        backends._transports[group_a] = transport_a
+        backends._transports[group_b] = transport_b
+        backends.clear_moe_transports(group_a)
+        transport_a.close.assert_called_once_with()
+        transport_b.close.assert_not_called()
+        assert group_a not in backends._transports
+        assert backends._transports[group_b] is transport_b
+        backends.clear_moe_transports()
+        transport_b.close.assert_called_once_with()
+        assert group_b not in backends._transports
+
+        # Entries whose value does not strongly reference the key expire on GC.
+        ephemeral = Mock(spec=dist.ProcessGroup)
+        backends._transports[ephemeral] = Mock()
+        assert ephemeral in backends._transports
+        del ephemeral
+        gc.collect()
+        assert len(backends._transports) == 0
+    finally:
+        backends._transports.pop(group_a, None)
+        backends._transports.pop(group_b, None)
 
 
 def test_six_stages_and_cleanup():
@@ -198,11 +255,28 @@ def test_collective_selection(sail_ep8, monkeypatch):
             patch.setattr(FusedMoETransport, "try_create", lambda: None)
         with pytest.raises(RuntimeError, match=_MODE):
             backends.select_moe_transport(config, sail_ep8)
+    with monkeypatch.context() as patch:
+        if dist.get_rank() == 3:
+            from transformer_engine.pytorch.ep import FusedMoETransport
+
+            original_try_create = FusedMoETransport.try_create
+
+            def fail_after_create(**kwargs):
+                original_try_create(**kwargs)
+                return None
+
+            patch.setattr(FusedMoETransport, "try_create", staticmethod(fail_after_create))
+        with pytest.raises(RuntimeError, match=_MODE):
+            backends.select_moe_transport(config, sail_ep8)
     transport = backends.select_moe_transport(config, sail_ep8)
     if dist.get_rank() == 3:
         config = copy.copy(config)
     assert transport is not None
     assert backends.select_moe_transport(config, sail_ep8) is transport
+    backends.clear_moe_transports(sail_ep8.ep)
+    assert sail_ep8.ep not in backends._transports
+    recreated = backends.select_moe_transport(config, sail_ep8)
+    assert recreated is not None and recreated is not transport
 
 
 @pytest.mark.internal
@@ -226,22 +300,43 @@ def test_alltoall_layer_bitwise(sail_ep8, monkeypatch):
         assert isinstance(layer.token_dispatcher, expected)
         return layer
 
-    def run(layer, recompute):
+    def run(layer, x_in, dy_in, pad_in, recompute):
         layer.zero_grad(set_to_none=True)
-        x = hidden.detach().requires_grad_()
+        x = x_in.detach().requires_grad_()
 
         def forward(tensor):
-            return layer(tensor, padding_mask=padding)[0]
+            return layer(tensor, padding_mask=pad_in)[0]
 
         y = checkpoint(forward, x, use_reentrant=True) if recompute else forward(x)
-        y.backward(dy)
+        y.backward(dy_in)
         return [y.detach(), x.grad] + [p.grad for p in layer.parameters() if p.requires_grad]
+
+    def compare(references, x_in, dy_in, pad_in, recomputes, label):
+        for recompute in recomputes:
+            reference = references[recompute]
+            actual = run(fused, x_in, dy_in, pad_in, recompute)
+            equal = (
+                len(reference) == len(actual)
+                and reference[0] is not None
+                and actual[0] is not None
+                and reference[1] is not None
+                and actual[1] is not None
+                and all(
+                    (a is None and b is None)
+                    or (a is not None and b is not None and bytes_equal(a, b))
+                    for a, b in zip(reference, actual)
+                )
+            )
+            # No rank may enter the next replay after a peer failed the comparison.
+            passed = torch.tensor(int(equal), device="cuda")
+            dist.all_reduce(passed, op=dist.ReduceOp.MIN, group=sail_ep8.ep)
+            assert passed.item(), f"Bitwise MoE comparison failed ({label}, recompute={recompute})"
 
     native = build("0")
     # Checkpoint's first forward runs without grad. Compare like-for-like:
     # a native no-grad forward can round differently from a grad-enabled one.
-    references = {mode: run(native, mode) for mode in (False, True)}
-    backends.clear_moe_transports()
+    references = {mode: run(native, hidden, dy, padding, mode) for mode in (False, True)}
+    backends.clear_moe_transports(sail_ep8.ep)
     fused = build("1")
     fused.load_state_dict(native.state_dict())
 
@@ -252,16 +347,42 @@ def test_alltoall_layer_bitwise(sail_ep8, monkeypatch):
     hook = fused.experts.register_forward_hook(return_bias)
     try:
         with pytest.raises(ValueError, match="bias-free|matching EP8"):
-            run(fused, False)
+            run(fused, hidden, dy, padding, False)
     finally:
         hook.remove()
-    for recompute in (False, False, True, True):
-        reference = references[recompute]
-        actual = run(fused, recompute)
-        equal = len(reference) == len(actual) and all(
-            a is not None and b is not None and bytes_equal(a, b) for a, b in zip(reference, actual)
-        )
-        # No rank may enter the next replay after a peer failed the comparison.
-        passed = torch.tensor(int(equal), device="cuda")
-        dist.all_reduce(passed, op=dist.ReduceOp.MIN, group=sail_ep8.ep)
-        assert passed.item(), f"Bitwise MoE comparison failed (recompute={recompute})"
+    compare(references, hidden, dy, padding, (False, False, True, True), "symmetric")
+
+    # Asymmetric replay: rank 0 has no source rows, rank 1 receives no expert rows
+    # (experts 32..63 are never selected), and rank 2 supplies 2048 rows.
+    asym_counts = (0, 64, 2048, 128, 32, 96, 16, 48)
+    local_tokens = asym_counts[sail_ep8.ep.rank()]
+    asym_hidden = torch.randn(
+        local_tokens, 1, 2048, device="cuda", dtype=torch.bfloat16, generator=inputs
+    )
+    if local_tokens:
+        asym_hidden[..., 0] = 1.0
+    asym_dy = torch.randn(
+        asym_hidden.shape, device="cuda", dtype=asym_hidden.dtype, generator=inputs
+    )
+    asym_padding = torch.arange(local_tokens, device="cuda").view(1, -1) >= max(
+        local_tokens - 16, 0
+    )
+    with torch.no_grad():
+        for layer in (native, fused):
+            layer.router.weight[32:64].zero_()
+            layer.router.weight[32:64, 0] = -1e4
+    asym_references = {
+        mode: run(native, asym_hidden, asym_dy, asym_padding, mode) for mode in (False, True)
+    }
+    received_rows = []
+
+    def record_received(module, module_inputs):
+        received_rows.append(int(module_inputs[1].sum().item()))
+
+    recv_hook = fused.experts.register_forward_pre_hook(record_received)
+    try:
+        compare(asym_references, asym_hidden, asym_dy, asym_padding, (False, True), "asymmetric")
+    finally:
+        recv_hook.remove()
+    if sail_ep8.ep.rank() == 1:
+        assert received_rows and all(count == 0 for count in received_rows)

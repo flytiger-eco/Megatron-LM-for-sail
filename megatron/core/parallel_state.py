@@ -3111,9 +3111,14 @@ def get_all_ranks():
 
 def destroy_model_parallel():
     """Set the groups to none."""
-    from megatron.core.ops.collectives.backends import clear_moe_transports
+    global _EXPERT_MODEL_PARALLEL_GROUP
+    try:
+        from megatron.core.ops.collectives.backends import clear_moe_transports
 
-    clear_moe_transports()
+        if _EXPERT_MODEL_PARALLEL_GROUP is not None:
+            clear_moe_transports(_EXPERT_MODEL_PARALLEL_GROUP)
+    except Exception:
+        logger.warning("Failed to finalize MoE transport resources during teardown", exc_info=True)
     # MoonEP's symmetric-memory windows must be released while their expert process group
     # is still alive. Idempotent and a no-op when virtual experts were never initialized.
     try:
@@ -3246,7 +3251,6 @@ def destroy_model_parallel():
     global _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS
     _EXPERT_GTP_WEIGHT_REMAT_GLOBAL_RANKS = None
 
-    global _EXPERT_MODEL_PARALLEL_GROUP
     _EXPERT_MODEL_PARALLEL_GROUP = None
 
     global _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE
