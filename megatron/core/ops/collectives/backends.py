@@ -1,0 +1,156 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Collective selection of the optional Transformer Engine MoE transport."""
+
+import inspect
+import os
+from weakref import WeakKeyDictionary
+
+import torch
+import torch.distributed as dist
+
+from megatron.core.ops._backends import require
+
+_MODE = "NVTE_MOE_FUSED_TRANSPORT"
+# All ranks enter bootstrap exactly once per EP group, irrespective of config
+# copies and local object lifetimes. Active TE objects own their group.
+_transports = WeakKeyDictionary()
+
+
+def clear_moe_transports():
+    """Release active TE references before destroying model parallel groups."""
+    _transports.clear()
+
+
+def _validate_config(config, groups):
+    """Validate local prerequisites before any rank enters TE's collectives."""
+    if not (
+        config.moe_token_dispatcher_type == "alltoall"
+        and config.moe_megakernel_backend is None
+        and config.tensor_model_parallel_size == groups.tp.size() == 1
+        and groups.expt_tp.size() == 1
+        and config.expert_model_parallel_size == groups.ep.size() == 8
+        and config.num_moe_experts == 256
+        and config.moe_router_topk == 8
+        and config.hidden_size == 2048
+        and config.bf16
+        and config.moe_router_dtype == "fp32"
+        and config.moe_permute_fusion
+        and config.cuda_graph_impl == "none"
+        and config.moe_expert_capacity_factor is None
+        and config.transformer_impl != "inference_optimized"
+    ):
+        raise ValueError(
+            f"{_MODE}=1 requires BF16 alltoall with fused permutation, FP32 routing, "
+            "EP8, TP=ETP=1, 256 experts, top-8, hidden size 2048, no capacity or CUDA graphs"
+        )
+    if (
+        config.fp8
+        or config.fp4
+        or config.moe_latent_size
+        or config.moe_router_padding_for_quantization
+        or config.moe_pad_expert_input_to_capacity
+        or config.moe_shared_expert_overlap
+        or config.overlap_moe_expert_parallel_comm
+        or config.overlap_dispatch_backward_with_experts_wgrad
+        or config.moe_virtual_expert_load_balance
+        or config.batch_invariant_mode
+        or config.moe_ep_invariant_combine
+        or config.moe_training_matches_inference
+        or config.moe_apply_probs_on_input
+    ):
+        raise ValueError(f"{_MODE}=1 does not support this MoE configuration")
+
+
+def _prepare(config, groups):
+    _validate_config(config, groups)
+    api = require(
+        "transformer_engine.pytorch.ep", "FusedMoETransport", needed_by=_MODE
+    ).FusedMoETransport
+
+    if api.API_VERSION != 2:
+        raise RuntimeError("Expected Transformer Engine FusedMoETransport API v2")
+    shape = dict(
+        device=torch.device("cuda"),
+        num_experts=config.num_moe_experts,
+        top_k=config.moe_router_topk,
+        hidden_size=config.hidden_size,
+        dtype=torch.bfloat16,
+    )
+    options = dict(shape, ep_group=groups.ep, mode="1")
+    # Reject incompatible wheels before peers can enter try_create's own vote.
+    inspect.signature(api.try_create).bind(**options)
+    inspect.signature(api.try_dispatch).bind(None, None, routing_map=None, probs=None)
+    inspect.signature(api.combine).bind(None, None, handle=None)
+    if not api.is_supported(**shape, ep_size=groups.ep.size()):
+        raise RuntimeError("TE does not support this SAIL EP8 transport")
+    return api, options
+
+
+def _agree(group, value):
+    """Include disabled ranks and ranks without TE in the same bootstrap vote."""
+    if hasattr(group, "get_group_store"):
+        store = group.get_group_store()
+    else:
+        store = dist.distributed_c10d._get_process_group_store(group)
+    rank = group.rank()
+    prefix = "mcore/moe_transport"
+    attempt = store.add(f"{prefix}/attempt/{rank}", 1)
+    keys = [f"{prefix}/{attempt}/{i}" for i in range(group.size())]
+    store.set(keys[rank], value)
+    return store.multi_get(keys)
+
+
+def select_moe_transport(config, pg_collection):
+    """Bind the launch-time transport policy once per EP group.
+
+    All ranks construct the same layers. Environment and transport settings
+    must remain fixed until the group is destroyed.
+    """
+    group = pg_collection.ep
+    mode = os.environ.get(_MODE, "0")
+    if group is None or not dist.is_initialized() or group.size() == 1:
+        if mode == "0":
+            return None
+        raise RuntimeError(f"{_MODE}={mode} requires an initialized EP8 group")
+    if group in _transports:
+        transport = _transports[group]
+        if mode != ("0" if transport is None else "1"):
+            raise RuntimeError(f"{_MODE} cannot change on a live EP group")
+        if transport is not None:
+            _validate_config(config, pg_collection)
+        return transport
+
+    error = None
+    try:
+        if mode == "1":
+            api, options = _prepare(config, pg_collection)
+        elif mode != "0":
+            raise ValueError(f"{_MODE} must be 0 or 1")
+    except Exception as exc:
+        # A missing optional module can fail at import time on only one rank.
+        error = exc
+
+    votes = _agree(group, b"error" if error is not None else mode.encode())
+    if error is not None:
+        raise RuntimeError(f"Cannot initialize {_MODE}: {error}") from error
+    if any(vote != votes[0] for vote in votes) or b"error" in votes:
+        raise RuntimeError(f"Inconsistent or unsupported {_MODE} across EP ranks")
+
+    transport = None
+    if mode == "1":
+        try:
+            transport = api.try_create(**options)
+            if not isinstance(transport, api):
+                raise RuntimeError(f"{_MODE}=1 requires an active TE transport")
+        except Exception as exc:
+            error = exc
+        # Never publish a successful result if another rank failed to initialize.
+        failures = _agree(group, b"error" if error is not None else b"ok")
+        if error is not None:
+            raise error
+        if b"error" in failures:
+            raise RuntimeError(f"An EP rank failed to initialize {_MODE}")
+
+    _transports[group] = transport
+    return transport

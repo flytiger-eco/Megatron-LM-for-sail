@@ -512,16 +512,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="moe_token_dispatchers",
         sources=(
+            "megatron/core/ops/collectives/backends.py",
             "megatron/core/transformer/moe/token_dispatcher.py",
             "megatron/core/transformer/moe/moe_layer.py",
             "megatron/core/transformer/moe/training_matches_inference.py",
         ),
         tests=(
+            K + "test_fused_moe_transport.py",
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
             K + "test_moe_kernels.py",
         ),
         kind="torch-op",
         notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
+        "SAIL EP8 transport replays against alltoall with exact forward and backward checks; "
         "virtual-expert routing metadata and probability gradients replay under stream contention; "
         "the FlashInfer per-token NVFP4 value pass (moe_training_matches_inference) with recompute "
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "

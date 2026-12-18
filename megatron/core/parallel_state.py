@@ -3111,6 +3111,9 @@ def get_all_ranks():
 
 def destroy_model_parallel():
     """Set the groups to none."""
+    from megatron.core.ops.collectives.backends import clear_moe_transports
+
+    clear_moe_transports()
     # MoonEP's symmetric-memory windows must be released while their expert process group
     # is still alive. Idempotent and a no-op when virtual experts were never initialized.
     try:
