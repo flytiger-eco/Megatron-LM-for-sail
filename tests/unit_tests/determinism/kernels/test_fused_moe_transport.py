@@ -376,6 +376,11 @@ def test_collective_selection(sail_ep8, monkeypatch):
         config = copy.copy(config)
     assert transport is not None
     assert backends.select_moe_transport(config, sail_ep8) is transport
+    bad_config = copy.copy(config)
+    if dist.get_rank() == 3:
+        bad_config.moe_shortcut_parallel = True
+    with pytest.raises(RuntimeError, match=_MODE):
+        backends.select_moe_transport(bad_config, sail_ep8)
     backends.clear_moe_transports(sail_ep8.ep)
     assert sail_ep8.ep not in backends._transports
     assert backends.agree_moe_transport_mode(sail_ep8.ep) == "1"

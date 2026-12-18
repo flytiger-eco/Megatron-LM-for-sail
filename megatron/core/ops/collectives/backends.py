@@ -208,7 +208,16 @@ def select_moe_transport(config, pg_collection):
         if mode != ("0" if transport is None else "1"):
             raise RuntimeError(f"{_MODE} cannot change on a live EP group")
         if transport is not None:
-            _validate_config(config, pg_collection)
+            error = None
+            try:
+                _validate_config(config, pg_collection)
+            except Exception as exc:
+                error = exc
+            votes = _agree(group, b"error" if error is not None else b"ok")
+            if error is not None:
+                raise RuntimeError(f"Cannot initialize {_MODE}: {error}") from error
+            if b"error" in votes:
+                raise RuntimeError(f"An EP rank rejected the {_MODE} configuration")
         return transport
     if mode == "0":
         return None
