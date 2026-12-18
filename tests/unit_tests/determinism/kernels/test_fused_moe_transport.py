@@ -104,7 +104,13 @@ def test_disabled_without_te(monkeypatch, mode, policy):
 def test_required_api_and_remote_failure(monkeypatch, policy):
     config, groups = policy, _groups()
     monkeypatch.setenv(_MODE, "1")
+    agree = Mock(side_effect=AssertionError("unagreed group entered rendezvous"))
+    monkeypatch.setattr(backends, "_agree", agree)
+    with pytest.raises(RuntimeError, match="agree_moe_transport_mode"):
+        backends.select_moe_transport(config, groups)
+    agree.assert_not_called()
     monkeypatch.setattr(backends, "_agree", lambda group, value: [value] * 8)
+    assert backends.agree_moe_transport_mode(groups.ep) == "1"
     monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.ep", None)
     with pytest.raises(RuntimeError, match=_MODE):
         backends.select_moe_transport(config, groups)
@@ -112,6 +118,7 @@ def test_required_api_and_remote_failure(monkeypatch, policy):
     shortcut_cfg.moe_shortcut_parallel = True
     with pytest.raises(RuntimeError, match="does not support"):
         backends.select_moe_transport(shortcut_cfg, groups)
+    backends.clear_moe_transports(groups.ep)
     monkeypatch.setenv(_MODE, "0")
     monkeypatch.setattr(backends, "_agree", lambda group, value: [value, b"1"])
     with pytest.raises(RuntimeError, match="Inconsistent"):
@@ -151,8 +158,9 @@ def test_peer_init_failure_closes_local_transport(monkeypatch, policy):
         "transformer_engine.pytorch.ep",
         SimpleNamespace(FusedMoETransport=_FakeTransport),
     )
-    votes = iter([[b"1"] * 8, [b"ok"] * 7 + [b"error"]])
+    votes = iter([[b"1"] * 8, [b"1"] * 8, [b"ok"] * 7 + [b"error"]])
     monkeypatch.setattr(backends, "_agree", lambda group, value: next(votes))
+    assert backends.agree_moe_transport_mode(groups.ep) == "1"
     with pytest.raises(RuntimeError, match=_MODE):
         backends.select_moe_transport(config, groups)
     assert created.closed
@@ -267,10 +275,11 @@ def test_selected_zero_weight_matches_fused_permute():
 
 
 @pytest.fixture
-def sail_ep8():
+def sail_ep8(monkeypatch):
     if Utils.world_size != 8 or not torch.cuda.is_available():
         pytest.skip("Requires eight SAIL devices")
     previous = torch.get_deterministic_debug_mode()
+    monkeypatch.setenv(_MODE, "0")
     Utils.initialize_model_parallel(expert_model_parallel_size=8)
     try:
         torch.use_deterministic_algorithms(True, warn_only=False)
@@ -329,10 +338,14 @@ def test_collective_selection(sail_ep8, monkeypatch):
     with pytest.raises(RuntimeError, match="cannot change"):
         backends.select_moe_transport(config, sail_ep8)
     backends.clear_moe_transports(sail_ep8.ep)
+    monkeypatch.setenv(_MODE, "1")
+    with pytest.raises(RuntimeError, match="agree_moe_transport_mode"):
+        backends.select_moe_transport(config, sail_ep8)
     monkeypatch.setenv(_MODE, "0" if dist.get_rank() == 3 else "1")
     with pytest.raises(RuntimeError, match=_MODE):
         backends.agree_moe_transport_mode(sail_ep8.ep)
     monkeypatch.setenv(_MODE, "1")
+    assert backends.agree_moe_transport_mode(sail_ep8.ep) == "1"
     with monkeypatch.context() as patch:
         if dist.get_rank() == 3:
             patch.setitem(sys.modules, "transformer_engine.pytorch.ep", None)
@@ -365,6 +378,7 @@ def test_collective_selection(sail_ep8, monkeypatch):
     assert backends.select_moe_transport(config, sail_ep8) is transport
     backends.clear_moe_transports(sail_ep8.ep)
     assert sail_ep8.ep not in backends._transports
+    assert backends.agree_moe_transport_mode(sail_ep8.ep) == "1"
     recreated = backends.select_moe_transport(config, sail_ep8)
     assert recreated is not None and recreated is not transport
 
@@ -427,6 +441,8 @@ def test_alltoall_layer_bitwise(sail_ep8, monkeypatch):
     # a native no-grad forward can round differently from a grad-enabled one.
     references = {mode: run(native, hidden, dy, padding, mode) for mode in (False, True)}
     backends.clear_moe_transports(sail_ep8.ep)
+    monkeypatch.setenv(_MODE, "1")
+    assert backends.agree_moe_transport_mode(sail_ep8.ep) == "1"
     fused = build("1")
     fused.load_state_dict(native.state_dict())
 

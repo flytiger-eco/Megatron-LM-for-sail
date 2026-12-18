@@ -212,13 +212,17 @@ def select_moe_transport(config, pg_collection):
         return transport
     if mode == "0":
         return None
+    if mode != "1":
+        raise ValueError(f"{_MODE} must be 0 or 1")
+    if group not in _modes:
+        raise RuntimeError(
+            f"{_MODE}=1 requires calling agree_moe_transport_mode(group) on every EP rank "
+            "before selecting a transport for a custom group"
+        )
 
     error = None
     try:
-        if mode == "1":
-            api, options = _prepare(config, pg_collection)
-        else:
-            raise ValueError(f"{_MODE} must be 0 or 1")
+        api, options = _prepare(config, pg_collection)
     except Exception as exc:
         # A missing optional module can fail at import time on only one rank.
         error = exc
