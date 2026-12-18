@@ -11,6 +11,11 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.activations import situ_glu, situlu, squared_relu, tanh_soft_clamp
+import os as _os
+if _os.environ.get("MEGATRON_SWIGLU_USE_CUDAC") == "1":
+    from megatron.core.ops.activation import swiglu_cudac as _swiglu_cudac
+else:
+    _swiglu_cudac = None
 from megatron.core.dist_checkpointing import ShardedTensor
 from megatron.core.dist_checkpointing.mapping import (
     ReplicaId,
@@ -376,11 +381,23 @@ class MLP(MegatronModule):
             tanh_clamp_scale = self.config.activation_func_tanh_clamp_scale
             if self.config.gated_linear_unit:
                 if self.config.activation_func is situlu:
-                    intermediate_parallel = situlu(
-                        intermediate_parallel,
-                        self.config.situ_glu_beta1,
-                        self.config.situ_glu_beta2,
+                    _fused_out = (
+                        _swiglu_cudac.maybe_fused_situlu(
+                            intermediate_parallel,
+                            self.config.situ_glu_beta1,
+                            self.config.situ_glu_beta2,
+                        )
+                        if _swiglu_cudac is not None
+                        else None
                     )
+                    if _fused_out is not None:
+                        intermediate_parallel = _fused_out
+                    else:
+                        intermediate_parallel = situlu(
+                            intermediate_parallel,
+                            self.config.situ_glu_beta1,
+                            self.config.situ_glu_beta2,
+                        )
                 elif tanh_clamp_scale is not None:
                     intermediate_parallel = situ_glu(
                         intermediate_parallel,

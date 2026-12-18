@@ -11,6 +11,11 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.activations import situ_glu, situlu, tanh_soft_clamp
+import os as _os
+if _os.environ.get("MEGATRON_SWIGLU_USE_CUDAC") == "1":
+    from megatron.core.ops.activation import swiglu_cudac as _swiglu_cudac
+else:
+    _swiglu_cudac = None
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
@@ -335,6 +340,14 @@ class SharedExpertMLP(MLP):
 
                         def glu(x):
                             if self.config.activation_func is situlu:
+                                if _swiglu_cudac is not None:
+                                    _fused_out = _swiglu_cudac.maybe_fused_situlu(
+                                        x,
+                                        self.config.situ_glu_beta1,
+                                        self.config.situ_glu_beta2,
+                                    )
+                                    if _fused_out is not None:
+                                        return _fused_out
                                 return situlu(
                                     x, self.config.situ_glu_beta1, self.config.situ_glu_beta2
                                 )

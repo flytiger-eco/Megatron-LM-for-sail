@@ -20,6 +20,11 @@ import torch.nn.functional as F
 from megatron.core import tensor_parallel
 from megatron.core._rank_utils import warn_single_rank
 from megatron.core.activations import situ_glu, situlu, squared_relu, tanh_soft_clamp
+import os as _os
+if _os.environ.get("MEGATRON_SWIGLU_USE_CUDAC") == "1":
+    from megatron.core.ops.activation import swiglu_cudac as _swiglu_cudac
+else:
+    _swiglu_cudac = None
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
@@ -1366,6 +1371,15 @@ class TEGroupedMLP(MegatronModule):
                             intermediate_parallel, self.config.moe_mlp_glu_interleave_size
                         )
                     if self.config.activation_func is situlu:
+                        if _swiglu_cudac is not None and not with_glu_interleaving:
+                            _fused_out = _swiglu_cudac.maybe_fused_weighted_situlu(
+                                intermediate_parallel,
+                                permuted_probs,
+                                self.config.situ_glu_beta1,
+                                self.config.situ_glu_beta2,
+                            )
+                            if _fused_out is not None:
+                                return _fused_out
                         intermediate_parallel = situlu(
                             intermediate_parallel,
                             self.config.situ_glu_beta1,
