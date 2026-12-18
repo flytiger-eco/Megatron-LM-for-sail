@@ -17,6 +17,7 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
 )
 from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_routed_nvfp4
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.ops.collectives.backends import select_moe_transport
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.transformer.module import MegatronModule
@@ -38,6 +39,7 @@ from megatron.core.transformer.moe.token_dispatcher import (
     MoEAllGatherTokenDispatcher,
     MoEAlltoAllTokenDispatcher,
     MoEFlexTokenDispatcher,
+    MoEFusedTransportDispatcher,
     MoETokenDispatcher,
 )
 from megatron.core.transformer.moe.token_dispatcher_inference import (
@@ -297,6 +299,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # Initialize process groups with the global parallel_state.
         if pg_collection is None:
             pg_collection = get_default_pg_collection()
+        # Noncollective when disabled; launch-time EP mode agreement runs in
+        # initialize_model_parallel (or agree_moe_transport_mode for custom groups).
+        transport = select_moe_transport(config, pg_collection)
         super(MoELayer, self).__init__(
             config=config,
             layer_number=layer_number,
@@ -388,7 +393,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # Megakernel backends replace native dispatch, expert compute, and combine,
         # so only construct a token dispatcher for the native MoE path.
         if config.moe_megakernel_backend is None:
-            if config.moe_token_dispatcher_type == "allgather":
+            if transport is not None:
+                self.token_dispatcher = MoEFusedTransportDispatcher(
+                    transport, config=self.config, pg_collection=pg_collection
+                )
+            elif config.moe_token_dispatcher_type == "allgather":
                 self.token_dispatcher = MoEAllGatherTokenDispatcher(
                     self.num_local_experts,
                     self.local_expert_indices,
@@ -722,9 +731,18 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 expert_kwargs["output_buffer"] = output_buffer
             if grad_input_buffer is not None:
                 expert_kwargs["grad_input_buffer"] = grad_input_buffer
-            expert_output, mlp_bias = apply_module(self.experts)(
-                dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
-            )
+            try:
+                expert_output, mlp_bias = apply_module(self.experts)(
+                    dispatched_input, tokens_per_expert, permuted_probs, **expert_kwargs
+                )
+                if mlp_bias is not None and isinstance(
+                    self.token_dispatcher, MoEFusedTransportDispatcher
+                ):
+                    raise ValueError("Fused MoE transport requires bias-free expert output")
+            except Exception:
+                if isinstance(self.token_dispatcher, MoEFusedTransportDispatcher):
+                    self.token_dispatcher.abort()
+                raise
         assert mlp_bias is None, f"mlp_bias is not supported for {type(self.token_dispatcher)}"
         output = self.token_dispatcher.combine_preprocess(expert_output)
 

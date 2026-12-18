@@ -334,6 +334,31 @@ After routing, tokens are **dispatched** to the GPU hosting the assigned expert.
 | **HybridEP with virtual-expert load balancing** | Balances overloaded experts with runtime virtual-expert slots and asynchronously transfers only selected weights/gradients | Fixed-shape NVLink HybridEP training | `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep --moe-virtual-expert-load-balance` |
 | **allgather** | Gathers all tokens to each GPU, no inter-GPU token movement | TP-only setups, small EP, large Top-K | `--moe-token-dispatcher-type allgather` |
 
+#### Optional SAIL transport for alltoall
+
+Set `NVTE_MOE_FUSED_TRANSPORT=1` on every EP rank before you initialize model
+parallelism and construct the model. Use the same configuration and group on all
+ranks for the model lifetime. Launch-time mode agreement runs across the EP group
+during `initialize_model_parallel`. Custom EP groups using `1` must call
+`agree_moe_transport_mode(group)` on every EP rank during setup (and again after
+`clear_moe_transports(group)`); unagreed enabled groups are rejected before any
+collective rendezvous. Default (`0`) per-layer MoE construction stays
+noncollective and works without the new TE API. A request for `1` fails if any
+rank lacks Transformer Engine's `FusedMoETransport` API v2 or cannot use it.
+
+Use one SAIL node with EP8, TP and expert TP of 1, BF16, hidden size 2048,
+256 experts, top-8 routing, FP32 router probabilities and fused permutation.
+At least one rank must supply 2048 or more token rows per call. Other ranks
+can have empty inputs or receive no expert rows. The boolean routing map
+selects the slots. As with native fused permutation, a zero weight keeps
+its slot and receives a zero expert input. Backward still gathers that
+slot's gradient. Experts apply the weights once before combine.
+
+Full recomputation and non-overlapped shared experts are supported. Do not use
+capacity limits, quantization, CUDA graphs, communication overlap or alternate
+reduction modes. Keep the same collective order across ranks and finish a
+dispatch/combine pair before reusing the dispatcher.
+
 #### Virtual-expert load balancing
 
 Enable with `--moe-token-dispatcher-type flex --moe-flex-dispatcher-backend hybridep

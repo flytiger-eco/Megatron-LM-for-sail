@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+import threading
 import warnings
 from abc import ABC, abstractmethod
 from typing import List, Optional, Tuple
@@ -384,6 +385,92 @@ class MoEAllGatherTokenDispatcher(MoETokenDispatcher):
     def combine_postprocess(self, hidden_states):
         """Restores the original tensor shape."""
         return hidden_states.view(self.hidden_shape)
+
+
+class MoEFusedTransportDispatcher(MoETokenDispatcher):
+    """Run the all-to-all stages with TE's single-use dispatch handles.
+
+    The router has already applied its padding policy. Preserve its boolean
+    selection even for slots whose probability is zero. As with native EP,
+    callers must order collectives identically on all ranks.
+    """
+
+    def __init__(
+        self, transport, config: TransformerConfig, pg_collection: ProcessGroupCollection
+    ) -> None:
+        super().__init__(config, pg_collection)
+        self.transport = transport
+        self._active = threading.Lock()
+        self._handle = None
+
+    def dispatch_preprocess(self, hidden_states, routing_map, probs):
+        """Keep only the shape and mask until dispatch, including on recompute."""
+        if not self._active.acquire(blocking=False):
+            raise RuntimeError("Finish the active MoE dispatch before starting another")
+        self.routing_map = routing_map
+        try:
+            self._shape = hidden_states.shape
+            hidden_states = hidden_states.view(-1, self._shape[-1])
+        except (AttributeError, IndexError, RuntimeError, TypeError):
+            # Let TE reject the input on every rank in its dispatch vote.
+            hidden_states = None
+        return hidden_states, probs
+
+    def token_dispatch(self, hidden_states, probs):
+        """Exchange payloads and keep the matching handle, never the packed activations."""
+        routing_map, self.routing_map = self.routing_map, None
+        try:
+            batch = self.transport.try_dispatch(hidden_states, routing_map=routing_map, probs=probs)
+        except Exception:
+            self._active.release()
+            raise
+        self._counts = batch.tokens_per_expert
+        self._handle = batch.handle
+        return batch.tokens, batch.probs
+
+    def dispatch_postprocess(self, hidden_states, probs):
+        """Match native fused permutation for selected rows of zero weight."""
+        counts, self._counts = self._counts, None
+        try:
+            # Native permute writes +0 for these slots but its backward still
+            # gathers every selected row. Keep TE's routing and gradient intact.
+            with torch.no_grad():
+                hidden_states.masked_fill_(probs.reshape(-1, 1) == 0, 0)
+        except Exception:
+            self.abort()
+            raise
+        return hidden_states, counts, probs
+
+    def abort(self):
+        """Join peers in TE's combine validation after a local failure."""
+        try:
+            self.token_combine(None)
+        except (ValueError, RuntimeError):
+            # TE rejects the invalid output on every rank. Keep the original
+            # exception on this rank.
+            pass
+
+    def combine_preprocess(self, hidden_states):
+        """The experts have already applied the routing weights."""
+        return hidden_states
+
+    def token_combine(self, hidden_states):
+        """Return the weighted rows to their source ranks."""
+        if self._handle is None:
+            raise RuntimeError("MoE combine requires a pending dispatch")
+        handle, self._handle = self._handle, None
+        try:
+            return self.transport.combine(hidden_states, handle=handle)
+        except Exception:
+            self._active.release()
+            raise
+
+    def combine_postprocess(self, hidden_states):
+        """Restore the input sequence and batch dimensions."""
+        try:
+            return hidden_states.view(self._shape)
+        finally:
+            self._active.release()
 
 
 class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
