@@ -299,6 +299,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # Initialize process groups with the global parallel_state.
         if pg_collection is None:
             pg_collection = get_default_pg_collection()
+        # Noncollective when disabled; launch-time EP mode agreement runs in
+        # initialize_model_parallel (or agree_moe_transport_mode for custom groups).
         transport = select_moe_transport(config, pg_collection)
         super(MoELayer, self).__init__(
             config=config,

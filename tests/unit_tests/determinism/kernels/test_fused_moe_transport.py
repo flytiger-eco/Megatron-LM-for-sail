@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 from torch.utils.checkpoint import checkpoint
 
+from megatron.core import parallel_state
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.ops.collectives import backends
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -90,10 +91,14 @@ def test_disabled_without_te(monkeypatch, mode, policy):
         candidate.moe_token_dispatcher_type = dispatcher
         assert backends.select_moe_transport(candidate, groups) is None
     agree.assert_not_called()
-    # Explicit coordinated selection still runs one policy vote per EP group.
+    # Bootstrap mode agreement runs once per EP group and keeps layer init noncollective.
     for _ in range(2):
-        assert backends.select_moe_transport(copy.copy(config), groups, collective=True) is None
+        assert backends.agree_moe_transport_mode(groups.ep) == "0"
     agree.assert_called_once_with(groups.ep, b"0")
+    assert backends.select_moe_transport(copy.copy(config), groups) is None
+    monkeypatch.setenv(_MODE, "1")
+    with pytest.raises(RuntimeError, match="cannot change"):
+        backends.select_moe_transport(copy.copy(config), groups)
 
 
 def test_required_api_and_remote_failure(monkeypatch, policy):
@@ -110,7 +115,7 @@ def test_required_api_and_remote_failure(monkeypatch, policy):
     monkeypatch.setenv(_MODE, "0")
     monkeypatch.setattr(backends, "_agree", lambda group, value: [value, b"1"])
     with pytest.raises(RuntimeError, match="Inconsistent"):
-        backends.select_moe_transport(config, groups, collective=True)
+        backends.agree_moe_transport_mode(groups.ep)
 
 
 def test_peer_init_failure_closes_local_transport(monkeypatch, policy):
@@ -170,8 +175,11 @@ def test_simulated_groups_skip_rendezvous(monkeypatch, policy, kind):
         monkeypatch.delenv(_MODE, raising=False)
         if mode is not None:
             monkeypatch.setenv(_MODE, mode)
+        assert backends.agree_moe_transport_mode(groups.ep) == "0"
         assert backends.select_moe_transport(config, groups) is None
     monkeypatch.setenv(_MODE, "1")
+    with pytest.raises(RuntimeError, match=_MODE):
+        backends.agree_moe_transport_mode(groups.ep)
     with pytest.raises(RuntimeError, match=_MODE):
         backends.select_moe_transport(config, groups)
     agree.assert_not_called()
@@ -289,6 +297,26 @@ def sail_ep8():
 
 @pytest.mark.internal
 @pytest.mark.timeout(180)
+def test_initialize_model_parallel_rejects_mixed_mode(monkeypatch):
+    if Utils.world_size != 8 or not torch.cuda.is_available():
+        pytest.skip("Requires eight CUDA devices")
+    Utils.initialize_distributed()
+    dist.barrier()
+    parallel_state.destroy_model_parallel()
+    monkeypatch.setenv(_MODE, "0" if dist.get_rank() == 3 else "1")
+    try:
+        with pytest.raises(RuntimeError, match="Inconsistent"):
+            parallel_state.initialize_model_parallel(
+                expert_model_parallel_size=8,
+                create_gloo_process_groups=Utils.create_gloo_process_groups,
+            )
+        assert not parallel_state.model_parallel_is_initialized()
+    finally:
+        parallel_state.destroy_model_parallel()
+
+
+@pytest.mark.internal
+@pytest.mark.timeout(180)
 def test_collective_selection(sail_ep8, monkeypatch):
     config = _config()
     # A single rank can construct a disabled native MoE layer without peers.
@@ -296,9 +324,14 @@ def test_collective_selection(sail_ep8, monkeypatch):
     if dist.get_rank() == 0:
         assert backends.select_moe_transport(config, sail_ep8) is None
     dist.barrier(group=sail_ep8.ep)
+    # Switching mode on an EP group already bound to disabled fails locally.
+    monkeypatch.setenv(_MODE, "1")
+    with pytest.raises(RuntimeError, match="cannot change"):
+        backends.select_moe_transport(config, sail_ep8)
+    backends.clear_moe_transports(sail_ep8.ep)
     monkeypatch.setenv(_MODE, "0" if dist.get_rank() == 3 else "1")
     with pytest.raises(RuntimeError, match=_MODE):
-        backends.select_moe_transport(config, sail_ep8, collective=True)
+        backends.agree_moe_transport_mode(sail_ep8.ep)
     monkeypatch.setenv(_MODE, "1")
     with monkeypatch.context() as patch:
         if dist.get_rank() == 3:

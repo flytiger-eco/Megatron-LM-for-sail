@@ -1812,6 +1812,13 @@ def initialize_model_parallel(
             timeout=timeout,
             nccl_comm_cfgs=nccl_comm_cfgs,
         )
+    from megatron.core.ops.collectives.backends import agree_moe_transport_mode
+
+    try:
+        agree_moe_transport_mode(pg_collection.ep)
+    except Exception:
+        destroy_model_parallel()
+        raise
     return pg_collection
 
 

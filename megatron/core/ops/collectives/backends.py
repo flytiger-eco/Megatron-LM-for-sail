@@ -12,9 +12,11 @@ import torch.distributed as dist
 from megatron.core.ops._backends import require
 
 _MODE = "NVTE_MOE_FUSED_TRANSPORT"
-# All ranks enter bootstrap exactly once per EP group, irrespective of config
-# copies and local object lifetimes. TE transports reference their group weakly
-# so destroyed custom groups can expire automatically.
+# All ranks agree on the launch-time mode once per EP group at bootstrap
+# (initialize_model_parallel or agree_moe_transport_mode), keeping disabled
+# MoE layer construction noncollective. TE transports reference their group
+# weakly so destroyed custom groups can expire automatically.
+_modes = WeakKeyDictionary()
 _transports = WeakKeyDictionary()
 
 
@@ -30,11 +32,13 @@ def clear_moe_transports(group=None):
     """Release cached TE transports and workspaces for one EP group or all groups."""
     if group is not None:
         try:
+            _modes.pop(group, None)
             transport = _transports.pop(group, None)
         except TypeError:
             return
         _close_transport(transport)
         return
+    _modes.clear()
     transports = list(_transports.values())
     _transports.clear()
     first_error = None
@@ -148,14 +152,43 @@ def _agree(group, value):
     return store.multi_get(keys)
 
 
-def select_moe_transport(config, pg_collection, *, collective: bool = False):
+def agree_moe_transport_mode(group) -> str:
+    """Coordinate NVTE_MOE_FUSED_TRANSPORT across all ranks in an EP group."""
+    mode = os.environ.get(_MODE, "0")
+    if (
+        group is None
+        or not dist.is_initialized()
+        or group.size() == 1
+        or _is_simulated_group(group)
+    ):
+        if mode == "0":
+            return "0"
+        raise RuntimeError(f"{_MODE}={mode} requires an initialized EP8 group")
+    if group in _modes:
+        if _modes[group] != mode:
+            raise RuntimeError(f"{_MODE} cannot change on a live EP group")
+        return mode
+
+    error = None
+    if mode not in ("0", "1"):
+        error = ValueError(f"{_MODE} must be 0 or 1")
+    votes = _agree(group, b"error" if error is not None else mode.encode())
+    if error is not None:
+        raise RuntimeError(f"Cannot initialize {_MODE}: {error}") from error
+    if any(vote != votes[0] for vote in votes) or b"error" in votes:
+        raise RuntimeError(f"Inconsistent or unsupported {_MODE} across EP ranks")
+    _modes[group] = mode
+    return mode
+
+
+def select_moe_transport(config, pg_collection):
     """Bind the launch-time transport policy once per EP group.
 
-    Default disabled mode (``0`` or unset) is noncollective so a rank can
-    construct a native MoE layer independently. Pass ``collective=True`` for
-    an explicit coordinated policy vote across all EP ranks. When enabled
-    (``1``), all ranks construct the same layers and settings must remain
-    fixed until the group is destroyed.
+    Disabled mode (``0`` or unset) is noncollective so a rank can construct a
+    native MoE layer independently. Launch-time policy agreement runs in
+    :func:`agree_moe_transport_mode` during ``initialize_model_parallel``.
+    When enabled (``1``), all ranks construct the same layers and settings
+    must remain fixed until the group is destroyed.
     """
     group = pg_collection.ep
     mode = os.environ.get(_MODE, "0")
@@ -168,6 +201,8 @@ def select_moe_transport(config, pg_collection, *, collective: bool = False):
         if mode == "0":
             return None
         raise RuntimeError(f"{_MODE}={mode} requires an initialized EP8 group")
+    if group in _modes and _modes[group] != mode:
+        raise RuntimeError(f"{_MODE} cannot change on a live EP group")
     if group in _transports:
         transport = _transports[group]
         if mode != ("0" if transport is None else "1"):
@@ -175,14 +210,14 @@ def select_moe_transport(config, pg_collection, *, collective: bool = False):
         if transport is not None:
             _validate_config(config, pg_collection)
         return transport
-    if mode == "0" and not collective:
+    if mode == "0":
         return None
 
     error = None
     try:
         if mode == "1":
             api, options = _prepare(config, pg_collection)
-        elif mode != "0":
+        else:
             raise ValueError(f"{_MODE} must be 0 or 1")
     except Exception as exc:
         # A missing optional module can fail at import time on only one rank.
@@ -213,5 +248,6 @@ def select_moe_transport(config, pg_collection, *, collective: bool = False):
                 raise error
             raise RuntimeError(f"An EP rank failed to initialize {_MODE}")
 
+    _modes[group] = mode
     _transports[group] = transport
     return transport
