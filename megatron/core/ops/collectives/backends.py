@@ -48,6 +48,16 @@ def clear_moe_transports(group=None):
         raise first_error
 
 
+def _release_failed_init(api, transport, group):
+    """Release any workspace allocated during a partially failed collective init."""
+    if isinstance(transport, api):
+        _close_transport(transport)
+    else:
+        release = getattr(api, "release", None)
+        if callable(release):
+            release(group)
+
+
 def _is_simulated_group(group) -> bool:
     """Return True for fake or non-c10d groups that have no real EP peers."""
     if not isinstance(group, dist.ProcessGroup):
@@ -89,6 +99,7 @@ def _validate_config(config, groups):
         or config.moe_shared_expert_overlap
         or config.overlap_moe_expert_parallel_comm
         or config.overlap_dispatch_backward_with_experts_wgrad
+        or config.moe_shortcut_parallel
         or config.moe_virtual_expert_load_balance
         or config.batch_invariant_mode
         or config.moe_ep_invariant_combine
@@ -137,11 +148,14 @@ def _agree(group, value):
     return store.multi_get(keys)
 
 
-def select_moe_transport(config, pg_collection):
+def select_moe_transport(config, pg_collection, *, collective: bool = False):
     """Bind the launch-time transport policy once per EP group.
 
-    All ranks construct the same layers. Environment and transport settings
-    must remain fixed until the group is destroyed.
+    Default disabled mode (``0`` or unset) is noncollective so a rank can
+    construct a native MoE layer independently. Pass ``collective=True`` for
+    an explicit coordinated policy vote across all EP ranks. When enabled
+    (``1``), all ranks construct the same layers and settings must remain
+    fixed until the group is destroyed.
     """
     group = pg_collection.ep
     mode = os.environ.get(_MODE, "0")
@@ -161,6 +175,8 @@ def select_moe_transport(config, pg_collection):
         if transport is not None:
             _validate_config(config, pg_collection)
         return transport
+    if mode == "0" and not collective:
+        return None
 
     error = None
     try:
@@ -188,9 +204,13 @@ def select_moe_transport(config, pg_collection):
             error = exc
         # Never publish a successful result if another rank failed to initialize.
         failures = _agree(group, b"error" if error is not None else b"ok")
-        if error is not None:
-            raise error
         if b"error" in failures:
+            try:
+                _release_failed_init(api, transport, group)
+            except Exception:
+                pass
+            if error is not None:
+                raise error
             raise RuntimeError(f"An EP rank failed to initialize {_MODE}")
 
     _transports[group] = transport

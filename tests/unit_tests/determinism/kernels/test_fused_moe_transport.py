@@ -84,8 +84,15 @@ def test_disabled_without_te(monkeypatch, mode, policy):
     agree = Mock(return_value=[b"0"] * 8)
     monkeypatch.setattr(backends, "_agree", agree)
     config, groups = policy, _groups()
+    # Default disabled construction must stay noncollective across all dispatcher types.
+    for dispatcher in ("alltoall", "allgather", "flex"):
+        candidate = copy.copy(config)
+        candidate.moe_token_dispatcher_type = dispatcher
+        assert backends.select_moe_transport(candidate, groups) is None
+    agree.assert_not_called()
+    # Explicit coordinated selection still runs one policy vote per EP group.
     for _ in range(2):
-        assert backends.select_moe_transport(copy.copy(config), groups) is None
+        assert backends.select_moe_transport(copy.copy(config), groups, collective=True) is None
     agree.assert_called_once_with(groups.ep, b"0")
 
 
@@ -96,10 +103,55 @@ def test_required_api_and_remote_failure(monkeypatch, policy):
     monkeypatch.setitem(sys.modules, "transformer_engine.pytorch.ep", None)
     with pytest.raises(RuntimeError, match=_MODE):
         backends.select_moe_transport(config, groups)
+    shortcut_cfg = copy.copy(config)
+    shortcut_cfg.moe_shortcut_parallel = True
+    with pytest.raises(RuntimeError, match="does not support"):
+        backends.select_moe_transport(shortcut_cfg, groups)
     monkeypatch.setenv(_MODE, "0")
     monkeypatch.setattr(backends, "_agree", lambda group, value: [value, b"1"])
     with pytest.raises(RuntimeError, match="Inconsistent"):
+        backends.select_moe_transport(config, groups, collective=True)
+
+
+def test_peer_init_failure_closes_local_transport(monkeypatch, policy):
+    config, groups = policy, _groups()
+    monkeypatch.setenv(_MODE, "1")
+
+    class _FakeTransport:
+        API_VERSION = 2
+
+        def __init__(self):
+            self.closed = False
+
+        @staticmethod
+        def is_supported(**kwargs):
+            return True
+
+        @classmethod
+        def try_create(cls, **kwargs):
+            return created
+
+        def try_dispatch(self, tokens, *, routing_map, probs):
+            return None
+
+        def combine(self, expert_output, *, handle):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    created = _FakeTransport()
+    monkeypatch.setitem(
+        sys.modules,
+        "transformer_engine.pytorch.ep",
+        SimpleNamespace(FusedMoETransport=_FakeTransport),
+    )
+    votes = iter([[b"1"] * 8, [b"ok"] * 7 + [b"error"]])
+    monkeypatch.setattr(backends, "_agree", lambda group, value: next(votes))
+    with pytest.raises(RuntimeError, match=_MODE):
         backends.select_moe_transport(config, groups)
+    assert created.closed
+    assert groups.ep not in backends._transports
 
 
 @pytest.mark.parametrize("kind", ["converter_fake", "fake_backend"])
@@ -239,9 +291,14 @@ def sail_ep8():
 @pytest.mark.timeout(180)
 def test_collective_selection(sail_ep8, monkeypatch):
     config = _config()
+    # A single rank can construct a disabled native MoE layer without peers.
+    monkeypatch.setenv(_MODE, "0")
+    if dist.get_rank() == 0:
+        assert backends.select_moe_transport(config, sail_ep8) is None
+    dist.barrier(group=sail_ep8.ep)
     monkeypatch.setenv(_MODE, "0" if dist.get_rank() == 3 else "1")
     with pytest.raises(RuntimeError, match=_MODE):
-        backends.select_moe_transport(config, sail_ep8)
+        backends.select_moe_transport(config, sail_ep8, collective=True)
     monkeypatch.setenv(_MODE, "1")
     with monkeypatch.context() as patch:
         if dist.get_rank() == 3:

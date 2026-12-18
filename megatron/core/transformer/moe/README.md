@@ -338,9 +338,12 @@ After routing, tokens are **dispatched** to the GPU hosting the assigned expert.
 
 Set `NVTE_MOE_FUSED_TRANSPORT=1` on every EP rank before you construct the model.
 Use the same configuration and group on all ranks for the model lifetime.
-The default (`0`) keeps the native dispatcher and works without the new TE API.
-The ranks agree on the selection at initialization. A request for `1` fails if any
-rank lacks Transformer Engine's `FusedMoETransport` API v2 or cannot use it.
+The default (`0`) keeps native MoE construction noncollective and works without
+the new TE API. When enabled (`1`), the ranks agree on the selection at
+initialization, and initialization fails if any rank lacks Transformer Engine's
+`FusedMoETransport` API v2 or cannot use it. Call
+`select_moe_transport(..., collective=True)` when you also want a coordinated
+policy check in disabled mode.
 
 Use one SAIL node with EP8, TP and expert TP of 1, BF16, hidden size 2048,
 256 experts, top-8 routing, FP32 router probabilities and fused permutation.
