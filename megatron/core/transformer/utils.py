@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Utilities for transformer layers."""
 
@@ -14,6 +14,7 @@ import torch
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, StateDict
 from megatron.core.jit import jit_fuser
+from megatron.core.report_tags import report_phase_scope, report_phase_snapshot
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.utils import (
     get_pg_rank,
@@ -664,6 +665,34 @@ def use_te_checkpoint_for_core_attention(config: 'TransformerConfig') -> bool:
     return getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
 
 
+def track_checkpoint_phase(function: Callable[..., Any]) -> Callable[..., Any]:
+    """Separate first-pass forward from TE checkpoint recompute for phase hooks.
+
+    Create one wrapper per checkpoint invocation; the first call is treated as
+    forward and subsequent calls as recompute. A failed first call is reset.
+    """
+    state = {"forward_identity": None, "called": False}
+
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        if not state["called"]:
+            state["forward_identity"] = report_phase_snapshot()
+            try:
+                result = function(*args, **kwargs)
+            except BaseException:
+                state["forward_identity"] = None
+                raise
+            state["called"] = True
+            return result
+        from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+        phase = "unknown" if is_graph_capturing() else "recompute"
+        with report_phase_scope(phase, saved=state["forward_identity"]):
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
 def core_attention_checkpoint(
     function: Callable[..., Any],
     config: 'TransformerConfig',
@@ -680,7 +709,11 @@ def core_attention_checkpoint(
         from megatron.core.extensions.transformer_engine import te_checkpoint
 
         return te_checkpoint(
-            function, False, tensor_parallel.random.get_cuda_rng_tracker, tp_group, *args
+            track_checkpoint_phase(function),
+            False,
+            tensor_parallel.random.get_cuda_rng_tracker,
+            tp_group,
+            *args,
         )
     return tensor_parallel.checkpoint(function, False, *args)
 
@@ -718,7 +751,7 @@ def precision_aware_checkpoint(
         from megatron.core.extensions.transformer_engine import te_checkpoint
 
         return te_checkpoint(
-            function,
+            track_checkpoint_phase(function),
             distribute_saved_activations,
             tensor_parallel.random.get_cuda_rng_tracker,
             tp_group,

@@ -4,6 +4,7 @@
 
 import torch
 
+from megatron.core.module_backward_nvtx import register_module_backward_nvtx
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 
 
@@ -24,6 +25,7 @@ class TEPPUMegaMoE(MegakernelBackend):
         self.num_local_experts = num_local_experts
         # The enclosing MoELayer registers these parameters and owns their checkpoint keys.
         self._expert_modules = (routed_experts,)
+        register_module_backward_nvtx(self, "decoder.moe.experts")
 
     def forward(self, hidden_states, probs, routing_map):
         """Compact the router's selected expert IDs, retaining valid zero-weight routes."""

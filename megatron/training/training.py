@@ -112,6 +112,7 @@ from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
+from megatron.core.report_tags import report_stage
 from megatron.core.rerun_state_machine import (
     RerunDataIterator,
     RerunMode,
@@ -5404,7 +5405,9 @@ def train_step(
         else nullcontext()
     )
     with _opt_cm as _opt_span:
-        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+        update_successful, grad_norm, num_zeros_in_grad = report_stage(
+            "training.optimizer.step", "optimizer", optimizer.step
+        )
         if _opt_span is not None:
             _otel_set_attrs(_opt_span, {"megatron.update_successful": bool(update_successful)})
 

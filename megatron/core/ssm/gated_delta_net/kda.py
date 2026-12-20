@@ -37,7 +37,7 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import use_te_checkpoint
+from megatron.core.transformer.utils import track_checkpoint_phase, use_te_checkpoint
 from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
 
 try:
@@ -685,7 +685,7 @@ class KimiDeltaAttention(_GDNBase):
                 from megatron.core.extensions.transformer_engine import te_checkpoint
 
                 out, out_bias = te_checkpoint(
-                    _checkpointed_compute,
+                    track_checkpoint_phase(_checkpointed_compute),
                     False,
                     tensor_parallel.random.get_cuda_rng_tracker,
                     active_pg_collection.tp,

@@ -24,7 +24,13 @@ from megatron.core.process_groups_config import (
     MultiModuleProcessGroupCollection,
     ProcessGroupCollection,
 )
-from megatron.core.transformer.cuda_graphs import create_cudagraphs, set_current_microbatch
+from megatron.core.report_tags import report_phase_scope
+from megatron.core.transformer.cuda_graphs import (
+    create_cudagraphs,
+    is_graph_capturing,
+    is_graph_warmup,
+    set_current_microbatch,
+)
 from megatron.core.transformer.moe.paged_stash import paged_stash_reset
 from megatron.core.transformer.moe.router import MoEAuxLossAutoScaler
 from megatron.core.utils import (
@@ -418,6 +424,7 @@ def forward_step(
     current_microbatch=None,
     vp_stage=None,
     is_last_stage=True,
+    pp_group=None,
 ):
     """Forward step for passed-in model.
 
@@ -478,6 +485,7 @@ def forward_step(
             Defaults to None.
         is_first_microbatch (bool, optional):
             Whether it is the first microbatch. Defaults to False.
+        pp_group: Caller pipeline group for metadata identity; None remains unknown.
         current_microbatch (int, optional):
             The current microbatch. Defaults to None.
         vp_stage (int, optional):
@@ -525,12 +533,18 @@ def forward_step(
     else:
         context_manager = contextlib.nullcontext()
     with context_manager:
-        if checkpoint_activations_microbatch is None:
-            output_tensor, loss_func = forward_step_func(data_iterator, model)
-        else:
-            output_tensor, loss_func = forward_step_func(
-                data_iterator, model, checkpoint_activations_microbatch
-            )
+        with report_phase_scope(
+            "unknown" if is_graph_capturing() or is_graph_warmup() else "forward",
+            microbatch=current_microbatch,
+            vp_stage=vp_stage,
+            pp_group=pp_group,
+        ):
+            if checkpoint_activations_microbatch is None:
+                output_tensor, loss_func = forward_step_func(data_iterator, model)
+            else:
+                output_tensor, loss_func = forward_step_func(
+                    data_iterator, model, checkpoint_activations_microbatch
+                )
     output_tensor, num_tokens = forward_step_calc_loss(
         model,
         output_tensor,
@@ -589,10 +603,11 @@ def backward_step(input_tensor, output_tensor, output_tensor_grad, config):
     # This results in a tensor that does not require gradients.
     # In such cases, we intentionally skip the backward pass while preserving zero gradients.
     if output_tensor[0].requires_grad:
-        if config.deallocate_pipeline_outputs:
-            custom_backward(output_tensor[0], output_tensor_grad[0])
-        else:
-            torch.autograd.backward(output_tensor[0], grad_tensors=output_tensor_grad[0])
+        with report_phase_scope("unknown"):
+            if config.deallocate_pipeline_outputs:
+                custom_backward(output_tensor[0], output_tensor_grad[0])
+            else:
+                torch.autograd.backward(output_tensor[0], grad_tensors=output_tensor_grad[0])
 
     # Collect the grad of the input_tensor.
     input_tensor_grad = [None]
@@ -825,6 +840,7 @@ def forward_backward_no_pipelining(
                     collect_non_loss_data,
                     is_first_microbatch=check_first_val_step(first_val_step, forward_only, i == 0),
                     current_microbatch=i,
+                    pp_group=getattr(pg_collection, "pp", None),
                 )
                 total_num_tokens += num_tokens
                 if not forward_only:
@@ -852,6 +868,7 @@ def forward_backward_no_pipelining(
                 first_val_step, forward_only, num_microbatches == 1
             ),
             current_microbatch=num_microbatches - 1,
+            pp_group=getattr(pg_collection, "pp", None),
         )
 
         total_num_tokens += num_tokens
@@ -1567,6 +1584,7 @@ def forward_backward_pipelining_with_interleaving(
             current_microbatch=microbatch_id,
             vp_stage=model_chunk_id,
             is_last_stage=_is_vp_last_stage(vp_stage=model_chunk_id) and is_pp_last_stage(pp_group),
+            pp_group=pp_group,
         )
 
         forward_step_helper_postprocess(model_chunk_id, output_tensor, num_tokens)
@@ -2609,6 +2627,7 @@ def forward_backward_pipelining_without_interleaving(
             is_first_microbatch=check_first_val_step(first_val_step, forward_only, i == 0),
             current_microbatch=i,
             is_last_stage=p2p_communicator.is_pp_last_stage,
+            pp_group=getattr(p2p_communicator, "pp_group", None),
         )
         p2p_communicator.send_forward(output_tensor, p2p_communicator.is_pp_last_stage)
         total_num_tokens += num_tokens
@@ -2657,6 +2676,7 @@ def forward_backward_pipelining_without_interleaving(
             ),
             current_microbatch=i + num_warmup_microbatches,
             is_last_stage=p2p_communicator.is_pp_last_stage,
+            pp_group=getattr(p2p_communicator, "pp_group", None),
         )
         total_num_tokens += num_tokens
 

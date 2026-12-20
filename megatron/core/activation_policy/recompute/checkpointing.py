@@ -21,6 +21,7 @@ from torch.utils.checkpoint import detach_variable
 from torch.utils.cpp_extension import load_inline
 from typing_extensions import TypeVarTuple, Unpack
 
+from megatron.core.report_tags import report_phase_scope, report_phase_snapshot
 from megatron.core.tensor_observation import suspend_tensor_observations
 from megatron.core.utils import safely_set_viewless_tensor_data
 
@@ -198,6 +199,7 @@ class CheckpointFunction(torch.autograd.Function):
             if ctx.fp8
             else contextlib.nullcontext()
         )
+        ctx._report_forward_identity = report_phase_snapshot()
         with torch.no_grad(), fwd_ctx:
             outputs = run_function(*args)
 
@@ -263,7 +265,11 @@ class CheckpointFunction(torch.autograd.Function):
                 recompute_ctx,
                 suspend_tensor_observations(),
             ):
-                outputs = ctx.run_function(*detached_inputs)
+                with report_phase_scope(
+                    "unknown" if is_graph_capturing() else "recompute",
+                    saved=getattr(ctx, "_report_forward_identity", None),
+                ):
+                    outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
             outputs = (outputs,)
@@ -272,7 +278,8 @@ class CheckpointFunction(torch.autograd.Function):
         outputs, args = zip(
             *filter(lambda x: torch.is_tensor(x[0]) and x[0].requires_grad, zip(outputs, args))
         )
-        torch.autograd.backward(outputs, args)
+        with report_phase_scope("unknown"):
+            torch.autograd.backward(outputs, args)
         grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
 
         _unset_checkpointing()
@@ -429,6 +436,7 @@ class _RecomputeRegion:
     ) -> None:
         self.state: Optional[_RegionState] = None
         self._function = function
+        self._report_forward_identity = None
         self._layout = _ArgLayout(args)
         # Taken before the function draws any random number. The snapshot is per checkpoint,
         # not per recompute group, and has to stay that way: each checkpoint's recompute must
@@ -460,6 +468,7 @@ class _RecomputeRegion:
 
     def run_without_graph(self, tensors: tuple):
         """Body of the forward pass, called from `_RegionFunction.forward`."""
+        self._report_forward_identity = report_phase_snapshot()
         with torch.no_grad(), self._te_context.first_pass():
             return self._function(*self._layout.rebuild(tensors))
 
@@ -508,7 +517,11 @@ class _RecomputeRegion:
         with _tp_random()._fork_rng():
             _tp_random()._set_all_rng_states(*self._rng_states)
             with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
-                outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
+                with report_phase_scope(
+                    "unknown" if is_graph_capturing() else "recompute",
+                    saved=getattr(self, "_report_forward_identity", None),
+                ):
+                    outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
 
         if self._output_slot is not None:
             if len(outputs) != 1:
@@ -982,9 +995,14 @@ def core_attention_checkpoint(
     """
     if use_te_checkpoint_for_core_attention(config):
         from megatron.core.extensions.transformer_engine import te_checkpoint
+        from megatron.core.transformer.utils import track_checkpoint_phase
 
         return te_checkpoint(
-            function, False, tensor_parallel.random.get_cuda_rng_tracker, tp_group, *args
+            track_checkpoint_phase(function),
+            False,
+            tensor_parallel.random.get_cuda_rng_tracker,
+            tp_group,
+            *args,
         )
     return tensor_parallel.checkpoint(function, False, *args)
 
@@ -1020,9 +1038,10 @@ def precision_aware_checkpoint(
     if use_te_checkpoint(config):
         # Imported lazily to avoid a circular import.
         from megatron.core.extensions.transformer_engine import te_checkpoint
+        from megatron.core.transformer.utils import track_checkpoint_phase
 
         return te_checkpoint(
-            function,
+            track_checkpoint_phase(function),
             distribute_saved_activations,
             tensor_parallel.random.get_cuda_rng_tracker,
             tp_group,

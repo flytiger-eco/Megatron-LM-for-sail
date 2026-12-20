@@ -36,6 +36,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.report_tags import report_invoke as _report_invoke
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.attention_output_gate import apply_attention_output_gate
 from megatron.core.transformer.identity_op import IdentityOp
@@ -707,6 +708,89 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
 
         return hidden_states
 
+    def _core_attention_nominal_work(
+        self, query, key, value, attention_mask, attn_mask_type, attention_bias, packed_seq_params
+    ):
+        result = {
+            "schema": "mcore-core-attention-nominal-work-v1",
+            "status": "unknown",
+            "flops": None,
+            "formula_ref": (
+                "megatron.training.training.num_floating_point_operations.attn_layer_flops"
+            ),
+            "formula_term": "causal_core_attention",
+            "source": "2 * seqlen_squared_sum * num_heads * kv_channels",
+            "inputs": {
+                "query_shape": None,
+                "key_shape": None,
+                "value_shape": None,
+                "context_parallel_size": None,
+                "attn_mask_type": None,
+            },
+            "assumptions": [
+                "forward_equivalent_only",
+                "mcore_causal_nominal_core_not_backend_arithmetic",
+                "no_training_factor_or_world_size_division",
+                "not_model_useful_flops",
+                "dropout_softmax_rope_norm_gates_cp_work_excluded",
+            ],
+            "reason": "metadata_unavailable",
+        }
+        try:
+            shapes = [tuple(tensor.shape) for tensor in (query, key, value)]
+            for name, shape in zip(("query_shape", "key_shape", "value_shape"), shapes):
+                result["inputs"][name] = [dim if type(dim) is int else None for dim in shape]
+            config = getattr(self, "config", None)
+            cp_size = getattr(config, "context_parallel_size", None)
+            mask_name = getattr(attn_mask_type, "name", None)
+            result["inputs"]["context_parallel_size"] = cp_size if type(cp_size) is int else None
+            result["inputs"]["attn_mask_type"] = mask_name if type(mask_name) is str else None
+        except Exception:
+            return result
+        if type(cp_size) is not int or cp_size != 1:
+            result["reason"] = "context_parallel_size_not_one_or_missing"
+            return result
+        try:
+            window_keys = causal_window_max_keys(config, getattr(self, "layer_number", None))
+        except Exception:
+            result["reason"] = "metadata_unavailable"
+            return result
+        if window_keys is not None:
+            result["reason"] = "sliding_window_not_covered"
+            return result
+        if (
+            attention_mask is not None
+            or attention_bias is not None
+            or packed_seq_params is not None
+        ):
+            result["reason"] = "mask_bias_or_packed_metadata_present"
+            return result
+        if type(mask_name) is not str or mask_name != "causal":
+            result["reason"] = "explicit_causal_mask_not_established"
+            return result
+        if any(len(shape) != 4 for shape in shapes):
+            result["reason"] = "shape_not_four_dimensional_sbhd"
+            return result
+        if any(type(dim) is not int or dim <= 0 for shape in shapes for dim in shape):
+            result["reason"] = "shape_dimension_not_positive_python_int"
+            return result
+        q_shape, k_shape, v_shape = shapes
+        if q_shape[:2] != k_shape[:2] or q_shape[:2] != v_shape[:2]:
+            result["reason"] = "sequence_or_batch_mismatch"
+            return result
+        if q_shape[3] != k_shape[3] or q_shape[3] != v_shape[3]:
+            result["reason"] = "head_dim_mismatch"
+            return result
+        if k_shape[2] != v_shape[2] or q_shape[2] % k_shape[2] != 0:
+            result["reason"] = "kv_heads_mismatch_or_query_heads_not_divisible"
+            return result
+        sequence, batch, query_heads, head_dim = q_shape
+        result["status"] = "conditional_nominal_forward"
+        result["flops"] = 2 * batch * sequence * sequence * query_heads * head_dim
+        result["assumptions"].append("no_padding_assumed_runtime_unverified")
+        result["reason"] = "conditions_met_runtime_unverified"
+        return result
+
     def _run_core_attention(
         self,
         query,
@@ -719,15 +803,21 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         **extra_kwargs,
     ):
         """Run the configured core attention module."""
-        return apply_module(self.core_attention)(
-            query,
-            key,
-            value,
-            attention_mask,
-            attn_mask_type=attn_mask_type,
-            attention_bias=attention_bias,
-            packed_seq_params=packed_seq_params,
-            **extra_kwargs,
+        return _report_invoke(
+            "decoder.core_attention",
+            apply_module(self.core_attention),
+            (query, key, value, attention_mask),
+            dict(
+                attn_mask_type=attn_mask_type,
+                attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params,
+                **extra_kwargs,
+            ),
+            self,
+            "op",
+            lambda: self._core_attention_nominal_work(
+                query, key, value, attention_mask, attn_mask_type, attention_bias, packed_seq_params
+            ),
         )
 
     def _allocate_memory(self, inference_max_sequence_length, batch_size, dim, dtype):
@@ -1975,15 +2065,27 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             if inference_context is None or inference_context.is_static_batching():
                 # Static batching attention kernel.
                 with core_attn_manager as query:
-                    core_attn_out = apply_module(self.core_attention)(
-                        query,
-                        key,
-                        value,
-                        attention_mask,
-                        attn_mask_type=attn_mask_type,
-                        attention_bias=attention_bias,
-                        packed_seq_params=packed_seq_params,
-                        **core_attention_extra_kwargs,
+                    core_attn_out = _report_invoke(
+                        "decoder.core_attention",
+                        apply_module(self.core_attention),
+                        (query, key, value, attention_mask),
+                        dict(
+                            attn_mask_type=attn_mask_type,
+                            attention_bias=attention_bias,
+                            packed_seq_params=packed_seq_params,
+                            **core_attention_extra_kwargs,
+                        ),
+                        self,
+                        "op",
+                        lambda: self._core_attention_nominal_work(
+                            query,
+                            key,
+                            value,
+                            attention_mask,
+                            attn_mask_type,
+                            attention_bias,
+                            packed_seq_params,
+                        ),
                     )
 
             else:
