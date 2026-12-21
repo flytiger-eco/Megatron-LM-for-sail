@@ -1,4 +1,4 @@
-"""Bridge MCore dropless top-k routing to the V900 TE MegaMoE training op."""
+"""Bridge MCore dropless top-k routing to TE BF16 or MXFP8 MegaMoE."""
 
 import weakref
 
@@ -10,15 +10,19 @@ from megatron.core.enums import Fp8Recipe
 from .backend import MegakernelBackend
 
 
-class TEMXFP8MegaMoE(MegakernelBackend):
+class TEMegaMoE(MegakernelBackend):
     """Keep the original router, shared expert and per-expert Parameter objects."""
 
     def __init__(self, config, ep_group, routed_experts, num_local_experts):
         super().__init__()
+        self.bf16 = config.moe_megakernel_backend == "te_bf16"
+        if self.bf16:
+            if ep_group.size() != 8 or config.fp8 or config.fp4:
+                raise ValueError("te_bf16 requires EP8 without FP8 or FP4")
+        elif config.fp8 != "e4m3" or config.fp8_recipe != Fp8Recipe.mxfp8:
+            raise ValueError("te_mxfp8 requires MXFP8 E4M3")
         if not (
-            config.fp8 == "e4m3"
-            and config.fp8_recipe == Fp8Recipe.mxfp8
-            and config.params_dtype == torch.bfloat16
+            config.params_dtype == torch.bfloat16
             and config.moe_grouped_gemm
             and config.gated_linear_unit
             and config.activation_func is F.silu
@@ -37,8 +41,7 @@ class TEMXFP8MegaMoE(MegakernelBackend):
             and not config.fp8_param
         ):
             raise ValueError(
-                "te_mxfp8 requires eager TP1/EP1 or EP8 dropless bias-free SwiGLU, "
-                "MXFP8 E4M3 and split BF16 expert weights"
+                "TE MegaMoE requires eager TP1, dropless bias-free SwiGLU and split BF16 weights"
             )
         self._experts = weakref.ref(routed_experts)
         self.count = num_local_experts
@@ -48,7 +51,10 @@ class TEMXFP8MegaMoE(MegakernelBackend):
         self.clamp = config.activation_func_clamp_value
 
     def forward(self, hidden_states, probs, routing_map, padding_mask=None):
-        from transformer_engine.pytorch import mxfp8_mega_moe
+        if self.bf16:
+            from transformer_engine.pytorch import bf16_mega_moe as mega_moe
+        else:
+            from transformer_engine.pytorch import mxfp8_mega_moe as mega_moe
 
         experts = self._experts()
         x = hidden_states.reshape(-1, hidden_states.size(-1))
@@ -62,7 +68,10 @@ class TEMXFP8MegaMoE(MegakernelBackend):
         weights = probs.reshape_as(routes).gather(1, ids).float() * live
         fc1 = [getattr(experts.linear_fc1, f"weight{i}") for i in range(self.count)]
         fc2 = [getattr(experts.linear_fc2, f"weight{i}") for i in range(self.count)]
-        result = mxfp8_mega_moe(
+        result = mega_moe(
             x, ids.int(), weights, fc1, fc2, ep_group=self.ep_group, clamp_value=self.clamp
         )
         return result.view_as(hidden_states)
+
+
+TEMXFP8MegaMoE = TEMegaMoE

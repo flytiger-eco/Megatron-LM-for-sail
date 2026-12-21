@@ -883,7 +883,7 @@ class TransformerConfig(ModelParallelConfig):
 
     moe_megakernel_backend: Optional[str] = None
     """Optional backend that replaces MoE dispatch, expert computation, and combine.
-    Supported values: None, "te_mxfp8" (V900 eager MegaMoE), "cutemok" (CuTe MoK;
+    Supported values: None, "te_bf16" (EP8), "te_mxfp8" (V900 eager MegaMoE), "cutemok" (CuTe MoK;
     NVIDIA/cudnn-frontend#2767) and the deprecated "mok", which runs as "cutemok" when CuTe MoK is
     available and otherwise through the standalone mok package, with a FutureWarning either way.
     When set, the megakernel owns dispatch/combine; moe_token_dispatcher_type and
@@ -2523,9 +2523,9 @@ class TransformerConfig(ModelParallelConfig):
                     f"moe_shared_expert_overlap only works with alltoall or flex token dispatcher."
                 )
 
-        if self.moe_megakernel_backend not in (None, "mok", "cutemok", "te_mxfp8"):
+        if self.moe_megakernel_backend not in (None, "mok", "cutemok", "te_mxfp8", "te_bf16"):
             raise ValueError(
-                "moe_megakernel_backend must be None, 'mok', 'cutemok' or 'te_mxfp8', got "
+                "moe_megakernel_backend must be None, 'mok', 'cutemok', 'te_bf16' or 'te_mxfp8', got "
                 f"{self.moe_megakernel_backend!r}"
             )
         if self.moe_megakernel_backend is None and self.moe_megakernel_backend_config:
