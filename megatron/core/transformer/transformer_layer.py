@@ -33,7 +33,6 @@ from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.report_tags import report_module
 from megatron.core.transformer.attention_residual import (
     AttentionResidual,
     attn_res_final_num_sources,
@@ -829,7 +828,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             )
         return self._run_cross_attention(hidden_states, context, context_mask, inference_context)
 
-    @report_module("decoder.attention")
     def _forward_attention(
         self,
         # PyTorch's full-backward hooks only track positional inputs. Pass the
@@ -1282,7 +1280,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         return hidden_states, context
 
     @copy_signature(_forward_attention)
-    @report_module("decoder.layer")
     def forward(self, hidden_states: Tensor, /, *args, **kwargs):
         """
         Perform a forward pass through the transformer layer.
@@ -1683,7 +1680,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             residual_stream_recompute_context=residual_stream_recompute_context,
         )
 
-    @report_module("decoder.mlp")
     def _run_mlp(
         self,
         pre_mlp_layernorm_output: Tensor,

@@ -36,7 +36,6 @@ from megatron.core.models.hybrid.shortcut_block import (
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
-from megatron.core.report_tags import report_call, report_module
 from megatron.core.ssm.context_parallel.chunkwise import build_packed_sequence_cp_metadata
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.tensor_observation import is_observing_tensor, observe_layer_residuals
@@ -1284,7 +1283,7 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
 
         # Final layer norm.
         if self.post_process and self.post_layer_norm:
-            hidden_states = self._forward_final_norm(hidden_states)
+            hidden_states = self.final_norm(hidden_states)
 
         # Ensure that the tensor passed between pipeline parallel stages is
         # viewless. See related notes in TransformerBlock and TransformerLayer
@@ -1303,10 +1302,6 @@ class HybridStack(ChunkCudaGraphBlockMixin, GraphableMegatronModule):
         if mtp_attn_res_sources is not None:
             return hidden_states, mtp_attn_res_sources
         return hidden_states
-
-    @report_module("decoder.final_norm")
-    def _forward_final_norm(self, hidden_states):
-        return report_call("decoder.final_norm.apply", self.final_norm, hidden_states, owner=self)
 
     def sharded_state_dict(
         self,

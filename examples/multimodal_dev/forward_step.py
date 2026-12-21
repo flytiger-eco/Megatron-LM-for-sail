@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import mpu
+from megatron.core.module_nvtx import module_function
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_pipeline_model_parallel_world_size,
@@ -20,7 +21,6 @@ from megatron.core.parallel_state import (
     is_pipeline_first_stage,
     is_pipeline_last_stage,
 )
-from megatron.core.report_tags import report_stage
 from megatron.core.rerun_state_machine import RerunState, get_rerun_state_machine
 from megatron.core.utils import get_attr_wrapped_model
 from megatron.training import get_args
@@ -376,6 +376,7 @@ def pack_or_pad_batch(
 # -------------------------------------------------------------------
 
 
+@module_function("training.dataloader.get_batch")
 def get_batch(
     data_iterator: Iterator[list[Dict[str, Any]]],
     vp_stage: Optional[int] = None,
@@ -498,13 +499,7 @@ def forward_step(data_iterator, model, return_schedule_plan=False, *, get_batch_
     """Forward step for multimodal_dev training."""
     vp_stage = get_attr_wrapped_model(model, "vp_stage")
     batch_provider = get_batch if get_batch_fn is None else get_batch_fn
-    batch = report_stage(
-        "training.dataloader.get_batch",
-        "dataloader",
-        batch_provider,
-        data_iterator,
-        vp_stage=vp_stage,
-    )
+    batch = batch_provider(data_iterator, vp_stage=vp_stage)
 
     args = get_args()
     record_vision_model_flops(args, model, batch)

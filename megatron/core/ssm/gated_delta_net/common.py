@@ -36,7 +36,6 @@ from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
     make_sharded_tensors_for_checkpoint,
     sharded_state_dict_default,
-    track_checkpoint_phase,
     use_te_checkpoint,
 )
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
@@ -596,7 +595,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                 from megatron.core.extensions.transformer_engine import te_checkpoint
 
                 return te_checkpoint(
-                    track_checkpoint_phase(_checkpointed_forward),
+                    _checkpointed_forward,
                     self.config.distribute_saved_activations,
                     get_cuda_rng_tracker,
                     self.pg_collection.tp,

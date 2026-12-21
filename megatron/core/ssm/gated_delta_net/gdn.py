@@ -28,12 +28,6 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.report_tags import (
-    report_call,
-    report_linear_call,
-    report_module,
-    report_norm_linear_call,
-)
 from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
     a2a_cp_to_hp,
@@ -55,7 +49,7 @@ from megatron.core.ssm.ops.gdp import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
-from megatron.core.transformer.utils import track_checkpoint_phase, use_te_checkpoint
+from megatron.core.transformer.utils import use_te_checkpoint
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
@@ -849,7 +843,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 from megatron.core.extensions.transformer_engine import te_checkpoint
 
                 out, out_bias = te_checkpoint(
-                    track_checkpoint_phase(_checkpointed_compute),
+                    _checkpointed_compute,
                     False,
                     tensor_parallel.random.get_cuda_rng_tracker,
                     active_pg_collection.tp,
@@ -881,7 +875,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
         return out, out_bias
 
-    @report_module("decoder.gdn")
     def _forward_compute(
         self,
         hidden_states,
@@ -899,14 +892,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         """Core GDN computation (in_proj -> conv1d -> gated_delta_rule -> norm -> out_proj)."""
         # Input projection
         nvtx_range_push(suffix="in_proj")
-        qkvzba, _ = report_norm_linear_call(
-            "decoder.gdn.in_proj", self.in_proj, hidden_states, owner=self
-        )
+        qkvzba, _ = self.in_proj(hidden_states)
         nvtx_range_pop(suffix="in_proj")
 
-        qkvzba, thd_cp_a2a_inv = report_call(
-            "decoder.gdn.cp_to_hp",
-            a2a_cp_to_hp,
+        qkvzba, thd_cp_a2a_inv = a2a_cp_to_hp(
             qkvzba,
             self.in_proj_split_sections,
             cp_size_headwise,
@@ -914,7 +903,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             cu_seqlens_q,
             seq_len_post_headwise,
             packed_seq_params,
-            owner=self,
         )
 
         offload_qkv = (
@@ -939,24 +927,19 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                     if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
                     else None
                 )
-                query, key, value, gate, beta, g = report_call(
-                    "decoder.gdn.fused_pre",
-                    self._fused_streamed_pre_gated_delta_rule,
+                query, key, value, gate, beta, g = self._fused_streamed_pre_gated_delta_rule(
                     qkvzba,
                     cu_seqlens_q=fused_cu_seqlens_q,
                     seq_idx=seq_idx,
                     cp_group=cp_group_chunkwise if cp_size_chunkwise > 1 else None,
                     cp_group_headwise=cp_group_headwise,
                     strict_runtime_validation=strict_runtime_validation,
-                    owner=self,
                 )
                 kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
                 nvtx_range_pop(suffix="fused_streamed_pre_gated_delta_rule")
             else:
                 nvtx_range_push(suffix="pre_gated_delta_rule")
-                query, key, value, gate, beta, g = report_call(
-                    "decoder.gdn.pre",
-                    self.pre_gated_delta_rule,
+                query, key, value, gate, beta, g = self.pre_gated_delta_rule(
                     qkvzba,
                     batch,
                     seq_len_post_headwise,
@@ -965,7 +948,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                     cu_seqlens_q,
                     chunkwise_cp_context,
                     packed_seq_params=packed_seq_params,
-                    owner=self,
                 )
                 kernel_inputs = {"q": query, "k": key, "v": value, "g": g, "beta": beta}
                 nvtx_range_pop(suffix="pre_gated_delta_rule")
@@ -989,10 +971,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         )
         with core_attn_manager as offload_input:
             kernel_inputs[offload_input_name or "q"] = offload_input
-            core_attn_out, _ = report_call(
-                "decoder.gdn.chunk",
-                self.gated_delta_rule,
-                owner=self,
+            core_attn_out, _ = self.gated_delta_rule(
                 **kernel_inputs,
                 initial_state=None,
                 output_final_state=False,
@@ -1006,10 +985,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         if self.recompute_norm_out and self.training:
             self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
             norm_func = partial(
-                report_call,
-                "decoder.gdn.norm_layout",
                 self._gated_norm_and_layout_restore,
-                owner=self,
                 thd_cp_a2a_inv=thd_cp_a2a_inv,
                 batch=batch,
                 seq_len=seq_len_post_headwise,
@@ -1022,9 +998,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             )
             norm_out = self.norm_out_checkpoint.checkpoint(norm_func, core_attn_out, gate)
         else:
-            norm_out = report_call(
-                "decoder.gdn.norm_layout",
-                self._gated_norm_and_layout_restore,
+            norm_out = self._gated_norm_and_layout_restore(
                 core_attn_out,
                 gate,
                 thd_cp_a2a_inv,
@@ -1036,7 +1010,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 cp_size_chunkwise,
                 cp_group_chunkwise,
                 cu_seqlens_q,
-                owner=self,
             )
 
         # Output projection
@@ -1047,9 +1020,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         )
         with out_proj_manager as norm_out:
             nvtx_range_push(suffix="out_proj")
-            out, out_bias = report_linear_call(
-                "decoder.gdn.out_proj", self.out_proj, norm_out, owner=self
-            )
+            out, out_bias = self.out_proj(norm_out)
             nvtx_range_pop(suffix="out_proj")
         out = out_proj_manager.group_offload(out)
 

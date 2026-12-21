@@ -3102,9 +3102,7 @@ def get_thd_batch_on_this_cp_rank(
 ######################
 
 _nvtx_enabled: bool = False  # Whether NVTX range profiling is enabled
-# Active NVTX range messages are per-thread: autograd backward hooks run on worker
-# threads and must not disturb a forward thread's stack.
-_nvtx_local = threading.local()
+_nvtx_range_messages: list[str] = []  # Messages associated with active NVTX ranges
 # Permanently pin the string object representing the name of each NVTX range.
 # These string objects may be created during CUDA graph capture.
 # If they are not pinned, the NVTX range names will be garbage-collected and nsys profile crashes.
@@ -3119,23 +3117,6 @@ def configure_nvtx_profiling(enabled: bool) -> None:
     """
     global _nvtx_enabled
     _nvtx_enabled = enabled
-    backward = sys.modules.get("megatron.core.module_backward_nvtx")
-    if enabled:
-        activate = getattr(backward, "activate_registered_backward_nvtx", None)
-        if callable(activate):
-            activate()
-    else:
-        deactivate = getattr(backward, "deactivate_registered_backward_nvtx", None)
-        if callable(deactivate):
-            deactivate()
-
-
-def _nvtx_range_stack():
-    stack = getattr(_nvtx_local, "messages", None)
-    if stack is None:
-        stack = []
-        _nvtx_local.messages = stack
-    return stack
 
 
 def _nvtx_range_get_func_path():
@@ -3173,7 +3154,7 @@ def nvtx_range_push(msg=None, suffix=None) -> None:
     msg = _nvtx_range_msg_pool.setdefault(msg, msg)
 
     # Track messages to ensure consistency when popping
-    _nvtx_range_stack().append(msg)
+    _nvtx_range_messages.append(msg)
 
     # Push NVTX range
     torch.cuda.nvtx.range_push(msg)
@@ -3194,17 +3175,15 @@ def nvtx_range_pop(msg=None, suffix=None) -> None:
     if suffix is not None:
         msg = f"{msg}.{suffix}"
 
-    # Update this thread's NVTX range messages and check for consistency
-    stack = _nvtx_range_stack()
-    if not stack:
+    # Update list of NVTX range messages and check for consistency
+    if not _nvtx_range_messages:
         raise RuntimeError("Attempted to pop NVTX range from empty stack")
-    last_msg = stack[-1]
+    last_msg = _nvtx_range_messages.pop()
     if msg is not None and msg != last_msg:
         raise ValueError(
             f"Attempted to pop NVTX range from stack with msg={msg}, "
             f"but last range has msg={last_msg}"
         )
-    stack.pop()
 
     # Pop NVTX range
     torch.cuda.nvtx.range_pop()

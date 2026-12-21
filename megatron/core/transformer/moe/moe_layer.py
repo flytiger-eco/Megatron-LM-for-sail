@@ -1,9 +1,8 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from __future__ import annotations
 
 import math
-import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Optional, Protocol
@@ -19,10 +18,8 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
 )
 from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_routed_nvfp4
 from megatron.core.inference.utils import InferenceMode
-from megatron.core.module_backward_nvtx import register_module_backward_nvtx
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
-from megatron.core.report_tags import report_call
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -564,16 +561,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # Setup events and streams for delayed wgrad computation.
         self.setup_delayed_wgrad_for_dispatch_backward_overlap()
 
-        # Module-level backward NVTX ranges stay in Megatron, independent of
-        # the underlying GroupedGEMM or MegaMoE implementation.
-        register_module_backward_nvtx(self, "decoder.moe")
-        register_module_backward_nvtx(self.experts, "decoder.moe.experts")
-        shared_experts = getattr(self, "shared_experts", None)
-        if shared_experts is not None:
-            register_module_backward_nvtx(shared_experts, "decoder.moe.shared")
-        if self.megakernel_experts is not None:
-            register_module_backward_nvtx(self.megakernel_experts, "decoder.moe.experts")
-
     def _setup_inference_mode(self, pg_collection):
         """Set up inference-optimized token dispatcher.
 
@@ -923,80 +910,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
 
-    def _moe_implementation_resolver(self):
-        """Memoize the implementation identity per MoELayer instance."""
-        cached_resolver = getattr(self, "_report_moe_implementation_resolver_fn", None)
-        if cached_resolver is not None:
-            return cached_resolver
-        cache = {}
-
-        def resolve():
-            if "value" not in cache:
-                value = getattr(self, "_report_moe_implementation", None)
-                if value is None:
-                    resolver = getattr(self, "_moe_implementation_name", None)
-                    value = resolver() if callable(resolver) else None
-                    try:
-                        self._report_moe_implementation = value
-                    except Exception:
-                        pass
-                cache["value"] = value
-            return cache["value"]
-
-        try:
-            self._report_moe_implementation_resolver_fn = resolve
-        except Exception:
-            pass
-        return resolve
-
-    def _moe_implementation_name(self):
-        """Return a fixed implementation identity without reading tensor values."""
-        config = getattr(self, "config", None)
-        backend = getattr(config, "moe_megakernel_backend", None)
-        if backend == "te_ppu_rtc":
-            return "te_mega_moe"
-        if backend is not None:
-            return f"moe_megakernel_{backend}"
-        experts = getattr(self, "experts", None)
-        if experts is None:
-            return None
-        try:
-            from megatron.core.transformer.moe.experts import TEGroupedMLP
-
-            grouped = isinstance(experts, TEGroupedMLP) or "TEGroupedMLP" in type(experts).__name__
-        except Exception:
-            grouped = "TEGroupedMLP" in type(experts).__name__
-        if not grouped:
-            return "mcore_sequential_mlp"
-        # Mirrors Transformer Engine grouped GEMM selection in cublaslt_gemm.cu.
-        raw = os.environ.get("NVTE_USE_CUTLASS_GROUPED_GEMM")
-        try:
-            use_cutlass = int(raw) if raw is not None else -1
-        except ValueError:
-            use_cutlass = -1
-        rtc = os.environ.get("NVTE_USE_CUTLASS_GROUPED_GEMM_RTC")
-        use_rtc = (
-            True if rtc is None else rtc.strip().lower() not in ("", "0", "false", "no", "off")
-        )
-        capability = None
-        try:
-            if torch.cuda.is_available():
-                capability = torch.cuda.get_device_capability()
-        except Exception:
-            capability = None
-        if capability is None:
-            is_ppu, is_hopper, auto_rtc = False, False, False
-        else:
-            capability = tuple(capability)
-            is_ppu = capability in ((8, 0), (8, 9))
-            is_hopper = capability == (9, 0)
-            auto_rtc = capability == (8, 9) and use_rtc
-        if use_cutlass == 0 or (use_cutlass < 0 and not auto_rtc) or not (is_ppu or is_hopper):
-            return "te_cublas_grouped_gemm"
-        if use_rtc and is_ppu:
-            return "te_rtc_cutlass_grouped_gemm"
-        return "te_nvte_cutlass_grouped_gemm"
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1049,67 +962,27 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 padding_mask = self._align_batch_first_to_sequence_parallel(
                     padding_mask, hidden_states
                 )
-                implementation = self._moe_implementation_resolver()
                 shared_output = None
                 if not self.megakernel_fuses_shared_expert:
-                    shared_output = report_call(
-                        "decoder.moe.shared",
-                        self.shared_experts_compute,
-                        hidden_states,
-                        owner=self,
-                        implementation=implementation,
-                    )
-                probs, routing_map = report_call(
-                    "decoder.moe.route",
-                    self.route,
+                    shared_output = self.shared_experts_compute(hidden_states)
+                probs, routing_map = self.route(
                     hidden_states,
                     padding_mask,
                     input_ids,
                     packed_seq_params=packed_seq_params,
                     replay_topk_idx=replay_topk_idx,
-                    owner=self,
-                    implementation=implementation,
                 )
                 # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
                 # them.
                 if self.megakernel_fuses_shared_expert:
-                    return report_call(
-                        "decoder.moe.experts",
-                        apply_module(self.megakernel_experts),
-                        hidden_states,
-                        probs,
-                        routing_map,
-                        padding_mask,
-                        owner=self,
-                        implementation=implementation,
+                    return apply_module(self.megakernel_experts)(
+                        hidden_states, probs, routing_map, padding_mask
                     )
-                hidden_states, probs = report_call(
-                    "decoder.moe.preprocess",
-                    self.preprocess,
-                    hidden_states,
-                    probs,
-                    routing_map,
-                    owner=self,
-                    implementation=implementation,
+                hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
+                output = apply_module(self.megakernel_experts)(
+                    hidden_states, probs, routing_map, padding_mask
                 )
-                output = report_call(
-                    "decoder.moe.experts",
-                    apply_module(self.megakernel_experts),
-                    hidden_states,
-                    probs,
-                    routing_map,
-                    padding_mask,
-                    owner=self,
-                    implementation=implementation,
-                )
-                return report_call(
-                    "decoder.moe.postprocess",
-                    self.postprocess,
-                    output,
-                    shared_output,
-                    owner=self,
-                    implementation=implementation,
-                )
+                return self.postprocess(output, shared_output)
 
             if self.moe_layer_recompute and self.training:
                 output = precision_aware_checkpoint(
@@ -1122,56 +995,35 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
             shared_expert_output = None
-            implementation = self._moe_implementation_resolver()
             try:
                 if "route" in self.fwd_execution_map:
                     # preprocess rebinds hidden_states to the dispatch input (latent, flattened);
                     # the shared experts always consume the layer input.
                     layer_input = hidden_states
                     if not self.run_shared_experts_after_router:
-                        shared_expert_output = report_call(
-                            "decoder.moe.shared",
-                            self.shared_experts_compute,
-                            layer_input,
-                            owner=self,
-                            implementation=implementation,
-                        )
+                        shared_expert_output = self.shared_experts_compute(layer_input)
                     if self.config.log_moe_overload_factor and self.training:
                         self._overload_log_num_local_tokens = (
                             self._num_token_rows_from_moe_hidden_states(layer_input)
                         )
 
-                    probs, routing_map = report_call(
-                        "decoder.moe.route",
-                        self.route,
+                    probs, routing_map = self.route(
                         layer_input,
                         padding_mask,
                         input_ids,
                         packed_seq_params=packed_seq_params,
                         replay_topk_idx=replay_topk_idx,
-                        owner=self,
-                        implementation=implementation,
                     )
-                    hidden_states, probs = report_call(
-                        "decoder.moe.preprocess",
-                        self.preprocess,
+                    hidden_states, probs = self.preprocess(
                         layer_input,
                         probs,
                         routing_map,
                         padding_mask,
                         packed_seq_params=packed_seq_params,
-                        owner=self,
-                        implementation=implementation,
                     )
 
                     if self.run_shared_experts_after_router:
-                        shared_expert_output = report_call(
-                            "decoder.moe.shared",
-                            self.shared_experts_compute,
-                            layer_input,
-                            owner=self,
-                            implementation=implementation,
-                        )
+                        shared_expert_output = self.shared_experts_compute(layer_input)
                     if intermediate_tensors is not None:
                         return hidden_states, probs, shared_expert_output
 
@@ -1188,30 +1040,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 if intermediate_tensors is not None:
                     hidden_states, probs = intermediate_tensors
 
-                output, mlp_bias = report_call(
-                    "decoder.moe.experts",
-                    self.routed_experts_compute,
-                    *report_call(
-                        "decoder.moe.dispatch",
-                        self.dispatch,
-                        hidden_states,
-                        probs,
-                        owner=self,
-                        implementation=implementation,
-                    ),
-                    owner=self,
-                    implementation=implementation,
-                )
+                output, mlp_bias = self.routed_experts_compute(*self.dispatch(hidden_states, probs))
                 assert (
                     mlp_bias is None
                 ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
-                output = report_call(
-                    "decoder.moe.combine",
-                    self.combine,
-                    output,
-                    owner=self,
-                    implementation=implementation,
-                )
+                output = self.combine(output)
 
                 if intermediate_tensors is not None:
                     return output, mlp_bias
@@ -1220,14 +1053,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 if intermediate_tensors is not None:
                     output, shared_expert_output = intermediate_tensors
 
-                output = report_call(
-                    "decoder.moe.postprocess",
-                    self.postprocess,
-                    output,
-                    shared_expert_output,
-                    owner=self,
-                    implementation=implementation,
-                )
+                output = self.postprocess(output, shared_expert_output)
 
                 if intermediate_tensors is not None:
                     return output
