@@ -1261,8 +1261,8 @@ class CompressedSparseAttention2(MegatronModule):
         # Main attention and ordinary indexer Top-K reuse the DSv4 kernels.
         # Candidate operations and indexer supervision retain native math.
         self.use_fused_kernels = use_fused_dsa_kernels(config)
-        # Explicit opt-in. Keep RTC MXFP8 Top-K/candidate selection and shared
-        # state identical to the native SBHD path in all four variants.
+        # Attention and sparse loss consume BF16 projections and discrete IDs.
+        # Leave hard selection on its original BF16 or V900 MXFP8 path.
         mode = os.environ.get("V41_P0", "native")
         if mode not in ("native", "index", "attn", "both"):
             raise ValueError("V41_P0 must be native, index, attn or both")
@@ -1275,12 +1275,12 @@ class CompressedSparseAttention2(MegatronModule):
         self.v900_attn = mode in ("attn", "both")
         if mode != "native" and (
             self.use_fused_kernels
-            or not use_v900_selection(config)
-            or config.dsa_indexer_precision != "mxfp8"
+            or config.params_dtype != torch.bfloat16
+            or (config.dsa_indexer_precision == "mxfp8" and not use_v900_selection(config))
             or not config.dsa_indexer_use_sparse_loss
             or get_pg_size(self.cp_group) != 1
         ):
-            raise ValueError("V41_P0 requires native V900 MXFP8 selection, CP1 and sparse loss")
+            raise ValueError("V41_P0 requires native BF16 or V900 MXFP8 selection, CP1 and sparse loss")
         self.softmax_scale = config.v_head_dim**-0.5 if softmax_scale is None else softmax_scale
         device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
         self.attn_sink = mark_keep_in_fp32(
