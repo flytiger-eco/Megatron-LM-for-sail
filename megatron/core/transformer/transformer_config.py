@@ -2525,8 +2525,8 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.moe_megakernel_backend not in (None, "mok", "cutemok", "te_mxfp8", "te_bf16"):
             raise ValueError(
-                "moe_megakernel_backend must be None, 'mok', 'cutemok', 'te_bf16' or 'te_mxfp8', got "
-                f"{self.moe_megakernel_backend!r}"
+                "moe_megakernel_backend must be None, 'mok', 'cutemok', 'te_bf16' "
+                f"or 'te_mxfp8', got {self.moe_megakernel_backend!r}"
             )
         if self.moe_megakernel_backend is None and self.moe_megakernel_backend_config:
             raise ValueError(

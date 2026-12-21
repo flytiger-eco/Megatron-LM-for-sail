@@ -43,6 +43,16 @@ class TEMegaMoE(MegakernelBackend):
             raise ValueError(
                 "TE MegaMoE requires eager TP1, dropless bias-free SwiGLU and split BF16 weights"
             )
+        if config.moe_mlp_glu_interleave_size is not None:
+            raise ValueError("TE MegaMoE requires non-interleaved GLU weights")
+        if config.expert_tensor_parallel_size != 1 or config.expert_gtp_weight_remat_size != 1:
+            raise ValueError("TE MegaMoE requires unsharded experts (expert TP=1 and expert GTP=1)")
+        for name in ("linear_fc1", "linear_fc2"):
+            linear = getattr(routed_experts, name, None)
+            for i in range(num_local_experts):
+                weight = getattr(linear, f"weight{i}", None)
+                if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+                    raise ValueError(f"TE MegaMoE requires a split matrix at {name}.weight{i}")
         self._experts = weakref.ref(routed_experts)
         self.count = num_local_experts
         self.ep_group = ep_group if ep_group.size() > 1 else None

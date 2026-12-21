@@ -12,6 +12,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.moe.megakernel.te_mxfp8 import TEMegaMoE
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_block import TransformerBlock
@@ -19,6 +20,50 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 from megatron.training.initialize import _set_random_seed
 from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize(
+    "field,reason",
+    [
+        ("moe_mlp_glu_interleave_size", "non-interleaved"),
+        ("expert_tensor_parallel_size", "unsharded"),
+        ("expert_gtp_weight_remat_size", "unsharded"),
+        ("sequential", "linear_fc1.weight0"),
+        ("missing", "linear_fc2.weight1"),
+    ],
+)
+def test_te_bf16_rejects_unsupported_experts(field, reason):
+    cfg = TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=16,
+        moe_ffn_hidden_size=128,
+        moe_router_topk=6,
+        moe_grouped_gemm=True,
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+        moe_megakernel_backend="te_bf16",
+        add_bias_linear=False,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        use_cpu_initialization=True,
+    )
+    group = Mock()
+    group.size.return_value = 8
+    experts = torch.nn.Module()
+    if field != "sequential":
+        for name in ("linear_fc1", "linear_fc2"):
+            linear = torch.nn.Module()
+            linear.weight0 = torch.empty(2, 2)
+            linear.weight1 = torch.empty(2, 2)
+            setattr(experts, name, linear)
+        if field == "missing":
+            del experts.linear_fc2.weight1
+        else:
+            setattr(cfg, field, 2)
+    with pytest.raises(ValueError, match=reason):
+        TEMegaMoE(cfg, group, experts, 2)
 
 
 class TestMoELayerInit:

@@ -880,6 +880,44 @@ def test_cp_layout_uses_main_packed_metadata():
 
 
 @pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("invalid", ["params", "selection", "sparse", "cp"])
+def test_v41_p0_guards(monkeypatch, invalid):
+    monkeypatch.setenv("V41_P0", "native")
+    cfg, _ = _setup()
+    cfg.params_dtype = torch.float32 if invalid == "params" else torch.bfloat16
+    cfg.dsa_indexer_precision = "mxfp8" if invalid == "selection" else "bf16"
+    cfg.dsa_indexer_use_sparse_loss = invalid != "sparse"
+    groups = ProcessGroupCollection(tp=Group(), cp=Group())
+    if invalid == "cp":
+        # get_pg_size returns 1 for all groups before distributed initialization.
+        monkeypatch.setattr(
+            "megatron.core.transformer.experimental_attention_variant.csa2.get_pg_size",
+            lambda group: 2 if group is groups.cp else 1,
+        )
+    monkeypatch.setenv("V41_P0", "both")
+    with pytest.raises(ValueError, match="V41_P0 requires BF16 parameters"):
+        CompressedSparseAttention2(cfg, None, 1, AttnMaskType.causal, "self", groups)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_v41_p0_bf16_reindex_and_reuse(monkeypatch, ratio):
+    """Compare Full/Reindex/Reuse with native BF16 selection and compact supervision."""
+    monkeypatch.setenv("V41_P0", "native")
+    monkeypatch.setenv("V41_QSA_BWD", "1")
+    monkeypatch.setenv("V41_FLASHMLA", "0")
+    scoring = CSA2Indexer._score_projected
+    modes = []
+
+    def record(self, *args, **kwargs):
+        modes.append(torch.is_grad_enabled())
+        return scoring(self, *args, **kwargs)
+
+    monkeypatch.setattr(CSA2Indexer, "_score_projected", record)
+    _check_shared_attention(monkeypatch, ratio, False, "bf16_p0", [])
+    assert modes == [True, True, False, False]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("output_rope", [False, True])
@@ -896,10 +934,7 @@ def test_fused_shared_attention_and_indexer_gradients_match_native(
     import os
     import shutil
     import subprocess
-    from dataclasses import replace
 
-    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-    from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
     from megatron.core.transformer.experimental_attention_variant.csa_utils import csa2_indexer
 
     pytest.importorskip("cudnn")
@@ -928,7 +963,17 @@ def test_fused_shared_attention_and_indexer_gradients_match_native(
         )
         if ".sm_90" not in kernels:
             pytest.skip("FlashMLA was built without SM90 kernels")
+    _check_shared_attention(monkeypatch, ratio, output_rope, indexer_loss, cudnn_calls)
+
+
+def _check_shared_attention(monkeypatch, ratio, output_rope, indexer_loss, cudnn_calls):
+    from dataclasses import replace
+
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+    from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
+
     monkeypatch.setattr(DSAIndexerLossLoggingHelper, "save_loss_to_tracker", lambda **kwargs: None)
+    p0 = indexer_loss == "bf16_p0"
     cfg, _ = _setup()
     cfg = replace(
         cfg,
@@ -943,7 +988,7 @@ def test_fused_shared_attention_and_indexer_gradients_match_native(
         dsa_indexer_use_sparse_loss=indexer_loss != "candidate",
         dsa_indexer_head_dim=128,
         dsa_indexer_topk=32,
-        csa_window_size=8,
+        csa_window_size=32 if p0 else 8,
         csa2_candidate_source_layer=0,
         csa2_candidate_topk_blocks=4,
         csa2_candidate_block_size=8,
@@ -975,11 +1020,13 @@ def test_fused_shared_attention_and_indexer_gradients_match_native(
         .cuda()
         .bfloat16()
     )
+    if p0:
+        monkeypatch.setenv("V41_P0", "both")
     fused = (
         nn.ModuleList(
             [
                 CompressedSparseAttention2(
-                    replace(cfg, dsa_kernel_backend='cudnn'),
+                    cfg if p0 else replace(cfg, dsa_kernel_backend='cudnn'),
                     modules,
                     i + 1,
                     AttnMaskType.causal,
@@ -998,7 +1045,8 @@ def test_fused_shared_attention_and_indexer_gradients_match_native(
         for layer in layers:
             layer.attn_sink.data = layer.attn_sink.data.float()
     fused.load_state_dict(native.state_dict())
-    shapes = ((32, 2, 64, 512), (32, 2, 1, 512), (32, 2, 16), (32, 2, 128))
+    s, b = (96, 1) if p0 else (32, 2)
+    shapes = ((s, b, 64, 512), (s, b, 1, 512), (s, b, 16), (s, b, 128))
     inputs = [
         tuple(torch.randn(shape, device='cuda', dtype=torch.bfloat16) for shape in shapes)
         for _ in range(3)
