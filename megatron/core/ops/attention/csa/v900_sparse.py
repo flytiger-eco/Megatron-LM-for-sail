@@ -309,8 +309,12 @@ def _flashmla_forward(q, kv, sink, ids, scale):
     output, _, raw = flash_mla_sparse_fwd(
         q, kv.unsqueeze(1), ids.unsqueeze(1), scale, 512, sink.float()
     )
-    if output.dtype != torch.float32:
-        raise RuntimeError("FlashMLA requires the V900 FP32 training epilogue")
+    # M890P FlashMLA 2.1 returns a rounded BF16 output and FP32 natural-log LSE.
+    # _attn_delta accumulates dO * O in FP32 for either storage type.
+    if output.dtype not in (torch.float32, torch.bfloat16) or raw.dtype != torch.float32:
+        raise RuntimeError("Expected FP32/BF16 FlashMLA output with FP32 LSE")
+    output = output.contiguous()
+    raw = raw.contiguous()
     # FlashMLA's prefill normalizer excludes sink, and uses +inf for empty rows.
     # The sparse loss and gradient require the natural logarithm including sink.
     raw = raw.masked_fill(raw.isposinf(), -torch.inf)

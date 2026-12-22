@@ -472,6 +472,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Tensor.to fallback match Tensor.to bit for bit; router gating parity is in test_moe_kernels.",
     ),
     KernelEntry(
+        name="te_bf16_mega_moe",
+        sources=("megatron/core/transformer/moe/megakernel/te_mxfp8.py",),
+        tests=(K + "test_te_mega_moe.py",),
+        kind="dispatch",
+        notes="TE bf16_mega_moe on SM89 EP8. Replay MCore routing and clamped SwiGLU "
+        "with uneven loads, an empty expert and split expert weight gradients.",
+    ),
+    KernelEntry(
         name="mok_route_adapter",
         sources=("megatron/core/transformer/moe/megakernel/mok/route_adapter.py",),
         tests=(K + "test_mok_kernels.py",),
