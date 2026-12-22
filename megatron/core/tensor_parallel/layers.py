@@ -601,6 +601,160 @@ class LinearWithFrozenWeight(torch.autograd.Function):
         return grad_input, None, None, None, None, None
 
 
+_DEEPGEMM_LMHEAD_MIN_OUT_FEATURES = 32768
+_DEEPGEMM_LMHEAD_ALIGNMENT = 8
+_DEEPGEMM_MODULE: Optional[Any] = None
+_DEEPGEMM_IMPORT_CHECKED: bool = False
+
+
+_DEEPGEMM_TRUE_ENV_VALUES = ("1", "true", "True", "yes", "on")
+
+
+def _lmhead_deepgemm_bf16_enabled() -> bool:
+    """Return whether DeepGEMM BF16 execution is enabled via TE DeepGEMM env switches."""
+    if os.environ.get("NVTE_DEEPGEMM_BACKEND", "0") not in _DEEPGEMM_TRUE_ENV_VALUES:
+        return False
+    return os.environ.get("NVTE_DEEPGEMM_BF16", "1") in _DEEPGEMM_TRUE_ENV_VALUES
+
+
+def _get_deep_gemm_module() -> Optional[Any]:
+    """Lazily import ``deep_gemm`` once, returning ``None`` when unavailable."""
+    global _DEEPGEMM_MODULE, _DEEPGEMM_IMPORT_CHECKED
+    if not _DEEPGEMM_IMPORT_CHECKED:
+        _DEEPGEMM_IMPORT_CHECKED = True
+        try:
+            import deep_gemm
+        except ImportError:
+            _DEEPGEMM_MODULE = None
+        else:
+            _DEEPGEMM_MODULE = deep_gemm
+    return _DEEPGEMM_MODULE
+
+
+def _tensors_on_same_cuda_device(tensors: Tuple[torch.Tensor, ...]) -> bool:
+    """Return True when all tensors reside on the same CUDA device."""
+    if not tensors or not all(t.is_cuda for t in tensors):
+        return False
+    device = tensors[0].device
+    return all(t.device == device for t in tensors[1:])
+
+
+def _can_use_lmhead_deepgemm_bf16(
+    m: int,
+    n: int,
+    k: int,
+    *tensors: torch.Tensor,
+) -> Optional[Any]:
+    """Validate opt-in flag, alignment, device, capture state, and module availability."""
+    if not _lmhead_deepgemm_bf16_enabled():
+        return None
+    align = _DEEPGEMM_LMHEAD_ALIGNMENT
+    if m < align or n < align or k < align or (m % align) or (n % align) or (k % align):
+        return None
+    if not _tensors_on_same_cuda_device(tensors):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    return _get_deep_gemm_module()
+
+
+def _try_lmhead_deepgemm_bf16_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    output_dtype: Optional[torch.dtype],
+) -> Optional[torch.Tensor]:
+    """Optionally run large-vocab BF16 linear forward via ``deep_gemm.bf16_gemm_nt``."""
+    if (
+        not _lmhead_deepgemm_bf16_enabled()
+        or bias is not None
+        or input.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or input.dim() < 2
+        or weight.dim() != 2
+        or weight.size(0) < _DEEPGEMM_LMHEAD_MIN_OUT_FEATURES
+        or weight.size(1) != input.size(-1)
+        or (output_dtype is not None and output_dtype not in (torch.bfloat16, torch.float32))
+    ):
+        return None
+    m = input.numel() // input.size(-1)
+    k = input.size(-1)
+    n = weight.size(0)
+    dg = _can_use_lmhead_deepgemm_bf16(m, n, k, input, weight)
+    if dg is None or not hasattr(dg, "bf16_gemm_nt"):
+        return None
+    x_2d = input.reshape(m, k).contiguous()
+    w_2d = weight.contiguous()
+    dt = output_dtype if output_dtype is not None else input.dtype
+    out = torch.empty((*input.shape[:-1], n), dtype=dt, device=input.device)
+    dg.bf16_gemm_nt(x_2d, w_2d, out.view(m, n))
+    return out
+
+
+def _try_lmhead_deepgemm_bf16_dgrad(
+    grad_output: torch.Tensor,
+    weight: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Optionally run large-vocab BF16 input-gradient GEMM via ``deep_gemm.bf16_gemm_nn``."""
+    if (
+        not _lmhead_deepgemm_bf16_enabled()
+        or grad_output.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or grad_output.dim() < 2
+        or weight.dim() != 2
+        or weight.size(0) < _DEEPGEMM_LMHEAD_MIN_OUT_FEATURES
+        or grad_output.size(-1) != weight.size(0)
+        or not weight.is_contiguous()
+    ):
+        return None
+    m = grad_output.numel() // grad_output.size(-1)
+    k = weight.size(0)
+    n = weight.size(1)
+    dg = _can_use_lmhead_deepgemm_bf16(m, n, k, grad_output, weight)
+    if dg is None or not hasattr(dg, "bf16_gemm_nn"):
+        return None
+    dy_2d = grad_output.reshape(m, k).contiguous()
+    gi_2d = torch.empty((m, n), dtype=torch.bfloat16, device=weight.device)
+    dg.bf16_gemm_nn(dy_2d, weight, gi_2d)
+    return gi_2d.view(*grad_output.shape[:-1], n)
+
+
+def _try_lmhead_deepgemm_bf16_wgrad_accum(
+    total_input: torch.Tensor,
+    grad_output: torch.Tensor,
+    main_grad: torch.Tensor,
+) -> bool:
+    """Optionally run large-vocab BF16->FP32 weight-grad accumulation via ``deep_gemm.bf16_gemm_tn``."""
+    if (
+        not _lmhead_deepgemm_bf16_enabled()
+        or total_input.dtype != torch.bfloat16
+        or grad_output.dtype != torch.bfloat16
+        or main_grad.dtype != torch.float32
+        or total_input.dim() != 2
+        or grad_output.dim() != 2
+        or main_grad.dim() != 2
+        or main_grad.size(0) < _DEEPGEMM_LMHEAD_MIN_OUT_FEATURES
+        or not main_grad.is_contiguous()
+        or grad_output.size(0) != total_input.size(0)
+        or main_grad.size(0) != grad_output.size(1)
+        or main_grad.size(1) != total_input.size(1)
+    ):
+        return False
+    m = main_grad.size(0)
+    n = main_grad.size(1)
+    k = grad_output.size(0)
+    dg = _can_use_lmhead_deepgemm_bf16(m, n, k, grad_output, total_input, main_grad)
+    if dg is None or not hasattr(dg, "bf16_gemm_tn"):
+        return False
+    dg.bf16_gemm_tn(
+        grad_output.contiguous(),
+        total_input.contiguous(),
+        main_grad,
+        c=main_grad,
+    )
+    return True
+
+
 def _linear_forward(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -608,6 +762,9 @@ def _linear_forward(
     output_dtype: Optional[torch.dtype],
 ) -> torch.Tensor:
     """Run a linear GEMM with an optional output dtype distinct from its input dtype."""
+    deepgemm_output = _try_lmhead_deepgemm_bf16_forward(input, weight, bias, output_dtype)
+    if deepgemm_output is not None:
+        return deepgemm_output
     if output_dtype is None or output_dtype == input.dtype:
         output = torch.matmul(input, weight.t())
         if bias is not None:
@@ -868,7 +1025,9 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 total_input = all_gather_buffer
             else:
                 total_input = input
-        grad_input = grad_output.matmul(weight)
+        grad_input = _try_lmhead_deepgemm_bf16_dgrad(grad_output, weight)
+        if grad_input is None:
+            grad_input = grad_output.matmul(weight)
 
         if ctx.sequence_parallel and wgrad_compute:
             # pylint: disable=possibly-used-before-assignment
@@ -906,9 +1065,12 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                     _wgrad_gemm(weight.main_grad, grad_output, total_input)
                 else:
                     if weight.main_grad.dtype == torch.float32:
-                        fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
+                        if not _try_lmhead_deepgemm_bf16_wgrad_accum(
                             total_input, grad_output, weight.main_grad
-                        )
+                        ):
+                            fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
+                                total_input, grad_output, weight.main_grad
+                            )
                     elif weight.main_grad.dtype in (torch.float16, torch.bfloat16):
                         fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp16(
                             total_input, grad_output, weight.main_grad
