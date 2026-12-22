@@ -918,6 +918,7 @@ def test_v41_p0_bf16_reindex_and_reuse(monkeypatch, ratio):
     assert modes == [True, True, False, False]
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("ratio", [1, 2])
 @pytest.mark.parametrize("output_rope", [False, True])
