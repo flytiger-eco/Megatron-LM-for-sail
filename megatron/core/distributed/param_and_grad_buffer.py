@@ -15,6 +15,7 @@ from torch.distributed import _coalescing_manager
 import megatron.core.allocator.vmm_symm_allocator as vmm_symm_allocator
 import megatron.core.nccl_allocator as nccl_allocator
 from megatron.core import parallel_state
+from megatron.core.module_nvtx import module_function
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.utils import log_single_rank
@@ -503,6 +504,7 @@ class _ParamAndGradBucketGroup:
                     fatal=False,
                 )
 
+    @module_function("training.param_sync")
     def start_param_sync(self, force_sync: bool = False):
         """
         Initiates all necessary param all-gathers for this bucket.
@@ -647,6 +649,7 @@ class _ParamAndGradBucketGroup:
 
             self._post_param_sync()
 
+    @module_function("training.grad_sync")
     def start_grad_sync(self, force_all_reduce: Optional[bool] = False):
         """
         Initiates grad sync (all-reduce or reduce-scatter) communication operations

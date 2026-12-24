@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core import mpu
+from megatron.core.module_nvtx import module_function
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.parallel_state import (
     get_pipeline_model_parallel_world_size,
@@ -375,6 +376,7 @@ def pack_or_pad_batch(
 # -------------------------------------------------------------------
 
 
+@module_function("training.dataloader.get_batch")
 def get_batch(
     data_iterator: Iterator[list[Dict[str, Any]]],
     vp_stage: Optional[int] = None,

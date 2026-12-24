@@ -68,6 +68,7 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
     is_gated_delta_net_variant,
     is_linear_attention_variant,
 )
+from megatron.core.module_nvtx import module_nvtx, module_range
 from megatron.core.msc_utils import maybe_msc
 from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
@@ -5403,7 +5404,7 @@ def train_step(
         if _otel_sg_enabled('optimizer') and _otel_step_tracer is not None
         else nullcontext()
     )
-    with _opt_cm as _opt_span:
+    with _opt_cm as _opt_span, module_range("training.optimizer.step"):
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         if _opt_span is not None:
             _otel_set_attrs(_opt_span, {"megatron.update_successful": bool(update_successful)})
@@ -6960,6 +6961,7 @@ def train(
             one_logger.store_set('get_e2e_base_metrics', get_e2e_base_metrics)
 
     prof = None
+    tag_modules = os.getenv("MEGATRON_MODULE_NVTX") == "1"
     nsys_nvtx_context = None  # reference to context for nsys profiling, so it can be cleaned up
     if cfg.profiling.use_pytorch_profiler and (
         len(cfg.profiling.profile_ranks) == 0
@@ -6983,6 +6985,15 @@ def train(
         callback_context.pytorch_profiler_trace_handler = trace_handler
         callback_manager.trigger("on_pytorch_profiler_setup")
 
+        extra_profile_options = {}
+        if tag_modules:
+            # Collect ranges from autograd worker threads as well as the training thread.
+            try:
+                extra_profile_options["experimental_config"] = torch.profiler._ExperimentalConfig(
+                    profile_all_threads=True
+                )
+            except (AttributeError, TypeError) as exc:
+                raise RuntimeError("Module NVTX needs torch profiler profile_all_threads") from exc
         prof = torch.profiler.profile(
             schedule=torch.profiler.schedule(
                 wait=max(cfg.profiling.profile_step_start - 1, 0),
@@ -6994,6 +7005,7 @@ def train(
             record_shapes=cfg.profiling.pytorch_profiler_collect_shapes,
             with_stack=cfg.profiling.pytorch_profiler_collect_callstack,
             execution_trace_observer=et,
+            **extra_profile_options,
         )
         prof.start()
 
@@ -7261,7 +7273,12 @@ def train(
                 else nullcontext()
             )
             # OTel: optional per-step span wrapping the real train_step.
+            record_modules = tag_modules and prof is not None and prof.current_action in (
+                torch.profiler.ProfilerAction.RECORD,
+                torch.profiler.ProfilerAction.RECORD_AND_SAVE,
+            )
             with (
+                module_nvtx(model) if record_modules else nullcontext(),
                 _first_iter_span_cm,
                 _otel_managed_span(
                     'step',
