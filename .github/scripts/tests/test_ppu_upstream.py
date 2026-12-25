@@ -507,7 +507,7 @@ def test_fla_l2norm_dependency_patch_is_restricted(tmp_path, monkeypatch, mode):
     def distribution(name):
         assert name == "fla-core"
         return SimpleNamespace(
-            version="0.4.1" if mode == "wrong_version" else "0.4.1+v0.1.0.ppu2.2.0",
+            version="0.5.2" if mode == "wrong_version" else "0.5.2+v0.1.0.ppu2.2.0",
             locate_file=lambda name: target if name == "fla/modules/l2norm.py" else None,
         )
 
@@ -576,7 +576,7 @@ def test_fla_probe_checks_real_dependency_contract(monkeypatch, script_name, mod
         assert name == "fla-core"
         if mode == "missing_package":
             raise metadata.PackageNotFoundError(name)
-        return "0.4.1" if mode == "wrong_version" else "0.4.1+v0.1.0.ppu2.2.0"
+        return "0.5.2" if mode == "wrong_version" else "0.5.2+v0.1.0.ppu2.2.0"
 
     def import_module(name):
         assert name in modules
