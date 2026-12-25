@@ -495,9 +495,33 @@ def test_asset_symlink_escape_fails(tmp_path):
     assert not functional.check_asset(root, {"relative_path": "vocab", "kind": "file"})["ok"]
 
 
-def test_asset_report_cpu_unreachable_does_not_assert_ppu_unreachable(tmp_path, catalogue):
+@pytest.mark.parametrize("problem", ["missing", "empty", "not_directory", "denied"])
+def test_unavailable_cpu_asset_root_stops_child_probes(
+    tmp_path, catalogue, monkeypatch, problem
+):
     manifest = {**catalogue, "identity": {}, "config": functional.select_config({})}
-    report = functional.asset_report(manifest, tmp_path / "not-mounted")
+    root = tmp_path / "private-asset-root"
+    if problem == "not_directory":
+        root.write_text("file")
+    elif problem in ("empty", "denied"):
+        root.mkdir()
+    if problem == "denied":
+        monkeypatch.setattr(functional.os, "access", lambda path, mode: False)
+    check = functional.check_asset
+    probes = []
+
+    def record(path, requirement):
+        probes.append(requirement["relative_path"])
+        return check(path, requirement)
+
+    monkeypatch.setattr(functional, "check_asset", record)
+    report = functional.asset_report(manifest, root)
+    assert probes == ["."]
+    assert not report["ok"]
+    assert functional.asset_diagnostic(report) == f"root_{problem}"
+    assert "private-asset-root" not in json.dumps(functional.public_asset_report(report))
+    assets = [asset for case in report["cases"] for asset in case["assets"]]
+    assert assets and all(asset["exists"] is None and not asset["ok"] for asset in assets)
     assert report["result"] == "cpu_preflight_unreachable"
     assert report["pod_data_path"] == functional.POD_ASSETS
     assert report["numerical_validation"] is False

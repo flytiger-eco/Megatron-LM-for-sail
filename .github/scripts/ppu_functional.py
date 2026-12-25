@@ -106,7 +106,9 @@ def authorization_trigger(authorization: dict) -> str:
     event = authorization.get("event_name")
     if event in ("push", "merge_group"):
         return event
-    if authorization.get("pr_number") and event in ("pull_request_target", "workflow_dispatch"):
+    if authorization.get("pr_number") and event in (
+        "issue_comment", "pull_request_target", "workflow_dispatch"
+    ):
         return "pr"
     raise ValueError("Combined functional runs require a main push, merge queue, or PR trigger")
 
@@ -466,8 +468,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
         "upstream_nodes": spec.get("nodes"),
         "upstream_gpus": spec.get("gpus"),
         "recipe_path": spec["recipe_path"],
-        # Capture selects from main; the pinned source checkout supplies the executable and config.
-        "recipe_sha256": None if capture else sha256(safe_file(root, spec["recipe_path"])),
+        "recipe_sha256": sha256(safe_file(root, spec["recipe_path"])),
         "scopes": sorted({row["scope"] for row in specs}),
         "cadence": sorted({cadence for row in specs for cadence in row["cadence"]}),
         "training_script": entries[0],
@@ -503,8 +504,7 @@ def describe_case(root: Path, name: str, specs: list, config: dict) -> dict:
 
 def catalogue(root: Path, control: Path, config: dict) -> dict:
     capture = bool(config.get("golden_capture_sha"))
-    reference = control if capture else root
-    files = baseline_inventory(reference)
+    files = baseline_inventory(root)
     names = sorted({str(Path(path).parent) for path in files})
     rows = load_recipes(control)
     tokenizer_sources = hf.load_sources(control)
@@ -541,8 +541,9 @@ def catalogue(root: Path, control: Path, config: dict) -> dict:
             outside.append(name)
             continue
         has_config = (root / model_config_path(name)).is_file()
-        has_golden = (reference / BASELINES / name / f"golden_values_dev_{PLATFORM}.json").is_file()
-        if not has_golden:
+        has_golden = (root / BASELINES / name / f"golden_values_dev_{PLATFORM}.json").is_file()
+        # Only an explicit capture may bootstrap an active recipe without a baseline.
+        if not has_golden and not (capture and name in requested):
             if (requested == ["all"] or name in requested) and (
                 control / BASELINES / name / f"golden_values_dev_{PLATFORM}.json"
             ).is_file():
@@ -577,10 +578,12 @@ def catalogue(root: Path, control: Path, config: dict) -> dict:
             raise ValueError(
                 f"Requested cases outside active selected scope: {sorted(unavailable)}"
             )
+    if capture and requested != ["all"] and skipped:
+        raise ValueError(f"Requested golden capture includes skipped cases: {skipped}")
     if not selected and skipped:
         raise ValueError(f"No runnable functional cases; explicitly skipped: {skipped}")
     if not selected or len(selected) > 256:
-        raise ValueError("Functional execution set must contain 1..256 cases with PPU goldens")
+        raise ValueError("Functional execution set must contain 1..256 eligible cases")
     return {
         "functional": selected,
         "coverage": {
@@ -624,7 +627,9 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
     for key in ("target_sha", "control_sha"):
         if not re.fullmatch(r"[0-9a-f]{40}", str(identity.get(key, ""))):
             raise ValueError(f"Invalid functional identity: {key}")
-    if config.get("golden_capture_sha") not in (None, identity["target_sha"]):
+    if config.get("golden_capture_sha") and not (
+        config["golden_capture_sha"] == identity["target_sha"] == identity["control_sha"]
+    ):
         raise ValueError("Golden capture target differs from the authorized source SHA")
     positive(identity.get("run_id"), "run_id", 10**18)
     positive(identity.get("run_attempt"), "run_attempt", 10**9)
@@ -656,7 +661,7 @@ def build_manifest(root: Path, control: Path, config: dict, identity: dict) -> d
         )
     ]
     recipes = sorted({case["recipe_path"] for case in manifest["functional"].values()})
-    source_files = protected if config.get("golden_capture_sha") else protected + recipes
+    source_files = protected + recipes
     manifest["source_files"] = {name: sha256(safe_file(root, name)) for name in source_files}
     manifest["control_files"] = {
         name: sha256(safe_file(control, name)) for name in protected + recipes
@@ -790,11 +795,14 @@ def check_asset(root: Path, requirement: dict) -> dict:
         stat = path.stat()
         result.update(exists=True, readable=os.access(path, os.R_OK), size=stat.st_size)
         if not result["readable"]:
-            raise ValueError("Asset is not readable")
+            raise PermissionError("Asset is not readable")
         if requirement["kind"] == "directory":
-            if not path.is_dir() or not os.access(path, os.X_OK):
-                raise ValueError("Asset is not an accessible directory")
+            if not path.is_dir():
+                raise NotADirectoryError("Asset is not a directory")
+            if not os.access(path, os.X_OK):
+                raise PermissionError("Asset is not an accessible directory")
             if next(path.iterdir(), None) is None:
+                result["error_code"] = "empty"
                 raise ValueError("Asset directory is empty")
         elif not path.is_file() or stat.st_size == 0:
             raise ValueError("Asset is not a nonempty regular file")
@@ -808,6 +816,12 @@ def check_asset(root: Path, requirement: dict) -> dict:
         result["ok"] = True
     except (OSError, ValueError) as exc:
         result["reason"] = str(exc)
+        if isinstance(exc, FileNotFoundError):
+            result["error_code"] = "missing"
+        elif isinstance(exc, PermissionError):
+            result["error_code"] = "denied"
+        elif isinstance(exc, NotADirectoryError):
+            result["error_code"] = "not_directory"
     return result
 
 
@@ -831,12 +845,28 @@ def asset_report(
     root_check = check_asset(
         root, {"relative_path": ".", "kind": "directory", "purposes": ["asset_root"]}
     )
+
+    def inspect(requirement):
+        if root_check["ok"]:
+            return check_asset(root, requirement)
+        # One inaccessible mount must not trigger a cascade of NAS requests or
+        # imply that every file underneath it is missing.
+        return {
+            **requirement,
+            "checked_path": None,
+            "exists": None,
+            "readable": None,
+            "size": None,
+            "ok": False,
+            "reason": "Not checked because the asset root is unavailable",
+        }
+
     cases = [
         {
             "id": key,
             "name": case["name"],
             "observation": case["observation"],
-            "assets": [check_asset(root, requirement) for requirement in case["assets"]],
+            "assets": [inspect(requirement) for requirement in case["assets"]],
             "unresolved_dependencies": [
                 {
                     **requirement,
@@ -885,6 +915,13 @@ def asset_report(
             )
         ),
     }
+
+
+def asset_diagnostic(report: dict) -> str:
+    """Export only a fixed category, never a physical path or OS error text."""
+    if report["result"] == "cpu_preflight_unreachable":
+        return "root_" + report["root"].get("error_code", "unavailable")
+    return report["result"]
 
 
 def public_asset_report(report: dict) -> dict:
@@ -981,6 +1018,8 @@ def main() -> None:
         trusted_root = paths.asset_root(manifest, args.location)
         report = asset_report(manifest, trusted_root, location=args.location, case_id=args.case_id)
         write_asset_report(report, args.output)
+        if args.location == "cpu":
+            emit("asset_diagnostic", asset_diagnostic(report))
         raise SystemExit(0 if report["ok"] else 1)
     inputs = json.loads(os.environ.get("PPU_INPUTS", "{}"))
     config = select_config(inputs)

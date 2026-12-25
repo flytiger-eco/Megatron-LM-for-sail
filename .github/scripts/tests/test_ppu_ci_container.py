@@ -35,6 +35,101 @@ PUBLISHED = container.GHCR_IMAGE + '@sha256:' + 'e' * 64
 ARCHIVE_BYTES = b'fixture runtime archive'
 
 
+def test_cache_population_covers_every_dependency_fingerprint_input():
+    path = ROOT / '.github/workflows/ppu-populate-build-cache.yml'
+    triggers = yaml.load(path.read_text(), Loader=yaml.BaseLoader)['on']
+    inputs = {'pyproject.toml', 'uv.lock'}
+    inputs.update(f'.github/docker/{name}' for name in container.DOCKER_FILES)
+    assert inputs.issubset(triggers['push']['paths'])
+
+
+def test_manual_runtime_check_is_read_only_and_requires_an_exact_sha():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ppu-control-tests.yml').read_text())
+    job = workflow['jobs']['verify-runtime']
+    assert workflow['permissions'] == {'contents': 'read'}
+    assert 'permissions' not in job and 'environment' not in job
+    assert job['runs-on'] == 'ubuntu-latest' and 'workflow_dispatch' in job['if']
+    guard = job['steps'][0]['run']
+    for sha in (TARGET, 'dev', TARGET[:-1], TARGET + '0', TARGET + '\nbad'):
+        check = subprocess.run(['bash', '-c', guard], env={'SOURCE_SHA': sha})
+        assert (check.returncode == 0) == (sha == TARGET)
+    checkouts = [
+        step['with'] for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@')
+    ]
+    assert [s['path'] for s in checkouts] == ['control', 'source']
+    assert all(s['persist-credentials'] is False for s in checkouts)
+    build = job['steps'][-1]['run']
+    assert 'build-runtime' in build and '--cache-to' not in build
+
+
+def project_for_ci(tmp_path, monkeypatch, source):
+    """Run the actual adapter on this branch's project without installing native wheels."""
+    upstream = tmp_path / 'upstream'
+    upstream.mkdir()
+    (upstream / 'pyproject.toml').write_text(source)
+    (upstream / 'uv.lock').write_text('version = 1\n')
+    profile = ROOT / '.github/docker/ppu-dependencies.toml'
+    pins = exporter.tomllib.loads(profile.read_text())['versions']
+    native = {
+        name: SimpleNamespace(version=version, requires=[], metadata=SimpleNamespace(
+            get_all=lambda key: [], get=lambda key: None
+        ))
+        for name, version in pins.items()
+    }
+    monkeypatch.setattr(exporter.md, 'distribution', native.__getitem__)
+    target = tmp_path / 'virtual'
+    exporter.prepare(upstream, profile, target)
+    assert (upstream / 'pyproject.toml').read_text() == source
+    assert (target / 'uv.lock').read_bytes() == (upstream / 'uv.lock').read_bytes()
+    return exporter.tomllib.loads((target / 'pyproject.toml').read_text())
+
+
+def test_ppu_lock_excludes_unused_upstream_roots_and_keeps_training_constraints(tmp_path, monkeypatch):
+    source = (ROOT / 'pyproject.toml').read_text().replace(
+        '[project.optional-dependencies]',
+        '[project.optional-dependencies]\nfuture-inference = ["ai-dynamo==1.7.1", "numpy>=2.1"]',
+    ).replace('[dependency-groups]', '[dependency-groups]\nfuture-docs = ["scipy>=1.13.1"]')
+    project = project_for_ci(tmp_path, monkeypatch, source)
+    upstream = exporter.tomllib.loads((ROOT / 'pyproject.toml').read_text())
+    extras = project['project']['optional-dependencies']
+    assert set(extras) == {'training', 'dev', 'te', 'ssm'}
+    for name in extras:
+        assert extras[name] == upstream['project']['optional-dependencies'][name]
+    assert set(project['dependency-groups']) == {'test', 'testmon', 'build', 'ppu', 'ppu-ci-support'}
+    assert project['tool']['uv']['default-groups'] == []
+    assert 'ai-dynamo' not in project['tool']['uv']['exclude-dependencies']
+    assert 'numpy==1.26.4' in project['tool']['uv']['constraint-dependencies']
+
+
+def test_ppu_lock_follows_includes_and_retains_selected_conflicts(tmp_path, monkeypatch):
+    source = (ROOT / 'pyproject.toml').read_text().replace(
+        '[project.optional-dependencies]',
+        '[project.optional-dependencies]\nshared = ["scipy>=1.13.1"]',
+    ).replace('dev = [', 'dev = ["megatron-core[shared]",', 1)
+    source = source.replace(
+        '[dependency-groups]', '[dependency-groups]\nshared-tests = ["numpy>=2.1"]'
+    ).replace('test = [', 'test = [{include-group = "shared-tests"},', 1)
+    project = project_for_ci(tmp_path, monkeypatch, source)
+    assert project['project']['optional-dependencies']['shared'] == ['scipy>=1.13.1']
+    assert project['dependency-groups']['shared-tests'] == ['numpy>=2.1']
+    assert 'numpy==1.26.4' in project['tool']['uv']['constraint-dependencies']
+
+
+def test_ppu_lock_fails_when_a_selected_extra_disappears(tmp_path, monkeypatch):
+    source = (ROOT / 'pyproject.toml').read_text().replace('dev = [', 'removed-dev = [', 1)
+    with pytest.raises(ValueError, match='Missing selected PPU extra: dev'):
+        project_for_ci(tmp_path, monkeypatch, source)
+
+
+def test_uv_failure_reports_stage_without_echoing_private_details():
+    stderr = (
+        'No solution found when resolving dependencies for split (private-index)\n'
+        "subprocess.CalledProcessError: Command ['uv', 'lock'] returned non-zero exit status 1."
+    )
+    assert container.failure_markers('', stderr) == 'dependency-conflict,uv-lock'
+    assert container.failure_markers("CalledProcessError: Command ['uv', 'sync']", '') == 'uv-sync'
+
+
 def runtime_export(root, *, control=CONTROL, target=TARGET):
     root.mkdir(exist_ok=True)
     for name in (

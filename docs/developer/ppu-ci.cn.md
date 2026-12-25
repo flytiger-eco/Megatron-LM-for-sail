@@ -10,35 +10,57 @@ runner/NAS 接线、M890 golden 和结果汇总；不在适配层重新实现模
 ```mermaid
 flowchart TD
     S[已有同步流程：发布成功] --> A[cicd-ppu：准入与固定 SHA]
-    P[main/dev push、PR、merge queue] --> A
+    P[main/dev push、merge queue] --> A
+    I[有写权限的用户在 PR 评论 /ci 和当前 head SHA] --> A
     A --> Q{文档或纯 CI 编排 PR？}
     Q -->|是| X[豁免设备测试]
     Q -->|否| C[ppu-execute：读取 recipe，生成计划]
     C --> D[CPU：资产预检查]
-    C --> E[CPU：构建与校验 runtime bundle]
+    D --> E[CPU：构建与校验 runtime bundle]
     E --> B[Bundle 落 NAS；单卡 PPU 环境验证]
     B --> U[SAIL Pod：UT]
     U -->|通过| F[SAIL Pod：上游 FT 驱动与比较器]
-    D --> F
     F --> R[汇总结果并更新状态]
 ```
 
 - 同步沿用现有 main 候选 PR / dev 直接发布机制。发布后通过 `sync_request`
   调用 `cicd-ppu.yml`，无需依赖 `GITHUB_TOKEN` push 再触发 Actions。
-- 普通 push、同步和无标签 PR：UT quick、FT L0、运行一次、每 case 30 分钟训练预算。
+- 如果 main 候选已推送但创建草稿 PR 失败，同步仍会报错。确认远端分支还指向该提交后，
+  `check-main-candidate` 会用 main 的控制脚本在托管 CPU 上验证候选的 SDK 环境。
+  此时不发出 `sync_request`，不申请 PPU。修复创建 PR 的权限后重跑，已有候选的文件树和
+  两个父提交的顺序都与新候选一致时才会复用原提交。
+- 普通 push、同步和已获授权的无标签 PR：UT quick、FT L0、运行一次、每 case 30 分钟训练预算。
   `Run tests` 选择轻量观察，`Run functional tests` 扩大数值测试到 L1。
 - 文档和纯编排 PR 豁免设备；镜像、依赖、执行脚本、recipe、golden 和模型代码仍需测试。
   自动 combined 路径先 UT 后 FT，共用 runtime bundle；任一失败则组合失败。
 - 手动 `cicd-ppu.yml` 支持单 UT bucket、FT assets 或 regression。assets 不训练；
   release tag 当前只执行 UT。手动诊断使用受信任的 main/dev 分支。
-- `ppu-control-tests.yml` 是独立的 CPU 脚本回归，只在相关路径 PR 或手动运行时执行，
-  不是每次 Build/UT/FT 的前置 job，也不消耗 PPU。
+- `ppu-control-tests.yml` 在相关路径的 PR（包括 `pyproject.toml` 和 `uv.lock`）及手动调度时运行独立的 CPU 回归。
+  手动运行时可填写 `runtime_source_sha`，用所选分支的构建脚本验证指定源码。留空时只运行脚本测试。
 
 `ppu_policy.py` 集中维护规则；`ppu_pr_authorize.py` 读取 GitHub 状态、固定 head/base/merge SHA，
-并在排队后复查，防止旧提交的结果用于新提交。SAIL 保留 `pull_request_target` 入口，
-没有接入 NVIDIA copy-pr-bot 或 NVIDIA runner。控制代码来自受信任分支，被测代码使用固定的 target SHA。
+并在排队后复查，防止旧提交的结果用于新提交。
 
-## 重跑与手动验证 PR
+## PR 评论触发
+
+先处理合并冲突和已有的 CPU 检查，再将本仓库 PR 转为 Ready。由维护者单独发一行顶层评论，将示例替换成当前 head 的完整 SHA。
+
+```text
+/ci 0123456789abcdef0123456789abcdef01234567
+```
+
+也支持 `/ci https://github.com/flytiger-eco/Megatron-LM-for-sail/commit/<40 位 SHA>`。
+评论者须具有 write、maintain 或 admin 权限。新提交需要新指令。编辑评论、更新代码、
+更改标签和转为待评审都不会自动启动 PR 的 PPU 测试。先设置范围标签再发指令。
+草稿和外部 fork 不运行设备测试。分支诊断入口不再接收 PR 编号。
+
+默认分支的 `cicd-ppu.yml` 处理新建的 `issue_comment`，复核评论、用户权限及当前 head。
+main 使用自己的控制代码，dev 请求交给 `cicd-ppu.yml@dev` 再次校验。
+只有确认合并提交的父提交依次为当前 base 和 head 后，才会测试合并结果并向 head 写状态。
+上线顺序为先部署 dev 的可复用工作流，再部署 main 的评论入口和同步转交。
+回滚时先恢复 main 的调用方，再撤回 dev 接收端。
+
+## 重跑 PR
 
 PPU Build、UT 和 FT 的 cluster-task 总额度为 7140 分钟（119 小时），
 包含资源排队、启动和执行；外层自托管 job 为 7200 分钟（5 天），为准备和收尾留出 1 小时余量。
@@ -54,16 +76,7 @@ GitHub API 校验和结果上传失败；放宽超时不延长凭据有效期，
 重跑者需要仓库写权限；旧任务不能覆盖更新的任务，PR head 已变化时应运行当前 PR。
 如果部分重跑发现 base 或测试范围已变化，使用 **Re-run all jobs** 重新生成计划。
 
-需要新运行时，在 Actions → CICD Megatron-LM (PPU) → Run workflow 中选择 `main`，
-只填写 `pr_number`，其余保持默认。CI 自动读取当前 head/base SHA；
-`pr_sha` 和 `pr_base_sha` 为可选成对输入，用于固定首次请求的版本。
-
-```bash
-gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main -f pr_number=123
-```
-
-GitHub 重跑会继续使用原运行的 workflow 版本。修复合并前创建的旧运行，需要用上述入口新建一次。
-Golden 采集重跑保留原选定的源码 SHA；审核产物时以来源记录为准。
+旧工作流的重跑沿用原版本。切换入口后，请用当前 head 的新评论发起验证。
 
 ## 维护入口
 
@@ -96,7 +109,10 @@ Bundle 将源码和编译产物还原到 `/opt/ppu-ci-source`，将 Python 环�
 `/opt/ppu-ci-venv`，与 cluster-task 工作区 `/opt/megatron-lm` 分开。
 依赖由 uv 读取被测提交的 `pyproject.toml` 和 `uv.lock`，叠加
 `.github/docker/ppu-dependencies.toml` 中的 PPU 固定版本、ABI 约束和 CI 工具后锁定并安装。
-普通依赖沿用社区声明；PyPI 包通过 Flytiger 下载代理获取，保留 uv 的锁文件哈希校验。
+生成临时项目时，只保留基础依赖、PPU 配置选择的 extras 和依赖组，以及它们引用的组。
+未选中的推理、文档等组件不参与统一解算。已选依赖仍沿用各分支的社区声明，
+与 SDK 约束冲突时构建会明确失败。不要用旧缓存冒充新环境的验证结果。
+PyPI 包通过 Flytiger 下载代理获取，保留 uv 的锁文件哈希校验。
 依赖缓存包含上游锁文件和适配配置，测试前由 uv 检查安装版本与适配锁文件是否一致。
 依赖安装与源码编译在 CPU 构建阶段完成，设备 worker 内不现场安装。
 准备阶段检查依赖和 UT tokenizer 缓存；各 UT bucket 验证共享运行环境、数据交付及设备可见性后运行。
@@ -133,7 +149,15 @@ Git 管理 golden 版本，无需中央 baselines JSON 或 snapshot 脚本。
 python -m pytest -q -o addopts= .github/scripts/tests
 ```
 
-上线后的手动诊断从 main 或 dev 调度，每次只选一个 case：
+复查同步候选的依赖时，将 `--ref` 设为包含对应 PPU 配置的分支，`runtime_source_sha` 设为候选的 40 位小写提交 SHA。
+GitHub 托管的 CPU Runner 会构建 SDK 运行环境并断网验证，不发布缓存或产物，不申请 PPU。
+
+```bash
+gh workflow run ppu-control-tests.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main \
+  -f runtime_source_sha="$(git rev-parse HEAD)"
+```
+
+设备诊断从 main 或 dev 调度，每次只选一个 case。
 
 ```bash
 gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main \
@@ -142,17 +166,28 @@ gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main
   -f functional_repeat=1 -f functional_timeout=15
 ```
 
-资产通过后将 `functional_mode` 改为 `regression` 才申请 PPU；该 case 为 50 步，当前 worker 为单机 8 卡。
+若 `functional-assets` 失败，先查看执行汇总。未收到预检结果时，检查 Runner 初始化、容器启动和 Action 下载。
+若 CPU 容器看不到资产根目录，先核对 NAS 挂载和路径。根目录不可访问时，子文件会标记为未检查。
+
+资产通过后将 `functional_mode` 改为 `regression` 才申请 PPU。该 case 为 50 步，当前 worker 为单机 8 卡。
 UT 单 bucket 使用 `test_kind=unit scope=full suite_family=nvidia-dev unit_bucket=tests/unit_tests/test_model_configs.py repeat=1`。
 检查 UT `failed=0`；FT 检查 `numerical_validation=true`、`numeric_passed=1`、`numeric_failed=0`。
 CPU 回归、assets 成功和镜像缓存命中都不代表训练精度或性能已验收。
 
-采集 M890 golden 时，从 `main` 手动调度 `test_kind=functional`、`functional_mode=regression`，
-选择 `functional_capture_ref=main` 或 `dev`，并用 `functional_capture_sha` 填写该分支的当前完整 SHA。
-`functional_scope=all` 复用 `main` 的全量名单，`L0` 可用于试跑。用例按所选 SHA 的训练配置执行，
-恢复类用例检查恢复后的完整步数，并做两阶段数值比较。`ppu-m890-goldens` 产物包含候选值及分支和 SHA，
-审核后通过普通 PR 纳入对应分支。
+### 采集 M890 Golden
 
-失败先按 authorize / configure / assets / runtime-environment / UT / FT 定位；保留日志与对应 SHA。
+在 Actions 的 `cicd-ppu.yml` 中选择目标分支 `main` 或 `dev`，将 `functional_capture_ref` 设为同一分支，
+`functional_capture_sha` 填写该分支当前的完整 SHA。采集只接受有写权限的用户手动调度。
+原先从 main 调度 dev 的命令需改用 `--ref dev`。如果分支在排队时前进，用新 SHA 重新发起采集。
+
+使用 `test_kind=functional`、`functional_mode=regression`、`functional_repeat=1` 和
+`functional_scope=L0` 或 `all`。默认批量采集只选本分支已有基准的可运行用例。
+新用例须先有本分支启用的 recipe 和配置，再通过 `functional_cases=model/case` 明确指定。
+恢复类用例还会检查恢复后的完整步数和两阶段数值。
+
+下载 `ppu-m890-goldens`，核对 `provenance.json` 的来源分支、SHA、用例和 `complete`。
+采集成功只代表候选值通过完整性检查。审核差异后，单独向来源分支提交 Golden PR。
+
+运行摘要列出目标与控制提交、各阶段结果。先检查第一个失败的阶段，跳过的阶段没有执行。
 仅已识别的基础设施故障允许在 case 剩余预算内重试；数值失败不靠重试或修改 golden 消除。
 历史调试记录查 Git 历史和 Actions，不在这份维护说明中累积运行日志。
