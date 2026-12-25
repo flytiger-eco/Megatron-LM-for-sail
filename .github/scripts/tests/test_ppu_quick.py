@@ -707,6 +707,16 @@ def test_matrix_failure_blocks_success(tmp_path, monkeypatch, scope):
         ("def test_ok(): pass\n", False, ["--keep-duplicates", "test_sample.py"]),
         ("def test_ok(): pass\n", True, ["-m", "experimental"]),
         (
+            "import subprocess, sys\n"
+            "from pathlib import Path\n"
+            "def test_child():\n"
+            "    Path('child.py').write_text('def test_ok(): pass')\n"
+            "    subprocess.run([sys.executable, '-m', 'pytest', '-q', 'child.py'], check=True)\n"
+            "    assert not Path('prod-1-rank-0.json').exists()\n",
+            True,
+            [],
+        ),
+        (
             "import pytest\nclass TestExample:\n"
             "    @pytest.mark.parametrize('value', [1, 2])\n"
             "    def test_excluded(self, value): assert False\n"
@@ -741,7 +751,7 @@ def test_real_pytest_plugin_reports(tmp_path, source, complete, extra):
         **os.environ,
         "PYTHONPATH": str(SCRIPTS),
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-        "PYTEST_PLUGINS": "ppu_pytest_policy",
+        "PYTEST_PLUGINS": "",
         "PPU_CASE_ID": "dev-pr-01",
         "PPU_TEST_PHASE": "prod",
         "PPU_TEST_ITERATION": "1",
@@ -753,6 +763,8 @@ def test_real_pytest_plugin_reports(tmp_path, source, complete, extra):
             sys.executable,
             "-m",
             "pytest",
+            "-p",
+            "ppu_pytest_policy",
             "-c",
             "/dev/null",
             "-p",
@@ -870,6 +882,8 @@ elif name in ('python', 'python3'):
     if len(args) == 2 and args[0] == '-' or args and args[0].endswith('ppu_ci.py'):
         os.execv(sys.executable, [sys.executable] + args)
     if args[:3] == ['-m','torch.distributed.run','--standalone']:
+        assert 'ppu_pytest_policy' not in os.environ.get('PYTEST_PLUGINS', '')
+        assert args[args.index('pytest') + 1:][:2] == ['-p', 'ppu_pytest_policy']
         case_id, phase = os.environ['PPU_CASE_ID'], os.environ['PPU_TEST_PHASE']
         manifest = json.loads(pathlib.Path('.ppu-ci/manifest.json').read_text())
         case = manifest['unit'][case_id]

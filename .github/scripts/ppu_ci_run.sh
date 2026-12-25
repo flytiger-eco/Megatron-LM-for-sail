@@ -83,7 +83,8 @@ install -D -m 0644 /opt/data/tokenizers/megatron/gpt2-vocab.json \
     /home/gitlab-runner/data/gpt3_data/gpt2-vocab.json
 install -D -m 0644 /opt/data/tokenizers/megatron/gpt2-merges.txt \
     /home/gitlab-runner/data/gpt3_data/gpt2-merges.txt
-export PYTEST_PLUGINS=ppu_pytest_policy ONE_LOGGER_JOB_CATEGORY=test
+# Nested pytest processes must not overwrite the launching rank's report.
+export ONE_LOGGER_JOB_CATEGORY=test
 python - "$selection_id" > .ppu-ci/suite-settings.txt <<'PY'
 import json
 import os
@@ -163,7 +164,7 @@ PY
             run_with_budget \
                 python -m torch.distributed.run --standalone --nproc-per-node "$NPROC_PER_NODE" \
                 --log-dir "$PPU_RESULTS_DIR/logs/$iteration/$phase" --tee 0:3 --redirects 3 \
-                -m coverage run --parallel-mode --source=megatron/core -m pytest \
+                -m coverage run --parallel-mode --source=megatron/core -m pytest -p ppu_pytest_policy \
                 "${args[@]}" -vs --tb=short -o faulthandler_timeout=300 \
                 "${extra[@]}" || status=$?
         done
