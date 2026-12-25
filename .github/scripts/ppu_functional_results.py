@@ -47,6 +47,14 @@ def classify_failure(
         return "budget_exhausted"
     if integrity_error:
         return "integrity_error"
+    # Megatron logs this zero counter beside a finite grad norm. Mask only that
+    # field, preserving the distance between any other metric and NaN/Inf.
+    text = re.sub(
+        r"\bnumber of nan iterations:[ \t]*0(?=[ \t]*(?:\||$))",
+        lambda match: " " * len(match[0]),
+        text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
     if exit_code in (139, -11) or any(
         re.search(pattern, text, re.IGNORECASE) for pattern in HARD_FAILURES
     ):
