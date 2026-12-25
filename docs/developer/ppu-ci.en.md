@@ -38,7 +38,8 @@ flowchart TD
   regression. Assets mode does not train; release tags currently run UT only.
   Manual diagnostics use the trusted main/dev branches.
 - `ppu-control-tests.yml` runs CPU script regressions on relevant PR changes
-  (including `pyproject.toml` and `uv.lock`) or manual dispatch. It is independent of Build/UT/FT and does not consume PPUs.
+  (including `pyproject.toml` and `uv.lock`) or manual dispatch. Leave the optional
+  `runtime_source_sha` input empty to run script tests alone.
 
 `ppu_policy.py` owns the shared policy. `ppu_pr_authorize.py` reads GitHub state,
 pins head/base/merge SHAs, and rechecks them after queueing so that stale results
@@ -202,8 +203,17 @@ corresponding test files first and the retained regressions before merging:
 python -m pytest -q -o addopts= .github/scripts/tests
 ```
 
-After deployment, dispatch manual diagnostics from main or dev and select one
-case at a time:
+To check dependencies for a sync candidate, set `--ref` to the branch containing
+the PPU build scripts and `runtime_source_sha` to the candidate's full lowercase
+commit SHA. A GitHub-hosted CPU runner builds the SDK runtime and checks it
+offline. This job uses no PPUs and publishes no caches or artifacts.
+
+```bash
+gh workflow run ppu-control-tests.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main \
+  -f runtime_source_sha="$(git rev-parse HEAD)"
+```
+
+Dispatch device diagnostics from main or dev and select one case at a time.
 
 ```bash
 gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main \

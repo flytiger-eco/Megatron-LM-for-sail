@@ -31,8 +31,8 @@ flowchart TD
   自动 combined 路径先 UT 后 FT，共用 runtime bundle；任一失败则组合失败。
 - 手动 `cicd-ppu.yml` 支持单 UT bucket、FT assets 或 regression。assets 不训练；
   release tag 当前只执行 UT。手动诊断使用受信任的 main/dev 分支。
-- `ppu-control-tests.yml` 是独立的 CPU 脚本回归，覆盖相关路径 PR（包括 `pyproject.toml` 和 `uv.lock`）及手动运行，
-  不是每次 Build/UT/FT 的前置 job，也不消耗 PPU。
+- `ppu-control-tests.yml` 在相关路径的 PR（包括 `pyproject.toml` 和 `uv.lock`）及手动调度时运行独立的 CPU 回归。
+  手动运行时可填写 `runtime_source_sha`，用所选分支的构建脚本验证指定源码。留空时只运行脚本测试。
 
 `ppu_policy.py` 集中维护规则；`ppu_pr_authorize.py` 读取 GitHub 状态、固定 head/base/merge SHA，
 并在排队后复查，防止旧提交的结果用于新提交。
@@ -145,7 +145,15 @@ Git 管理 golden 版本，无需中央 baselines JSON 或 snapshot 脚本。
 python -m pytest -q -o addopts= .github/scripts/tests
 ```
 
-上线后的手动诊断从 main 或 dev 调度，每次只选一个 case：
+复查同步候选的依赖时，将 `--ref` 设为包含对应 PPU 配置的分支，`runtime_source_sha` 设为候选的 40 位小写提交 SHA。
+GitHub 托管的 CPU Runner 会构建 SDK 运行环境并断网验证，不发布缓存或产物，不申请 PPU。
+
+```bash
+gh workflow run ppu-control-tests.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main \
+  -f runtime_source_sha="$(git rev-parse HEAD)"
+```
+
+设备诊断从 main 或 dev 调度，每次只选一个 case。
 
 ```bash
 gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main \

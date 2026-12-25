@@ -35,6 +35,33 @@ PUBLISHED = container.GHCR_IMAGE + '@sha256:' + 'e' * 64
 ARCHIVE_BYTES = b'fixture runtime archive'
 
 
+def test_cache_population_covers_every_dependency_fingerprint_input():
+    path = ROOT / '.github/workflows/ppu-populate-build-cache.yml'
+    triggers = yaml.load(path.read_text(), Loader=yaml.BaseLoader)['on']
+    inputs = {'pyproject.toml', 'uv.lock'}
+    inputs.update(f'.github/docker/{name}' for name in container.DOCKER_FILES)
+    assert inputs.issubset(triggers['push']['paths'])
+
+
+def test_manual_runtime_check_is_read_only_and_requires_an_exact_sha():
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ppu-control-tests.yml').read_text())
+    job = workflow['jobs']['verify-runtime']
+    assert workflow['permissions'] == {'contents': 'read'}
+    assert 'permissions' not in job and 'environment' not in job
+    assert job['runs-on'] == 'ubuntu-latest' and 'workflow_dispatch' in job['if']
+    guard = job['steps'][0]['run']
+    for sha in (TARGET, 'dev', TARGET[:-1], TARGET + '0', TARGET + '\nbad'):
+        check = subprocess.run(['bash', '-c', guard], env={'SOURCE_SHA': sha})
+        assert (check.returncode == 0) == (sha == TARGET)
+    checkouts = [
+        step['with'] for step in job['steps'] if step.get('uses', '').startswith('actions/checkout@')
+    ]
+    assert [s['path'] for s in checkouts] == ['control', 'source']
+    assert all(s['persist-credentials'] is False for s in checkouts)
+    build = job['steps'][-1]['run']
+    assert 'build-runtime' in build and '--cache-to' not in build
+
+
 def project_for_ci(tmp_path, monkeypatch, source):
     """Run the actual adapter on this branch's project without installing native wheels."""
     upstream = tmp_path / 'upstream'
