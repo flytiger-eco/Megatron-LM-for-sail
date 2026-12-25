@@ -749,8 +749,9 @@ class _ParamAndGradBucketGroup:
             self.ddp_config.num_distributed_optimizer_instances > 1
             and self.ddp_config.overlap_grad_reduce
         ):
-            # Assign a communication stream if we have multiple DistOpt instances and we
-            # need to overlap communication.
+            # An early finish may have waited on the stream before the last
+            # gradient was ready. This dispatch needs its own stream wait.
+            self.grad_reduce_finished = False
             stream_context = torch.cuda.stream(self.communication_stream)
 
             # The RS/AR communication stream needs to wait for the current stream
