@@ -43,6 +43,88 @@ def test_cache_population_covers_every_dependency_fingerprint_input():
     assert inputs.issubset(triggers['push']['paths'])
 
 
+def test_pr_runtime_build_uses_only_same_repo_merged_sources():
+    path = ROOT / '.github/workflows/ppu-control-tests.yml'
+    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    selection = workflow['jobs']['runtime-changes']
+    assert "github.event_name == 'pull_request'" in selection['if']
+    assert 'github.event.pull_request.head.repo.full_name == github.repository' in selection['if']
+    assert 'permissions' not in selection and 'environment' not in selection
+    assert selection['steps'][0]['with']['persist-credentials'] == 'false'
+    assert int(selection['steps'][0]['with']['fetch-depth']) >= 2
+    build = workflow['jobs']['verify-runtime']
+    assert build['needs'] == 'runtime-changes'
+    assert "needs.runtime-changes.result == 'success'" in build['if']
+    assert 'needs.runtime-changes.outputs.source_sha == github.sha' in build['if']
+    assert "github.event_name == 'pull_request' && github.sha" in build['env']['SOURCE_SHA']
+    source = next(
+        step['with'] for step in build['steps'] if step.get('with', {}).get('path') == 'source'
+    )
+    assert source['ref'] == '${{ env.SOURCE_SHA }}'
+    group = workflow['concurrency']['group']
+    assert 'github.event.pull_request.number' in group and 'inputs.runtime_source_sha' in group
+
+
+@pytest.mark.parametrize(
+    'filename',
+    [
+        'pyproject.toml',
+        'uv.lock',
+        'setup.py',
+        'megatron/core/datasets/Makefile',
+        'megatron/core/datasets/helpers.cpp',
+        *[f'.github/docker/{name}' for name in container.DOCKER_FILES],
+        '.github/scripts/ppu_ci_container.py',
+        '.github/scripts/ppu_pytest_policy.py',
+        '.github/scripts/ppu_functional_pytest.py',
+        '.github/scripts/tests/test_ppu_quick.py',
+        'docs/guide.md',
+    ],
+)
+def test_pr_runtime_filter_checks_the_merge_tree_and_rejects_stale_heads(tmp_path, filename):
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ppu-control-tests.yml').read_text())
+    script = workflow['jobs']['runtime-changes']['steps'][-1]['run']
+    paths = workflow[True]['pull_request']['paths']
+    required = not filename.startswith(('docs/', '.github/scripts/tests/'))
+    if required:
+        assert any(Path(filename).match(pattern) for pattern in paths)
+
+    def git(*args):
+        return subprocess.check_output(
+            ['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org', *args],
+            cwd=tmp_path,
+            text=True,
+        ).strip()
+
+    git('init', '-q')
+    base = git('commit-tree', git('write-tree'), '-m', 'base')
+    changed = tmp_path / filename
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    changed.write_text('change')
+    git('add', '--', filename)
+    tree = git('write-tree')
+    head = git('commit-tree', tree, '-p', base, '-m', 'head')
+    merge = git('commit-tree', tree, '-p', base, '-p', head, '-m', 'merge')
+    git('update-ref', 'HEAD', merge)
+    output = tmp_path / 'outputs'
+    env = dict(
+        os.environ,
+        BASE_SHA=base,
+        HEAD_SHA=head,
+        GITHUB_SHA=merge,
+        GITHUB_OUTPUT=str(output),
+        GITHUB_STEP_SUMMARY=str(tmp_path / 'summary'),
+    )
+    command = ['bash', '-c', script]
+    stale = subprocess.run(command, cwd=tmp_path, env={**env, 'HEAD_SHA': base}, capture_output=True)
+    assert stale.returncode and not output.exists()
+    subprocess.run(command, cwd=tmp_path, env=env, check=True)
+    if required:
+        assert output.read_text() == f'source_sha={merge}\n'
+    else:
+        assert not output.exists()
+
+
 def test_manual_runtime_check_is_read_only_and_requires_an_exact_sha():
     workflow = yaml.safe_load((ROOT / '.github/workflows/ppu-control-tests.yml').read_text())
     job = workflow['jobs']['verify-runtime']

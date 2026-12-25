@@ -380,7 +380,7 @@ def test_sync_fallback_only_uses_unprivileged_cpu_checks():
     control = yaml.safe_load((workflows / "ppu-control-tests.yml").read_text())
     assert control[True]["workflow_call"]["inputs"]["runtime_source_sha"]["required"] is True
     assert "github.event_name == 'schedule'" in control["jobs"]["verify-runtime"]["if"]
-    assert set(control["jobs"]) == {"test", "verify-runtime"}
+    assert set(control["jobs"]) == {"test", "runtime-changes", "verify-runtime"}
     for check in control["jobs"].values():
         assert check["runs-on"] == "ubuntu-latest" and "environment" not in check
         assert check.get("permissions", control["permissions"]) == {"contents": "read"}

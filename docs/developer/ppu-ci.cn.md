@@ -36,6 +36,9 @@ flowchart TD
 - 手动 `cicd-ppu.yml` 支持单 UT bucket、FT assets 或 regression。assets 不训练；
   release tag 当前只执行 UT。手动诊断使用受信任的 main/dev 分支。
 - `ppu-control-tests.yml` 在相关路径的 PR（包括 `pyproject.toml` 和 `uv.lock`）及手动调度时运行独立的 CPU 回归。
+  同仓库 PR 若改动运行环境依赖、SDK 构建脚本、随包安装的 pytest 插件或数据集原生扩展，
+  还会核对 GitHub 合并预览的两个父提交，并在托管 CPU 上对该合并结果执行 SDK 构建和离线检查。
+  外部 fork 和未改动这些输入的 PR 跳过 SDK 构建。测试无需 PPU 凭据，也不发布镜像或缓存。
   手动运行时可填写 `runtime_source_sha`，用所选分支的构建脚本验证指定源码。留空时只运行脚本测试。
 
 `ppu_policy.py` 集中维护规则；`ppu_pr_authorize.py` 读取 GitHub 状态、固定 head/base/merge SHA，

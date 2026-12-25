@@ -44,8 +44,12 @@ flowchart TD
   regression. Assets mode does not train; release tags currently run UT only.
   Manual diagnostics use the trusted main/dev branches.
 - `ppu-control-tests.yml` runs CPU script regressions on relevant PR changes
-  (including `pyproject.toml` and `uv.lock`) or manual dispatch. Leave the optional
-  `runtime_source_sha` input empty to run script tests alone.
+  or manual dispatch. For same-repository PRs that change runtime dependencies,
+  SDK build scripts, bundled pytest plugins or the native dataset extension,
+  it verifies both parents of GitHub's merge commit and checks the merged SDK
+  runtime offline on a hosted CPU. Forks and PRs with unchanged build inputs
+  skip this build. The job uses no PPU credentials and publishes no images
+  or caches. For manual runs, leave `runtime_source_sha` empty to run script tests alone.
 
 `ppu_policy.py` owns the shared policy. `ppu_pr_authorize.py` reads GitHub state,
 pins head/base/merge SHAs, and rechecks them after queueing so that stale results
