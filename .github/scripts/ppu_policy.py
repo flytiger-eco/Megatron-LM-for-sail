@@ -6,7 +6,7 @@ import re
 MANUAL_RUN_PERMISSIONS = ("write", "maintain", "admin")
 
 BRANCHES = ("main", "dev")
-REFS = tuple(f"refs/heads/{branch}" for branch in BRANCHES)
+REFS = ("refs/heads/test/ppu-ci-dev-117",)  # This signed rehearsal only.
 
 
 def trusted_ref(ref: str) -> str:

@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 BRANCH = "refs/heads/main"
-DEV_REF = "refs/heads/dev"
+DEV_REF = "refs/heads/test/ppu-ci-dev-117"
 STATUS_CONTEXT = "PPU dev PR Quick"
 
 
@@ -190,6 +190,14 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
     if context.get("artifact_prefix"):
         raise ValueError("Artifact namespaces are reserved for the trusted sync handoff")
     event_name, ref = context["event_name"], context["ref"]
+    if (
+        event_name != "workflow_dispatch"
+        or ref != "refs/heads/test/ppu-ci-dev-117"
+        or context["actor"] != "Yhorm26" or context["triggering_actor"] != "Yhorm26"
+        or context["sha"] != context["control_sha"]
+        or not base_is_current(context["sha"], api, ref)
+    ):
+        raise ValueError("Only the operator's manual run of the current test tip is allowed")
     if event_name == "issue_comment":
         event = pr_from_comment(event, context, api)
     automatic_pr = event_name in ("issue_comment", "pull_request_target")

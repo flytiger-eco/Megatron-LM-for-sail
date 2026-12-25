@@ -104,12 +104,10 @@ jobs:
     if: >-
       vars.PPU_CI_ENABLED == 'true' &&
       github.repository == 'flytiger-eco/Megatron-LM-for-sail' &&
-      ((github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
-       (github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/dev') ||
-       (github.ref == 'refs/heads/main' && (inputs.sync_request != '' || github.event_name == 'issue_comment'))) &&
-      (github.event_name != 'issue_comment' ||
-       (github.event.action == 'created' && github.event.issue.pull_request &&
-        startsWith(github.event.comment.body, '/ci ')))
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test/ppu-ci-dev-117' &&
+      github.actor_id == '136038508' && github.triggering_actor == github.actor &&
+      github.workflow_sha == github.sha && inputs.functional_capture_ref == 'none' &&
+      inputs.functional_capture_sha == '' && inputs.sync_request == ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -249,8 +247,8 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/flytiger-eco/Megatron-LM-for-sail
             org.opencontainers.image.revision=${{ needs.authorize.outputs.control_sha }}
-          cache-from: type=gha,scope=ppu-control-dev
-          cache-to: type=gha,scope=ppu-control-dev,mode=max
+          cache-from: type=gha,scope=ppu-preview-117
+          cache-to: type=gha,scope=ppu-preview-117,mode=max
   execute:
     needs: [authorize, pr-pending, control-environment]
     if: >-
