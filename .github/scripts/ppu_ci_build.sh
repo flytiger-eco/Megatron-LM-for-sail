@@ -169,33 +169,17 @@ if python -c 'import json; raise SystemExit(not json.load(open(".ppu-ci/manifest
     python -m tests.test_utils.python_scripts.download_unit_tests_dataset --assets-dir "$PWD/.ppu-ci/data"
     export HF_HOME="$PWD/.ppu-ci/data/huggingface-cache"
     export HF_HUB_CACHE="$HF_HOME/hub" HF_HUB_DISABLE_TELEMETRY=1
-    HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 timeout --signal=TERM --kill-after=30s 900 python - <<'PY'
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python - <<'PY'
 import json
-import time
 from pathlib import Path
 from transformers import AutoTokenizer
 from megatron.core.tokenizers.text.libraries.megatron_hf_tokenizer import MEGATRON_CONFIG_MAP
 names = sorted({entry['tokenizer_name'] for entry in MEGATRON_CONFIG_MAP.values()})
 for name in names:
-    for attempt in range(3):
-        try:
-            AutoTokenizer.from_pretrained(name, trust_remote_code=False)
-            print('UT tokenizer cache is ready:', name, flush=True)
-            break
-        except (OSError, RuntimeError):
-            if attempt == 2:
-                raise
-            time.sleep(15 * (attempt + 1))
-Path('.ppu-ci/data/hf-tokenizers.json').write_text(json.dumps(names))
-PY
-    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python - <<'PY'
-import json
-from pathlib import Path
-from transformers import AutoTokenizer
-for name in json.loads(Path('.ppu-ci/data/hf-tokenizers.json').read_text()):
     tokenizer = AutoTokenizer.from_pretrained(name, local_files_only=True, trust_remote_code=False)
     assert tokenizer.encode('PPU CI tokenizer cache')
     print('UT tokenizer offline check passed:', name)
+Path('.ppu-ci/data/hf-tokenizers.json').write_text(json.dumps(names))
 PY
     touch .ppu-ci/data/.ready
 fi

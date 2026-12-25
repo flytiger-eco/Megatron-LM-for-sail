@@ -588,6 +588,38 @@ def test_cli_verify_only_reports_asset_readiness(provisioned, monkeypatch, capsy
     hf.fetch_official.assert_not_called()
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_ut_build_stages_only_verified_offline_tokenizers(provisioned, tmp_path, corrupt):
+    data, source, lock, _ = provisioned
+    control = tmp_path / ".ppu-ci/control"
+    control.mkdir(parents=True)
+    for script in ("ppu_functional_hf.py", "ppu_ci_paths.py"):
+        (control / script).write_bytes((ROOT / ".github/scripts" / script).read_bytes())
+    (control / hf.LOCK.name).write_bytes(encoded(lock))
+    if corrupt:
+        (source / "hub/models--bert-large-cased/refs/main").write_bytes(b"b" * 40)
+    (source / "unrelated").write_text("never copy extra files")
+    before = snapshot(data)
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
+    steps = workflow["jobs"]["build"]["steps"]
+    script = next(step["run"] for step in steps if "hf.populate(" in step.get("run", ""))
+    env = dict(
+        os.environ,
+        PPU_CPU_ASSETS_ROOT=str(data),
+        PPU_POD_ASSETS_ROOT="/assets",
+        PPU_HOST_VOLUMES=f"{data}:/assets",
+    )
+    result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=tmp_path, env=env)
+    assert snapshot(data) == before
+    cache = tmp_path / ".ppu-ci/data/huggingface-cache"
+    if corrupt:
+        assert result.returncode != 0 and not cache.exists()
+    else:
+        assert result.returncode == 0
+        assert set(snapshot(cache)) == set(hf.cache_files(lock["repositories"]))
+        hf.verify_cache(cache, lock["repositories"])
+
+
 @pytest.mark.parametrize("damage", ["missing", "same_size", "symlink"])
 def test_populate_revalidates_every_source_before_creating_output(provisioned, tmp_path, damage):
     data, destination, lock, _ = provisioned
