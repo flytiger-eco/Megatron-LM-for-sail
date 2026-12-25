@@ -444,6 +444,39 @@ def verify_envelope(manifest: dict, case: dict, directory: Path) -> dict:
     }
 
 
+def metric_failure_detail(
+    manifest: dict, case: dict, directory: Path, attempt: int, repeat: int
+) -> str:
+    """Explain an already failed run without rerunning the comparator or changing retries."""
+    phases = ("regular", "resume") if phase_count(case) == 2 else ("regular",)
+    for phase in phases:
+        try:
+            report = json.loads((directory / f"pytest-{phase}.json").read_text())
+            verify_identity(report, manifest, case, attempt, repeat)
+            if (
+                report.get("complete") is not True
+                or report.get("phase") != phase
+                or report.get("exitstatus") != 1
+                or not isinstance(report.get("failed_metrics"), list)
+                or not any(test.get("call") == "failed" for test in report["tests"].values())
+            ):
+                continue
+            metrics = [
+                name
+                for name in case["metrics"]
+                if name in report["failed_metrics"] and re.fullmatch(r"[A-Za-z0-9 _()-]{1,64}", name)
+            ]
+            if metrics:
+                return (
+                    f"Upstream {phase} comparison failed on attempt {attempt}, repeat {repeat} "
+                    f"for {', '.join(metrics)}"
+                )
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            # Missing or stale diagnostics must not mask the original failure.
+            continue
+    return ""
+
+
 def verify_case(manifest: dict, case: dict, directory: Path) -> dict:
     report = {
         "id": case["id"],
@@ -522,6 +555,10 @@ def verify_case(manifest: dict, case: dict, directory: Path) -> dict:
                 failures = [result["classification"] for result in results if not result["success"]]
                 if failures:
                     report["classification"] = failures[-1]
+                    if failures[-1] in ("hard_failure", "execution_failure"):
+                        detail = metric_failure_detail(manifest, case, repeat_dir, attempt, repeat)
+                        if detail:
+                            raise ValueError(detail)
                 raise ValueError("Final attempt lacks all required successful repetitions")
         if total_repeats_seconds > elapsed + 1:
             raise ValueError("Inconsistent case and repetition timings")

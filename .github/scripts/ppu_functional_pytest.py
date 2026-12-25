@@ -61,6 +61,15 @@ def pytest_collectreport(report):
 
 def pytest_runtest_logreport(report):
     _REPORT["tests"].setdefault(report.nodeid, {})[report.when] = report.outcome
+    if report.when == "call" and report.failed:
+        # Keep only the upstream comparator's final assertion, never the traceback.
+        crash = getattr(report.longrepr, "reprcrash", None)
+        message = getattr(crash, "message", "")
+        prefix = "AssertionError: The following metrics failed: "
+        if isinstance(message, str) and message.startswith(prefix):
+            # Multiple comparisons can fail for the same metric.
+            names = message.splitlines()[0].removeprefix(prefix).split(", ")
+            _REPORT["failed_metrics"] = list(dict.fromkeys(names))
 
 
 def pytest_sessionfinish(session, exitstatus):
