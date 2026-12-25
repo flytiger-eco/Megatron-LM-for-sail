@@ -27,6 +27,12 @@ flowchart TD
 - Synchronization keeps the existing candidate-PR flow for main and direct
   publication for dev. After publication, `sync_request` calls `cicd-ppu.yml`
   directly, without relying on a `GITHUB_TOKEN` push to trigger Actions.
+- If the main candidate was pushed but draft PR creation failed, the sync stays
+  failed. After confirming the branch still points to that commit,
+  `check-main-candidate` uses the main control scripts to check its SDK on a hosted
+  CPU. No `sync_request` is issued and no PPU is requested. After restoring PR
+  creation access, retry the sync. It reuses the published commit only if the
+  tree and both ordered parents match the rebuilt candidate.
 - Ordinary pushes, synchronization, and authorized PRs without scope labels run UT quick
   and FT L0 once, with a 30-minute training budget per case. `Run tests` selects
   lightweight observation; `Run functional tests` expands numerical testing to L1.
@@ -221,6 +227,11 @@ gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main
   -f functional_cases=gpt/gpt3_mcore_te_tp1_pp1_dist_optimizer_no_mmap_bin_files \
   -f functional_repeat=1 -f functional_timeout=15
 ```
+
+If `functional-assets` fails, check the execution summary. When no preflight
+result arrives, check runner setup, container startup and action downloads.
+If the CPU container cannot see the asset root, verify its NAS mount and path.
+Files under an inaccessible root are reported as unchecked.
 
 After assets pass, change `functional_mode` to `regression` to request PPUs. This
 case runs 50 steps on one eight-card worker. For one UT bucket, use

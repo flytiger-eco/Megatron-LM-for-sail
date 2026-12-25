@@ -25,6 +25,10 @@ flowchart TD
 
 - 同步沿用现有 main 候选 PR / dev 直接发布机制。发布后通过 `sync_request`
   调用 `cicd-ppu.yml`，无需依赖 `GITHUB_TOKEN` push 再触发 Actions。
+- 如果 main 候选已推送但创建草稿 PR 失败，同步仍会报错。确认远端分支还指向该提交后，
+  `check-main-candidate` 会用 main 的控制脚本在托管 CPU 上验证候选的 SDK 环境。
+  此时不发出 `sync_request`，不申请 PPU。修复创建 PR 的权限后重跑，已有候选的文件树和
+  两个父提交的顺序都与新候选一致时才会复用原提交。
 - 普通 push、同步和已获授权的无标签 PR：UT quick、FT L0、运行一次、每 case 30 分钟训练预算。
   `Run tests` 选择轻量观察，`Run functional tests` 扩大数值测试到 L1。
 - 文档和纯编排 PR 豁免设备；镜像、依赖、执行脚本、recipe、golden 和模型代码仍需测试。
@@ -162,7 +166,10 @@ gh workflow run cicd-ppu.yml --repo flytiger-eco/Megatron-LM-for-sail --ref main
   -f functional_repeat=1 -f functional_timeout=15
 ```
 
-资产通过后将 `functional_mode` 改为 `regression` 才申请 PPU；该 case 为 50 步，当前 worker 为单机 8 卡。
+若 `functional-assets` 失败，先查看执行汇总。未收到预检结果时，检查 Runner 初始化、容器启动和 Action 下载。
+若 CPU 容器看不到资产根目录，先核对 NAS 挂载和路径。根目录不可访问时，子文件会标记为未检查。
+
+资产通过后将 `functional_mode` 改为 `regression` 才申请 PPU。该 case 为 50 步，当前 worker 为单机 8 卡。
 UT 单 bucket 使用 `test_kind=unit scope=full suite_family=nvidia-dev unit_bucket=tests/unit_tests/test_model_configs.py repeat=1`。
 检查 UT `failed=0`；FT 检查 `numerical_validation=true`、`numeric_passed=1`、`numeric_failed=0`。
 CPU 回归、assets 成功和镜像缓存命中都不代表训练精度或性能已验收。

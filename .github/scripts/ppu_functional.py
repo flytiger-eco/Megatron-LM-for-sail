@@ -795,11 +795,14 @@ def check_asset(root: Path, requirement: dict) -> dict:
         stat = path.stat()
         result.update(exists=True, readable=os.access(path, os.R_OK), size=stat.st_size)
         if not result["readable"]:
-            raise ValueError("Asset is not readable")
+            raise PermissionError("Asset is not readable")
         if requirement["kind"] == "directory":
-            if not path.is_dir() or not os.access(path, os.X_OK):
-                raise ValueError("Asset is not an accessible directory")
+            if not path.is_dir():
+                raise NotADirectoryError("Asset is not a directory")
+            if not os.access(path, os.X_OK):
+                raise PermissionError("Asset is not an accessible directory")
             if next(path.iterdir(), None) is None:
+                result["error_code"] = "empty"
                 raise ValueError("Asset directory is empty")
         elif not path.is_file() or stat.st_size == 0:
             raise ValueError("Asset is not a nonempty regular file")
@@ -813,6 +816,12 @@ def check_asset(root: Path, requirement: dict) -> dict:
         result["ok"] = True
     except (OSError, ValueError) as exc:
         result["reason"] = str(exc)
+        if isinstance(exc, FileNotFoundError):
+            result["error_code"] = "missing"
+        elif isinstance(exc, PermissionError):
+            result["error_code"] = "denied"
+        elif isinstance(exc, NotADirectoryError):
+            result["error_code"] = "not_directory"
     return result
 
 
@@ -836,12 +845,28 @@ def asset_report(
     root_check = check_asset(
         root, {"relative_path": ".", "kind": "directory", "purposes": ["asset_root"]}
     )
+
+    def inspect(requirement):
+        if root_check["ok"]:
+            return check_asset(root, requirement)
+        # One inaccessible mount must not trigger a cascade of NAS requests or
+        # imply that every file underneath it is missing.
+        return {
+            **requirement,
+            "checked_path": None,
+            "exists": None,
+            "readable": None,
+            "size": None,
+            "ok": False,
+            "reason": "Not checked because the asset root is unavailable",
+        }
+
     cases = [
         {
             "id": key,
             "name": case["name"],
             "observation": case["observation"],
-            "assets": [check_asset(root, requirement) for requirement in case["assets"]],
+            "assets": [inspect(requirement) for requirement in case["assets"]],
             "unresolved_dependencies": [
                 {
                     **requirement,
@@ -890,6 +915,13 @@ def asset_report(
             )
         ),
     }
+
+
+def asset_diagnostic(report: dict) -> str:
+    """Export only a fixed category, never a physical path or OS error text."""
+    if report["result"] == "cpu_preflight_unreachable":
+        return "root_" + report["root"].get("error_code", "unavailable")
+    return report["result"]
 
 
 def public_asset_report(report: dict) -> dict:
@@ -986,6 +1018,8 @@ def main() -> None:
         trusted_root = paths.asset_root(manifest, args.location)
         report = asset_report(manifest, trusted_root, location=args.location, case_id=args.case_id)
         write_asset_report(report, args.output)
+        if args.location == "cpu":
+            emit("asset_diagnostic", asset_diagnostic(report))
         raise SystemExit(0 if report["ok"] else 1)
     inputs = json.loads(os.environ.get("PPU_INPUTS", "{}"))
     config = select_config(inputs)

@@ -213,6 +213,50 @@ def test_device_and_result_jobs_use_only_the_trusted_plan(workflow, job):
         assert ".ppu-ci/control/ppu_ci_container.py verify-image" in scripts
 
 
+@pytest.mark.parametrize("diagnostic", ["path_configuration", "root_missing", "assets_ready"])
+def test_asset_preflight_workflow_reports_only_the_diagnostic(tmp_path, diagnostic):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
+    steps = workflow["jobs"]["functional-assets"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "preflight")
+    plan = tmp_path / ".ppu-ci"
+    plan.mkdir()
+    (plan / "control").symlink_to(ROOT / ".github/scripts", target_is_directory=True)
+    manifest = {
+        "schema_version": 2,
+        "test_kind": "functional",
+        "config": {"data_path": "ppu://assets/pod", "cpu_data_path": "ppu://assets/cpu"},
+        "coverage": {"ignored_missing_golden": [], "upstream_disabled": []},
+        "identity": {},
+        "functional": {
+            "mock": {
+                "name": "fixture",
+                "observation": False,
+                "assets": [],
+                "tokenizer_dependencies": [],
+            }
+        },
+    }
+    (plan / "manifest.json").write_text(json.dumps(manifest))
+    root = tmp_path / "private-assets"
+    if diagnostic == "assets_ready":
+        root.mkdir()
+        (root / "fixture").touch()
+    output = tmp_path / "out"
+    env = {
+        "PATH": sys.executable.rsplit("/", 1)[0] + ":/usr/bin:/bin",
+        "GITHUB_OUTPUT": str(output),
+        "PPU_HOST_VOLUMES": f"{root}:/assets" if diagnostic != "path_configuration" else "",
+        "PPU_CPU_ASSETS_ROOT": str(root),
+        "PPU_POD_ASSETS_ROOT": "/assets",
+    }
+    run = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script], env=env, cwd=tmp_path, capture_output=True
+    )
+    assert run.returncode == int(diagnostic != "assets_ready"), run.stderr
+    assert output.read_text() == f"asset_diagnostic={diagnostic}\n"
+    assert (plan / "assets-report.json").exists() == (diagnostic != "path_configuration")
+
+
 def test_combined_functional_job_requires_successful_unit_tests():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
     condition = workflow["jobs"]["functional-tests"]["if"]
@@ -228,9 +272,23 @@ def test_combined_functional_job_requires_successful_unit_tests():
 
 
 @pytest.mark.parametrize(
-    "failure", ["", "functional-assets", "runtime-environment", "unit-tests", "functional-tests"]
+    "failure,diagnostic,expected",
+    [
+        ("", "", ""),
+        ("functional-assets", "", "runner setup"),
+        ("functional-assets", "plan_download", "download the trusted plan"),
+        ("functional-assets", "path_configuration", "configured mounts"),
+        ("functional-assets", "root_missing", "NAS mount"),
+        ("functional-assets", "root_denied", "permission"),
+        ("functional-assets", "asset_layout_error", "individual files"),
+        ("functional-assets", "assets_ready", "evidence export"),
+        ("functional-assets", "private/error/text", "runner setup"),
+        ("runtime-environment", "", ""),
+        ("unit-tests", "", ""),
+        ("functional-tests", "", ""),
+    ],
 )
-def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
+def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure, diagnostic, expected):
     workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
     script = workflow["jobs"]["result"]["steps"][0]["run"]
     summary, outputs = tmp_path / "summary", tmp_path / "outputs"
@@ -249,6 +307,7 @@ def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
         "UT_ENABLED": "true",
         "TEST_KIND": "combined",
         "FUNCTIONAL_SUCCESS": "false" if failure else "true",
+        "ASSET_DIAGNOSTIC": diagnostic,
         "TARGET_SHA": "a" * 40,
         "CONTROL_SHA": "b" * 40,
         "ARTIFACT_PREFIX": "sync-dev-",
@@ -266,6 +325,9 @@ def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
     ]
     for stage, key in stages.items():
         assert f"| {stage} | {env[key]} |" in summary.read_text()
+    assert ("CPU asset preflight failed" in summary.read_text()) == bool(expected)
+    assert expected in summary.read_text()
+    assert "private/error/text" not in summary.read_text()
 
 
 @pytest.mark.parametrize("branch", BRANCHES)
@@ -304,7 +366,27 @@ def test_cpu_only_filter_preserves_runtime_and_dependency_coverage(filename, exp
         assert not auth.cpu_only(7, pull, lambda _: renamed)
 
 
-@pytest.mark.parametrize("retry", ["equivalent", "different_tree", "reversed_parents"])
+def test_sync_fallback_only_uses_unprivileged_cpu_checks():
+    workflows = ROOT / ".github/workflows"
+    worker = yaml.safe_load((workflows / "copilot-upstream-sync-worker.yml").read_text())
+    job = worker["jobs"]["check-main-candidate"]
+    assert job["needs"] == "publish"
+    assert "needs.publish.result == 'failure'" in job["if"]
+    assert "needs.publish.outputs.cpu_candidate_sha != ''" in job["if"]
+    assert "inputs.sync_branch == 'main'" in job["if"] and "!cancelled()" in job["if"]
+    assert job["permissions"] == {"contents": "read"} and "secrets" not in job
+    assert job["uses"] == "./.github/workflows/ppu-control-tests.yml"
+    assert job["with"] == {"runtime_source_sha": "${{ needs.publish.outputs.cpu_candidate_sha }}"}
+    control = yaml.safe_load((workflows / "ppu-control-tests.yml").read_text())
+    assert control[True]["workflow_call"]["inputs"]["runtime_source_sha"]["required"] is True
+    assert "github.event_name == 'schedule'" in control["jobs"]["verify-runtime"]["if"]
+    assert set(control["jobs"]) == {"test", "verify-runtime"}
+    for check in control["jobs"].values():
+        assert check["runs-on"] == "ubuntu-latest" and "environment" not in check
+        assert check.get("permissions", control["permissions"]) == {"contents": "read"}
+
+
+@pytest.mark.parametrize("retry", ["equivalent", "different_tree", "reversed_parents", "moved"])
 def test_sync_retry_after_pr_creation_failure(tmp_path, retry):
     """Exercise the real publish block against a local Git remote and a stub PR API."""
     workflow = yaml.safe_load(
@@ -327,7 +409,12 @@ def test_sync_retry_after_pr_creation_failure(tmp_path, retry):
         gh() {
             case "$1 $2" in
                 "pr list") return 0 ;;
-                "pr create") echo "$@" > pr-args; [[ "$allow_create" == yes ]] && echo local/pr/1 ;;
+                "pr create")
+                    echo "$@" > pr-args
+                    if [[ "$allow_create" == move ]]; then
+                        git --git-dir=../origin.git update-ref "refs/heads/$PR_BRANCH" "$BASE_SHA"
+                    fi
+                    [[ "$allow_create" == yes ]] && echo local/pr/1 ;;
                 *) return 2 ;;
             esac
         }
@@ -342,7 +429,7 @@ def test_sync_retry_after_pr_creation_failure(tmp_path, retry):
         BASE_SHA=$(git commit-tree "$tree" -m base)
         UPSTREAM_SHA=$(git commit-tree "$tree" -m upstream)
         CANDIDATE_SHA=$(git commit-tree "$tree" -p "$BASE_SHA" -p "$UPSTREAM_SHA" -m initial)
-        allow_create=no
+        GITHUB_OUTPUT=$PWD/first-output
     """
     repo = tmp_path / "checkout"
     repo.mkdir()
@@ -355,10 +442,16 @@ def test_sync_retry_after_pr_creation_failure(tmp_path, retry):
             capture_output=True,
         )
 
-    first = run(setup + publish)
+    action = "move" if retry == "moved" else "no"
+    first = run(setup + f"allow_create={action}\n" + publish)
     assert first.returncode != 0 and "SYNC_PR_TOKEN is absent" in first.stdout
+    if retry == "moved":
+        assert "Candidate branch changed" in first.stdout
+        assert not (repo / "first-output").exists()
+        return
     original = run("git ls-remote --heads origin").stdout.split()[0]
-    assert not (repo / "output").exists()
+    assert (repo / "first-output").read_text() == f"cpu_candidate_sha={original}\n"
+    assert original in (repo / "summary").read_text()
     retry_setup = f"""
         BASE_SHA=$(git rev-parse {original}^1)
         UPSTREAM_SHA=$(git rev-parse {original}^2)
@@ -373,7 +466,9 @@ def test_sync_retry_after_pr_creation_failure(tmp_path, retry):
     if retry == "equivalent":
         assert second.returncode == 0, second.stderr
         assert f"Two-parent merge candidate: {original}" in (repo / "pr-args").read_text()
-        request = json.loads((repo / "output").read_text().split("=", 1)[1])
+        key, body = (repo / "output").read_text().split("=", 1)
+        assert key == "sync_request"
+        request = json.loads(body)
         assert request["target_sha"] == original
     else:
         assert second.returncode != 0 and "different tree or merge parents" in second.stdout

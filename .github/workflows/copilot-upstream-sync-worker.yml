@@ -252,6 +252,7 @@ jobs:
     needs: merge
     outputs:
       sync_request: ${{ steps.publish.outputs.sync_request }}
+      cpu_candidate_sha: ${{ steps.publish.outputs.cpu_candidate_sha }}
     if: needs.merge.outputs.changed == 'true' && inputs.publish && github.ref == 'refs/heads/main' && github.repository == 'flytiger-eco/Megatron-LM-for-sail'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -363,9 +364,19 @@ jobs:
             )
             if ! PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$PR_BRANCH" \
               --draft --title "sync: merge upstream main (${UPSTREAM_SHA:0:12})" --body "$BODY"); then
-              echo "::error::PR creation failed. Candidate $CANDIDATE_SHA remains on $PR_BRANCH."
+              echo "::error::PR creation failed for candidate $CANDIDATE_SHA on $PR_BRANCH."
               if [[ "$CUSTOM_PR_TOKEN_CONFIGURED" != 'true' ]]; then
                 echo '::error::SYNC_PR_TOKEN is absent. Check whether GitHub Actions can create pull requests.'
+              fi
+              # Keep publication failed and withhold the PPU handoff. Only a verified remote
+              # commit can be used by the independent, read-only CPU job.
+              remote=$(git ls-remote --refs origin "refs/heads/$PR_BRANCH")
+              if [[ "$remote" == "$CANDIDATE_SHA"$'\t'"refs/heads/$PR_BRANCH" ]]; then
+                printf 'cpu_candidate_sha=%s\n' "$CANDIDATE_SHA" >> "$GITHUB_OUTPUT"
+                printf 'Draft PR creation failed. [Compare the published candidate](https://github.com/%s/compare/main...%s). Only CPU checks can proceed for `%s`.\n' \
+                  "$GITHUB_REPOSITORY" "$PR_BRANCH" "$CANDIDATE_SHA" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo '::error::Candidate branch changed or disappeared. No checks were requested.'
               fi
               exit 1
             fi
@@ -379,3 +390,16 @@ jobs:
             --arg base_sha "$BASE_SHA" --arg upstream_sha "$UPSTREAM_SHA" --arg target_sha "$CANDIDATE_SHA" \
             '{target_branch: $target_branch, source_ref: $source_ref, base_sha: $base_sha, upstream_sha: $upstream_sha, target_sha: $target_sha}')
           printf 'sync_request=%s\n' "$SYNC_REQUEST" >> "$GITHUB_OUTPUT"
+
+  check-main-candidate:
+    needs: publish
+    if: >-
+      always() && !cancelled() && needs.publish.result == 'failure' &&
+      inputs.publish && inputs.sync_branch == 'main' && github.ref == 'refs/heads/main' &&
+      github.repository == 'flytiger-eco/Megatron-LM-for-sail' &&
+      needs.publish.outputs.cpu_candidate_sha != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ppu-control-tests.yml
+    with:
+      runtime_source_sha: ${{ needs.publish.outputs.cpu_candidate_sha }}

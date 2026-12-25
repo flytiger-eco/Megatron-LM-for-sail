@@ -1,5 +1,11 @@
 name: PPU control tests
 on:
+  workflow_call:
+    inputs:
+      runtime_source_sha:
+        description: Published main sync candidate to check on a hosted CPU
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       runtime_source_sha:
@@ -25,11 +31,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ppu-control-${{ github.event.pull_request.number || github.ref }}
+  group: ppu-control-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ inputs.runtime_source_sha && 'runtime' || 'scripts' }}
   cancel-in-progress: true
 jobs:
   verify-runtime:
-    if: github.event_name == 'workflow_dispatch' && inputs.runtime_source_sha != ''
+    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && inputs.runtime_source_sha != ''
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
