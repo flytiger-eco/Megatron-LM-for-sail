@@ -304,6 +304,82 @@ def test_cpu_only_filter_preserves_runtime_and_dependency_coverage(filename, exp
         assert not auth.cpu_only(7, pull, lambda _: renamed)
 
 
+@pytest.mark.parametrize("retry", ["equivalent", "different_tree", "reversed_parents"])
+def test_sync_retry_after_pr_creation_failure(tmp_path, retry):
+    """Exercise the real publish block against a local Git remote and a stub PR API."""
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/copilot-upstream-sync-worker.yml").read_text()
+    )
+    steps = workflow["jobs"]["publish"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "publish")
+    publish = script.split('PR_BRANCH="$SYNC_BRANCH"', 1)[1]
+    environment = """
+        export GIT_ALLOW_PROTOCOL=file
+        GITHUB_STEP_SUMMARY=$PWD/summary
+        GITHUB_OUTPUT=$PWD/output
+        GITHUB_REPOSITORY=local/test
+        GH_TOKEN=unused
+        CUSTOM_PR_TOKEN_CONFIGURED=false
+        TRACKING_ISSUE=1
+        SYNC_BRANCH=main
+        UPSTREAM_BRANCH=main
+        UPSTREAM_REPOSITORY=local/upstream
+        gh() {
+            case "$1 $2" in
+                "pr list") return 0 ;;
+                "pr create") echo "$@" > pr-args; [[ "$allow_create" == yes ]] && echo local/pr/1 ;;
+                *) return 2 ;;
+            esac
+        }
+    """
+    setup = """
+        git init -q --bare ../origin.git
+        git init -q
+        git remote add origin ../origin.git
+        git config user.email test@example.org
+        git config user.name test
+        tree=$(git mktree </dev/null)
+        BASE_SHA=$(git commit-tree "$tree" -m base)
+        UPSTREAM_SHA=$(git commit-tree "$tree" -m upstream)
+        CANDIDATE_SHA=$(git commit-tree "$tree" -p "$BASE_SHA" -p "$UPSTREAM_SHA" -m initial)
+        allow_create=no
+    """
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+
+    def run(commands):
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", environment + commands],
+            cwd=repo,
+            text=True,
+            capture_output=True,
+        )
+
+    first = run(setup + publish)
+    assert first.returncode != 0 and "SYNC_PR_TOKEN is absent" in first.stdout
+    original = run("git ls-remote --heads origin").stdout.split()[0]
+    assert not (repo / "output").exists()
+    retry_setup = f"""
+        BASE_SHA=$(git rev-parse {original}^1)
+        UPSTREAM_SHA=$(git rev-parse {original}^2)
+        parents=(-p "$BASE_SHA" -p "$UPSTREAM_SHA")
+        if [[ "{retry}" == reversed_parents ]]; then parents=(-p "$UPSTREAM_SHA" -p "$BASE_SHA"); fi
+        if [[ "{retry}" == different_tree ]]; then git add pr-args; fi
+        CANDIDATE_SHA=$(git commit-tree "$(git write-tree)" "${{parents[@]}}" -m rebuilt)
+        allow_create=yes
+    """
+    second = run(retry_setup + publish)
+    assert run("git ls-remote --heads origin").stdout.split()[0] == original
+    if retry == "equivalent":
+        assert second.returncode == 0, second.stderr
+        assert f"Two-parent merge candidate: {original}" in (repo / "pr-args").read_text()
+        request = json.loads((repo / "output").read_text().split("=", 1)[1])
+        assert request["target_sha"] == original
+    else:
+        assert second.returncode != 0 and "different tree or merge parents" in second.stdout
+        assert not (repo / "output").exists()
+
+
 def sync_fixture(branch):
     from test_ppu_quick import BASE_SHA, MERGE_SHA, REPOSITORY
 
