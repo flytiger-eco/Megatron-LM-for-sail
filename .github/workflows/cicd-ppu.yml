@@ -178,7 +178,7 @@ jobs:
       actions: read
       statuses: write
       packages: write
-    uses: flytiger-eco/Megatron-LM-for-sail/.github/workflows/cicd-ppu.yml@dev
+    uses: flytiger-eco/Megatron-LM-for-sail/.github/workflows/cicd-ppu.yml@fb5a68cdb6acedbb14179db79f67d0758df37071
     secrets:
       PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
       PPU_CPU_RUN_ROOT: ${{ secrets.PPU_CPU_RUN_ROOT }}
