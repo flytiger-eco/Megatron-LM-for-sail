@@ -58,6 +58,25 @@ def test_cancellation_is_not_retryable(code):
     assert results.classify_failure(code, "DistNetworkError") == "cancelled"
 
 
+@pytest.mark.parametrize(
+    "grad, count, expected",
+    [
+        ("7.200", "0", "passed"),
+        ("7.200", "1", "hard_failure"),
+        ("7.200", "01", "hard_failure"),
+        ("nan", "0", "hard_failure"),
+        ("inf", "0", "hard_failure"),
+    ],
+)
+def test_training_nan_counter_is_distinct_from_nonfinite_gradients(grad, count, expected):
+    line = (
+        f"grad norm: {grad} | num zeros: 1643267.0 | number of skipped iterations:   0 | "
+        f"number of nan iterations:   {count} |"
+    )
+    assert results.classify_failure(0, line) == expected
+    assert results.classify_failure(0, line + " lm loss: nan") == "hard_failure"
+
+
 def test_budget_and_missing_report_are_not_retryable():
     assert results.classify_failure(124, "DistNetworkError") == "budget_exhausted"
     assert (
