@@ -11,6 +11,7 @@ causal-conv1d = "1.7.0+v0.1.0.ppu2.2.0"
 fla-core = "0.5.2+v0.1.0.ppu2.2.0"
 flash-linear-attention = "0.5.2+v0.1.0.ppu2.2.0"
 pla = "1.0.0+v0.1.0.ppu2.2.0"
+deep-ep = "2.2.1+v0.1.0.ppu2.2.0"
 flashinfer-python = "0.6.18+v0.2.0.ppu2.2.0"
 fast-hadamard-transform = "1.1.0.post2+v0.1.0.ppu2.2.0"
 
