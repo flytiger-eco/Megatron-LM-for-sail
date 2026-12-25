@@ -188,6 +188,50 @@ def test_device_and_result_jobs_use_only_the_trusted_plan(workflow, job):
         assert ".ppu-ci/control/ppu_ci_container.py verify-image" in scripts
 
 
+@pytest.mark.parametrize("diagnostic", ["path_configuration", "root_missing", "assets_ready"])
+def test_asset_preflight_workflow_reports_only_the_diagnostic(tmp_path, diagnostic):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
+    steps = workflow["jobs"]["functional-assets"]["steps"]
+    script = next(step["run"] for step in steps if step.get("id") == "preflight")
+    plan = tmp_path / ".ppu-ci"
+    plan.mkdir()
+    (plan / "control").symlink_to(ROOT / ".github/scripts", target_is_directory=True)
+    manifest = {
+        "schema_version": 2,
+        "test_kind": "functional",
+        "config": {"data_path": "ppu://assets/pod", "cpu_data_path": "ppu://assets/cpu"},
+        "coverage": {"ignored_missing_golden": [], "upstream_disabled": []},
+        "identity": {},
+        "functional": {
+            "mock": {
+                "name": "fixture",
+                "observation": False,
+                "assets": [],
+                "tokenizer_dependencies": [],
+            }
+        },
+    }
+    (plan / "manifest.json").write_text(json.dumps(manifest))
+    root = tmp_path / "private-assets"
+    if diagnostic == "assets_ready":
+        root.mkdir()
+        (root / "fixture").touch()
+    output = tmp_path / "out"
+    env = {
+        "PATH": sys.executable.rsplit("/", 1)[0] + ":/usr/bin:/bin",
+        "GITHUB_OUTPUT": str(output),
+        "PPU_HOST_VOLUMES": f"{root}:/assets" if diagnostic != "path_configuration" else "",
+        "PPU_CPU_ASSETS_ROOT": str(root),
+        "PPU_POD_ASSETS_ROOT": "/assets",
+    }
+    run = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", script], env=env, cwd=tmp_path, capture_output=True
+    )
+    assert run.returncode == int(diagnostic != "assets_ready"), run.stderr
+    assert output.read_text() == f"asset_diagnostic={diagnostic}\n"
+    assert (plan / "assets-report.json").exists() == (diagnostic != "path_configuration")
+
+
 def test_combined_functional_job_requires_successful_unit_tests():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
     condition = workflow["jobs"]["functional-tests"]["if"]
@@ -203,9 +247,23 @@ def test_combined_functional_job_requires_successful_unit_tests():
 
 
 @pytest.mark.parametrize(
-    "failure", ["", "functional-assets", "runtime-environment", "unit-tests", "functional-tests"]
+    "failure,diagnostic,expected",
+    [
+        ("", "", ""),
+        ("functional-assets", "", "runner setup"),
+        ("functional-assets", "plan_download", "download the trusted plan"),
+        ("functional-assets", "path_configuration", "configured mounts"),
+        ("functional-assets", "root_missing", "NAS mount"),
+        ("functional-assets", "root_denied", "permission"),
+        ("functional-assets", "asset_layout_error", "individual files"),
+        ("functional-assets", "assets_ready", "evidence export"),
+        ("functional-assets", "private/error/text", "runner setup"),
+        ("runtime-environment", "", ""),
+        ("unit-tests", "", ""),
+        ("functional-tests", "", ""),
+    ],
 )
-def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
+def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure, diagnostic, expected):
     workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
     script = workflow["jobs"]["result"]["steps"][0]["run"]
     summary, outputs = tmp_path / "summary", tmp_path / "outputs"
@@ -224,6 +282,7 @@ def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
         "UT_ENABLED": "true",
         "TEST_KIND": "combined",
         "FUNCTIONAL_SUCCESS": "false" if failure else "true",
+        "ASSET_DIAGNOSTIC": diagnostic,
         "TARGET_SHA": "a" * 40,
         "CONTROL_SHA": "b" * 40,
         "ARTIFACT_PREFIX": "sync-dev-",
@@ -241,6 +300,9 @@ def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure):
     ]
     for stage, key in stages.items():
         assert f"| {stage} | {env[key]} |" in summary.read_text()
+    assert ("CPU asset preflight failed" in summary.read_text()) == bool(expected)
+    assert expected in summary.read_text()
+    assert "private/error/text" not in summary.read_text()
 
 
 @pytest.mark.parametrize("branch", BRANCHES)

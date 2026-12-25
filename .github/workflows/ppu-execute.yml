@@ -153,6 +153,8 @@ jobs:
     runs-on: k8s-runner-group-cpu-flytiger
     environment: ppu-ci
     timeout-minutes: 15
+    outputs:
+      diagnostic: ${{ steps.preflight.outputs.asset_diagnostic || (steps.plan.outcome == 'failure' && 'plan_download') || (steps.preflight.outcome == 'failure' && 'preflight_error') }}
     container:
       image: ${{ inputs.control_image }}
       credentials:
@@ -160,20 +162,25 @@ jobs:
         password: ${{ github.token }}
     steps:
       - uses: actions/download-artifact@v4
+        id: plan
         with:
           name: ${{ inputs.artifact_prefix }}ppu-plan
           path: .ppu-ci
       - name: Read-only NAS asset preflight (no PPU requested)
+        id: preflight
         env:
           PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
           PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
           PPU_POD_ASSETS_ROOT: ${{ secrets.PPU_POD_ASSETS_ROOT }}
         run: |
-          python3 -I .ppu-ci/control/ppu_ci_paths.py assets
+          if ! python3 -I .ppu-ci/control/ppu_ci_paths.py assets; then
+            echo 'asset_diagnostic=path_configuration' >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           python3 -I .ppu-ci/control/ppu_functional.py assets --output .ppu-ci --location cpu
       - name: Export checked public evidence
         id: public-functional-assets-166
-        if: ${{ always() && !cancelled() }}
+        if: ${{ always() && !cancelled() && steps.preflight.outputs.asset_diagnostic != '' && steps.preflight.outputs.asset_diagnostic != 'path_configuration' }}
         env:
           PPU_HOST_VOLUMES: ${{ secrets.PPU_HOST_VOLUMES }}
           PPU_CPU_ASSETS_ROOT: ${{ secrets.PPU_CPU_ASSETS_ROOT }}
@@ -538,6 +545,7 @@ jobs:
           TEST_KIND: ${{ needs.configure.outputs.test_kind }}
           FUNCTIONAL_MODE: ${{ needs.configure.outputs.functional_mode }}
           ASSETS_RESULT: ${{ needs.functional-assets.result }}
+          ASSET_DIAGNOSTIC: ${{ needs.functional-assets.outputs.diagnostic }}
           FUNCTIONAL_SUCCESS: ${{ needs.configure.result == 'success' && needs.functional-assets.result == 'success' && needs.admit-build.result == 'success' && needs.build.result == 'success' && needs.functional-tests.result == 'success' }}
           UT_RESULT: ${{ needs.unit-tests.result }}
           ADMISSION_RESULT: ${{ needs.admit-build.result }}
@@ -566,6 +574,23 @@ jobs:
             stage unit-tests "$UT_RESULT"
             stage functional-tests "$FT_RESULT"
             printf '\n'
+            if [[ "$ASSETS_RESULT" == failure ]]; then
+              case "${ASSET_DIAGNOSTIC:-}" in
+                path_configuration) detail='Check CPU and Pod asset paths against the configured mounts.' ;;
+                plan_download) detail='The runner could not download the trusted plan.' ;;
+                root_missing) detail='The CPU container cannot find the asset root. Check its NAS mount and configured path.' ;;
+                root_denied) detail='The CPU container lacks read or traverse permission on the asset root.' ;;
+                root_not_directory) detail='The configured CPU asset root is not a directory.' ;;
+                root_empty) detail='The CPU asset directory is empty. Check the mounted volume.' ;;
+                root_unavailable) detail='The CPU asset root is inaccessible.' ;;
+                asset_source_mapping_required) detail='Check the fixed tokenizer source mappings.' ;;
+                asset_layout_error) detail='The root is accessible. Check individual files in the asset report.' ;;
+                assets_ready) detail='The files passed preflight. Check evidence export and upload.' ;;
+                preflight_error) detail='The asset check exited before writing a report.' ;;
+                *) detail='No preflight result. Check runner setup, container startup and action downloads.' ;;
+              esac
+              printf 'CPU asset preflight failed. %s\n' "$detail"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           printf 'failed_stage=%s\n' "$failed_stage" >> "$GITHUB_OUTPUT"
           if [[ "$TEST_KIND" == combined ]]; then
