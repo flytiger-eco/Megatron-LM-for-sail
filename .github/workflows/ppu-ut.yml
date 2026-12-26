@@ -133,6 +133,9 @@ jobs:
               --output "$PPU_ARTIFACT_DIR" --plan .ppu-ci --bundle-digest "$PPU_BUNDLE_DIGEST"
             [[ "$(< "$PPU_ARTIFACT_DIR/commit.txt")" == "$PPU_TARGET_SHA" ]]
             [[ "$(< "$PPU_ARTIFACT_DIR/control.txt")" == "$PPU_CONTROL_SHA" ]]
+            # Upstream preprocessing tests run scripts from /opt/megatron-lm/tools.
+            [[ ! -e tools && ! -L tools ]]
+            ln -s "$PPU_SOURCE_ROOT/tools" tools
             bash "$PPU_CONTROL_DIR/ppu_ci_run.sh" '${{ matrix.id }}'
       - name: Export checked public evidence
         id: public-test-100

@@ -958,6 +958,7 @@ def test_ut_workflow_restores_same_run_bundle_before_execution(sealed_bundle, tm
     env = {
         **os.environ,
         "TEST_WORKSPACE": str(workspace),
+        "PPU_SOURCE_ROOT": str(ROOT),
         "PPU_BUNDLE_DIR": str(bundle),
         "PPU_ARTIFACT_DIR": str(workspace / ".ppu-bundle"),
         "PPU_CONTROL_DIR": str(workspace / ".ppu-ci/control"),
@@ -968,7 +969,10 @@ def test_ut_workflow_restores_same_run_bundle_before_execution(sealed_bundle, tm
     result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True)
     assert (result.returncode == 0) is (damage == "none"), result.stdout + result.stderr
     assert ("UT_STARTED:dev-023" in result.stdout) is (damage == "none")
+    assert (workspace / "tools").is_symlink() is (damage == "none")
     if damage == "none":
+        for script in ("preprocess_data.py", "preprocess_data_fast.py"):
+            assert (workspace / "tools" / script).samefile(ROOT / "tools" / script)
         assert (workspace / ".ppu-bundle/data/tokenizer").is_symlink()
         assert not (workspace / "source").exists()
 
