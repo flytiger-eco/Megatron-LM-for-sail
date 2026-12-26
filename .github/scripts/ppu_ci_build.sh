@@ -49,7 +49,7 @@ import sys
 from pathlib import Path
 
 version = md.version('fla-core')
-if version != '0.4.1+v0.1.0.ppu2.2.0':
+if version != '0.5.2+v0.1.0.ppu2.2.0':
     raise RuntimeError(f'FLA Core version does not match the PPU constraint: {version}')
 required = {
     'fla': (),

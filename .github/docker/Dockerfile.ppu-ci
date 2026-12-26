@@ -51,7 +51,7 @@ import sysconfig
 from pathlib import Path
 
 distribution = md.distribution('fla-core')
-if distribution.version != '0.4.1+v0.1.0.ppu2.2.0':
+if distribution.version != '0.5.2+v0.1.0.ppu2.2.0':
     raise RuntimeError('FLA Core version does not match the PPU constraint')
 path = Path(distribution.locate_file('fla/modules/l2norm.py')).resolve()
 if not path.is_relative_to(Path(sys.prefix).resolve()):
