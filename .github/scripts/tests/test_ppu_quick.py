@@ -701,7 +701,7 @@ def test_matrix_failure_blocks_success(tmp_path, monkeypatch, scope):
 @pytest.mark.parametrize(
     "source,complete,extra",
     [
-        ("def test_ok(): assert True\ndef test_failure(): assert False\n", True, []),
+        ("def test_failure(): assert False\ndef test_ok(): assert True\n", True, []),
         ("import missing_ppu_dependency\n", False, []),
         ("import pytest\n@pytest.mark.skip\ndef test_skip(): pass\n", True, []),
         ("def test_ok(): pass\n", False, ["--keep-duplicates", "test_sample.py"]),
@@ -752,6 +752,7 @@ def test_real_pytest_plugin_reports(tmp_path, source, complete, extra):
         "PYTHONPATH": str(SCRIPTS),
         "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "PYTEST_PLUGINS": "",
+        "PYTEST_ADDOPTS": "-x",
         "PPU_CASE_ID": "dev-pr-01",
         "PPU_TEST_PHASE": "prod",
         "PPU_TEST_ITERATION": "1",
@@ -765,6 +766,7 @@ def test_real_pytest_plugin_reports(tmp_path, source, complete, extra):
             "pytest",
             "-p",
             "ppu_pytest_policy",
+            "--maxfail=0",
             "-c",
             "/dev/null",
             "-p",
@@ -786,6 +788,13 @@ def test_real_pytest_plugin_reports(tmp_path, source, complete, extra):
     assert report["duration_seconds"] >= 0
     assert set(report["selected"]) == set(report["tests"])
     assert set(report["selected"]) <= set(report["collected"])
+    if "def test_failure(" in source:
+        assert report["tests"] == {
+            "test_sample.py::test_failure": "failed",
+            "test_sample.py::test_ok": "passed",
+        }
+    if "def test_child(" in source:
+        assert report["tests"] == {"test_sample.py::test_child": "passed"}
     if any(arg.startswith("--ppu-exclude=") for arg in extra):
         assert report["tests"] == {
             "test_sample.py::TestExample::test_excluded_extra": "passed",
@@ -884,6 +893,7 @@ elif name in ('python', 'python3'):
     if args[:3] == ['-m','torch.distributed.run','--standalone']:
         assert 'ppu_pytest_policy' not in os.environ.get('PYTEST_PLUGINS', '')
         assert args[args.index('pytest') + 1:][:2] == ['-p', 'ppu_pytest_policy']
+        assert '--maxfail=0' in args
         case_id, phase = os.environ['PPU_CASE_ID'], os.environ['PPU_TEST_PHASE']
         manifest = json.loads(pathlib.Path('.ppu-ci/manifest.json').read_text())
         case = manifest['unit'][case_id]

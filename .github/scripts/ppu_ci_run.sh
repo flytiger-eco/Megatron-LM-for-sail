@@ -161,11 +161,12 @@ PY
                 selection="experimental and $marker"
                 extra=(-m "$selection" --experimental)
             fi
+            # Override dev's pytest -x so every selected test reaches the rank report.
             run_with_budget \
                 python -m torch.distributed.run --standalone --nproc-per-node "$NPROC_PER_NODE" \
                 --log-dir "$PPU_RESULTS_DIR/logs/$iteration/$phase" --tee 0:3 --redirects 3 \
                 -m coverage run --parallel-mode --source=megatron/core -m pytest -p ppu_pytest_policy \
-                "${args[@]}" -vs --tb=short -o faulthandler_timeout=300 \
+                "${args[@]}" -vs --maxfail=0 --tb=short -o faulthandler_timeout=300 \
                 "${extra[@]}" || status=$?
         done
     done
