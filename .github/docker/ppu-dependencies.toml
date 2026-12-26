@@ -11,10 +11,13 @@ causal-conv1d = "1.7.0+v0.1.0.ppu2.2.0"
 fla-core = "0.5.2+v0.1.0.ppu2.2.0"
 flash-linear-attention = "0.5.2+v0.1.0.ppu2.2.0"
 pla = "1.0.0+v0.1.0.ppu2.2.0"
+deep-ep = "2.2.1+v0.1.0.ppu2.2.0"
+flashinfer-python = "0.6.18+v0.2.0.ppu2.2.0"
+fast-hadamard-transform = "1.1.0.post2+v0.1.0.ppu2.2.0"
 
 [adaptation]
 # CUDA implementations without a PPU equivalent in this image.
-exclude = ["deep-gemm", "flash-attn-4", "flashinfer-python", "flashinfer-jit-cache", "flashinfer-jit-cache-sm80", "flashinfer-jit-cache-sm89", "flashinfer-jit-cache-sm90a", "flashinfer-jit-cache-sm100a", "flashinfer-jit-cache-sm103a", "flashinfer-jit-cache-sm110a", "flashinfer-jit-cache-sm120f", "flashinfer-jit-cache-sm121a", "nvidia-cudnn-frontend", "nvidia-mathdx", "fast-hadamard-transform", "flash-mla", "torch-memory-saver", "nvshmem4py-cu13", "cupy-cuda13x", "tilelang"]
+exclude = ["deep-gemm", "flash-attn-4", "flashinfer-jit-cache", "flashinfer-jit-cache-sm80", "flashinfer-jit-cache-sm89", "flashinfer-jit-cache-sm90a", "flashinfer-jit-cache-sm100a", "flashinfer-jit-cache-sm103a", "flashinfer-jit-cache-sm110a", "flashinfer-jit-cache-sm120f", "flashinfer-jit-cache-sm121a", "nvidia-cudnn-frontend", "nvidia-mathdx", "flash-mla", "torch-memory-saver", "nvshmem4py-cu13", "cupy-cuda13x", "tilelang"]
 # The SDK's existing compiled NumPy consumers use the NumPy 1 ABI.
 constraints = ["numpy==1.26.4", "scipy==1.11.3", "scikit-learn==1.3.2"]
 ppu-index = "https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple"
