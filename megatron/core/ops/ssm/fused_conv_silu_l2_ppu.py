@@ -346,6 +346,8 @@ def fused_conv_silu_l2_ppu_fwd(
         conv1d_weight.shape != (conv_dim, 1, 4)
         or conv1d_weight.device != qkv.device
         or conv1d_weight.dtype not in (torch.bfloat16, torch.float32)
+        or conv1d_weight.is_neg()
+        or conv1d_weight.is_conj()
         or not conv1d_weight.is_contiguous()
         or conv1d_weight.data_ptr() % (4 * conv1d_weight.element_size()) != 0
     ):
@@ -475,6 +477,8 @@ def fused_conv_silu_l2_ppu_bwd(
         conv1d_weight.shape != (C, 1, 4)
         or conv1d_weight.device != qkv.device
         or conv1d_weight.dtype not in (torch.bfloat16, torch.float32)
+        or conv1d_weight.is_neg()
+        or conv1d_weight.is_conj()
         or not conv1d_weight.is_contiguous()
         or conv1d_weight.data_ptr() % (4 * conv1d_weight.element_size()) != 0
     ):

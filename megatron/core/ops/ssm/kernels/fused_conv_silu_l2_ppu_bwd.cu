@@ -541,7 +541,7 @@ __global__ void fused_conv_silu_l2_ppu_bwd_v4_v_kernel(
         float4 x0 = u2_to_f4(x0_p);
         x0_out = x0;
         float4 g0 = u2_to_f4(g0_p);
-        float4 u = f4_fma(rw0, x3, f4_fma(rw1, x2, f4_fma(rw2, x1, f4_mul(rw3, x0))));
+        float4 u = bf16_rt4(f4_fma(rw0, x3, f4_fma(rw1, x2, f4_fma(rw2, x1, f4_mul(rw3, x0)))));
         float4 du;
         float sig0 = hw_sigmoidf(u.x); du.x = g0.x * fmaf(u.x * sig0, 1.f - sig0, sig0);
         float sig1 = hw_sigmoidf(u.y); du.y = g0.y * fmaf(u.y * sig1, 1.f - sig1, sig1);

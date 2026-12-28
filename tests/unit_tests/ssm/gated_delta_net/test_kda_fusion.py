@@ -4,8 +4,6 @@ from dataclasses import replace
 
 import pytest
 import torch
-from tests.unit_tests.test_utilities import Utils
-from tests.unit_tests.transformer.test_attention import _test_parallel_attention_correctness
 
 from megatron.core.fusions import fused_pre_kda as fused_pre_kda_module
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -14,6 +12,8 @@ from megatron.core.ssm.gated_delta_net import HAVE_FLA_KDA, KimiDeltaAttention
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.ssm.gated_delta_net.test_kda import _build_kda as build_kda
 from tests.unit_tests.ssm.gated_delta_net.test_kda import _make_config
+from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.transformer.test_attention import _test_parallel_attention_correctness
 
 try:
     from causal_conv1d.cpp_functions import causal_conv1d_bwd_function

@@ -1,5 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -19,14 +21,24 @@ from megatron.core.ops.ssm.fused_conv_silu_l2_ppu import (
 )
 
 
+def _select_local_device() -> torch.device:
+    if torch.cuda.is_available() and "LOCAL_RANK" in os.environ:
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]) % torch.cuda.device_count())
+    return (
+        torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+
+
 def _has_sm90_v900p() -> bool:
     if not torch.cuda.is_available():
         return False
-    return fused_conv_mod._is_supported_device(torch.device("cuda"))
+    return fused_conv_mod._is_supported_device(_select_local_device())
 
 
 requires_sm90_v900p = pytest.mark.skipif(
-    not _has_sm90_v900p(), reason="PPU fused conv+SiLU+L2Norm kernel requires sm_90 ZW-V900P."
+    not _has_sm90_v900p(), reason="PPU fused conv+SiLU+L2Norm kernel requires sm_90 900-series PPU."
 )
 
 
@@ -63,7 +75,7 @@ def _fp64_conv_silu_l2_bwd_ref(qkv, weight, dq, dk, dv, H, D=128, eps=_L2NORM_EP
 )
 def test_sm90_device_gating(monkeypatch, cap, name, expected):
     """Framework admission must restrict the PPU fused kernel to sm_90 900-series devices."""
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     qkv = torch.randn(64, 1, 3 * 4 * 128, dtype=torch.bfloat16, device=dev)
     w = torch.randn(3 * 4 * 128, 1, 4, dtype=torch.bfloat16, device=dev)
 
@@ -84,7 +96,7 @@ def test_sm90_device_gating(monkeypatch, cap, name, expected):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
 def test_env_var_emergency_fallback(monkeypatch):
     """MEGATRON_FUSED_CONV_USE_PPU=0 must disable PPU admission and fall back cleanly."""
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     qkv = torch.randn(64, 1, 3 * 4 * 128, dtype=torch.bfloat16, device=dev)
     w = torch.randn(3 * 4 * 128, 1, 4, dtype=torch.bfloat16, device=dev)
 
@@ -117,7 +129,7 @@ def test_env_var_emergency_fallback(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
 def test_extension_error_caches_message_only(monkeypatch):
     """Build failure must cache only a string message so no traceback retains CUDA tensors."""
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     qkv = torch.randn(16, 1, 3 * 2 * 32, dtype=torch.bfloat16, device=dev)
     w = torch.randn(3 * 2 * 32, 1, 4, dtype=torch.bfloat16, device=dev)
 
@@ -138,7 +150,7 @@ def test_extension_error_caches_message_only(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
 def test_large_batch_forward_splits_qk_and_v(monkeypatch):
     """B > 21845 must avoid unified grid.z = 3 * B > 65535 and launch QK/V separately."""
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     B, T, H, D = 21846, 1, 1, 32
     C = 3 * H * D
     qkv = torch.empty(T, B, C, dtype=torch.bfloat16, device=dev)
@@ -176,7 +188,7 @@ def test_large_batch_forward_splits_qk_and_v(monkeypatch):
 )
 def test_fused_pre_kda_conv_ppu_bwd_vs_fp64(B, T, H, w_dtype):
     torch.manual_seed(1234 + T + H)
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     D, W = 128, 4
     C = 3 * H * D
     qkv = torch.randn(T, B, C, dtype=torch.bfloat16, device=dev) * 0.5
@@ -201,7 +213,7 @@ def test_fused_pre_kda_conv_ppu_bwd_vs_fp64(B, T, H, w_dtype):
 @pytest.mark.parametrize("D", [32, 64, 128])
 def test_fused_streamed_pre_kda_e2e_parity_and_determinism(monkeypatch, D):
     torch.manual_seed(2026)
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     B, T, H, W = 1, 1024, 16, 4
     C = 3 * H * D
 
@@ -259,7 +271,7 @@ def test_fused_streamed_pre_kda_e2e_parity_and_determinism(monkeypatch, D):
 def test_lazy_negative_upstream_grads():
     """Aligned lazy negative views (is_neg=True) must resolve their sign before kernel launch."""
     torch.manual_seed(777)
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     B, T, H, D = 2, 65, 4, 128
     C = 3 * H * D
     qkv = torch.randn(T, B, C, dtype=torch.bfloat16, device=dev) * 0.5
@@ -281,7 +293,7 @@ def test_lazy_negative_upstream_grads():
 def test_parallel_grad_bf16_roundtrip_consistency():
     """Upstream Q/K grads parallel to BF16-rounded forward outputs must yield near-zero grads."""
     torch.manual_seed(888)
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     B, T, H, D = 1, 128, 8, 128
     C = 3 * H * D
     qkv = torch.randn(T, B, C, dtype=torch.bfloat16, device=dev) * 0.5
@@ -316,7 +328,7 @@ def test_parallel_grad_bf16_roundtrip_consistency():
 
 @requires_sm90_v900p
 def test_strided_upstream_grads():
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     B, T, H, D, W = 2, 131, 8, 128, 4
     C = 3 * H * D
     qkv = torch.randn(T, B, C, dtype=torch.bfloat16, device=dev) * 0.5
@@ -403,7 +415,7 @@ def test_paired_warp_reduction(T, H, dtype):
 
 @requires_sm90_v900p
 def test_fallback_gating(monkeypatch):
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     qkv = torch.randn(64, 1, 3 * 4 * 128, dtype=torch.bfloat16, device=dev)
     w = torch.randn(3 * 4 * 128, 1, 4, dtype=torch.bfloat16, device=dev)
     monkeypatch.setattr(fused_conv_mod, "_is_supported_device", lambda _dev: False)
@@ -434,7 +446,7 @@ def test_fallback_gating(monkeypatch):
 )
 def test_fused_pre_kda_conv_ppu_fwd_vs_fp64(B, T, H, D, w_dtype):
     torch.manual_seed(4321 + T + H + D)
-    dev = torch.device("cuda")
+    dev = _select_local_device()
     C = 3 * H * D
     qkv = torch.randn(T, B, C, dtype=torch.bfloat16, device=dev) * 0.5
     weight = torch.randn(C, 1, 4, dtype=w_dtype, device=dev) * 0.5
@@ -485,3 +497,46 @@ def test_pre_kda_fwd_tile_parity(dim, offset):
     got = fused_pre_kda_conv_ppu_fwd(x, w, num_heads=h, head_dim=dim)
     for actual, expected in zip(got, ref):
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
+def test_direct_entrypoints_reject_lazy_negative_weight():
+    """Direct forward and backward entry points must reject lazy negative weights."""
+    dev = _select_local_device()
+    T, B, H, D = 8, 1, 2, 32
+    C = 3 * H * D
+    qkv = torch.randn(T, B, C, dtype=torch.bfloat16, device=dev)
+    w_neg = torch.randn(C, 1, 4, dtype=torch.bfloat16, device=dev)._neg_view()
+    dq = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    dk = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    dv = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+
+    with pytest.raises(ValueError, match="weights"):
+        fused_conv_silu_l2_ppu_fwd(
+            qkv, w_neg, num_key_heads=H, num_value_heads=H, key_head_dim=D, value_head_dim=D
+        )
+    with pytest.raises(ValueError, match="weights"):
+        fused_pre_kda_conv_ppu_bwd(qkv, w_neg, dq, dk, dv)
+
+
+@requires_sm90_v900p
+def test_v_only_bwd_matches_bf16_preactivation_near_silu_turning_point():
+    """V-only backward must BF16-round conv preactivation before SiLU derivative like forward."""
+    dev = _select_local_device()
+    T, B, H, D = 1, 1, 1, 32
+    C = 3 * H * D
+    qkv = torch.ones(T, B, C, dtype=torch.bfloat16, device=dev)
+    w = torch.full((C, 1, 4), -1.278, dtype=torch.float32, device=dev)
+    dq = torch.zeros(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    dk = torch.zeros(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    dv = torch.ones(B, T, H, D, dtype=torch.bfloat16, device=dev)
+
+    _, dw = fused_pre_kda_conv_ppu_bwd(qkv, w, dq, dk, dv)
+    v_start = 2 * H * D
+    # Forward rounds u = -1.278 to BF16 (-1.28125), where d/du SiLU(u) ≈ -6.06e-4 < 0.
+    u_bf16 = torch.tensor(-1.278, dtype=torch.bfloat16, device=dev).float().requires_grad_(True)
+    expected = torch.autograd.grad(F.silu(u_bf16), u_bf16)[0].item()
+    got = dw[v_start:, 0, 3].float()
+    assert expected < 0.0
+    assert (got < 0.0).all()
+    torch.testing.assert_close(got, torch.full_like(got, expected), atol=1e-4, rtol=5e-2)
