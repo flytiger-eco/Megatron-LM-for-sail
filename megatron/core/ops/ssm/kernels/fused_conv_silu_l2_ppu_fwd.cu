@@ -128,12 +128,12 @@ __global__ void fused_conv_silu_l2_ppu_fwd_v4_kernel(
         b = blockIdx.z;
         group = 2;
     }
-    const int h = blockIdx.x * kHeadsPerCta + local_head;
-    if (h >= H) return;
     const int t_start = blockIdx.y * tile_t;
     if (t_start >= T) return;
+    const int h = blockIdx.x * kHeadsPerCta + local_head;
+    const unsigned mask = (lanes == 32) ? 0xffffffffu : __ballot_sync(0xffffffffu, h < H);
+    if (h >= H) return;
     const int t_end = (t_start + tile_t < T) ? (t_start + tile_t) : T;
-    const unsigned mask = (lanes == 32) ? 0xffffffffu : __activemask();
 
     int64_t c_base;
     if constexpr (MODE == 0) {
@@ -276,12 +276,12 @@ __global__ void fused_conv_silu_l2_ppu_fwd_v8_d128_kernel(
         b = blockIdx.z;
         group = 2;
     }
-    const int h = blockIdx.x * kHeadsPerCta + local_head;
-    if (h >= H) return;
     const int t_start = blockIdx.y * tile_t;
     if (t_start >= T) return;
+    const int h = blockIdx.x * kHeadsPerCta + local_head;
+    const unsigned mask = __ballot_sync(0xffffffffu, h < H);
+    if (h >= H) return;
     const int t_end = (t_start + tile_t < T) ? (t_start + tile_t) : T;
-    const unsigned mask = __activemask();
 
     int64_t c_base;
     if constexpr (MODE == 0) {

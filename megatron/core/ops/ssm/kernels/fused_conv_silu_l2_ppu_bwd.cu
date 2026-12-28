@@ -680,13 +680,13 @@ __global__ void fused_conv_silu_l2_ppu_bwd_v4_qk_kernel(
     const int lane = threadIdx.x % lanes;
     const int d_off = lane * 4;
 
-    const int h = blockIdx.x * kHeadsPerCta + local_head;
-    if (h >= H) return;
-    const unsigned mask = lanes == 32 ? 0xffffffffu : __activemask();
-    const int64_t c_base = int64_t(group * H + h) * kHeadDim + d_off;
     const int t_tile = blockIdx.y;
     const int t_start = t_tile * tile_t;
     if (t_start >= T) return;
+    const int h = blockIdx.x * kHeadsPerCta + local_head;
+    const unsigned mask = (lanes == 32) ? 0xffffffffu : __ballot_sync(0xffffffffu, h < H);
+    if (h >= H) return;
+    const int64_t c_base = int64_t(group * H + h) * kHeadDim + d_off;
     const int t_end = (t_start + tile_t < T) ? (t_start + tile_t) : T;
     const int t_stop = (t_end + 3 < T) ? (t_end + 3) : T;
 
