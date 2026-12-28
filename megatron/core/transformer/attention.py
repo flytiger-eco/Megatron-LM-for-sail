@@ -77,10 +77,10 @@ except ImportError:
     rearrange = None
 
 try:
+    from flash_attn_3.flash_attn_interface import _flash_attn_forward
     from flash_attn_3.flash_attn_interface import (
         flash_attn_with_kvcache as flash_attn3_with_kvcache,
     )
-    from flashattn_hopper.flash_attn_interface import _flash_attn_forward
 
     HAVE_FA3 = True
 except ImportError as e:
@@ -95,6 +95,15 @@ if not HAVE_FA3:
 
         HAVE_FA3 = True
     except ImportError as e:
+        pass
+
+if not HAVE_FA3:
+    try:
+        from flash_attn_interface import _flash_attn_forward
+        from flash_attn_interface import flash_attn_with_kvcache as flash_attn3_with_kvcache
+
+        HAVE_FA3 = True
+    except ImportError:
         pass
 
 # The FA4 version is tracked by the `flash-attn-4` distribution metadata,
