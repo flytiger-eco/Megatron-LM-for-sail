@@ -37,7 +37,7 @@ def _is_supported_device(device):
     if cached is not None:
         return cached
     name = torch.cuda.get_device_name(idx)
-    ok = ("890P" in name) or ("V900P" in name)
+    ok = ("890" in name) or ("900" in name)
     _supported_device_cache[idx] = ok
     return ok
 

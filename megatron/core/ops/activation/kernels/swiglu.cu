@@ -783,9 +783,9 @@ std::vector<torch::Tensor> swiglu_cuda(
                 "input dtype must be float16, bfloat16 or float32");
     const c10::cuda::CUDAGuard guard(input.device());
     const auto* properties = at::cuda::getDeviceProperties(input.get_device());
-    TORCH_CHECK(std::strstr(properties->name, "890P") != nullptr ||
-                std::strstr(properties->name, "V900P") != nullptr,
-                "SwiGLU CUDA C only supports 890P/V900P, got ", properties->name);
+    TORCH_CHECK(std::strstr(properties->name, "890") != nullptr ||
+                std::strstr(properties->name, "900") != nullptr,
+                "SwiGLU CUDA C only supports 890/900 series, got ", properties->name);
     auto y = input.contiguous();
     const int64_t h = y.size(-1) / 2;
     const int64_t rows = y.numel() / (2 * h);
@@ -1078,9 +1078,9 @@ std::vector<torch::Tensor> situlu_cuda(
     TORCH_CHECK(beta1 > 0.0 && beta2 > 0.0, "beta1 and beta2 must be positive");
     const c10::cuda::CUDAGuard guard(input.device());
     const auto* properties = at::cuda::getDeviceProperties(input.get_device());
-    TORCH_CHECK(std::strstr(properties->name, "890P") != nullptr ||
-                std::strstr(properties->name, "V900P") != nullptr,
-                "SiTUGLU CUDA C only supports 890P/V900P, got ", properties->name);
+    TORCH_CHECK(std::strstr(properties->name, "890") != nullptr ||
+                std::strstr(properties->name, "900") != nullptr,
+                "SiTUGLU CUDA C only supports 890/900 series, got ", properties->name);
     auto y = input.contiguous();
     const int64_t h = y.size(-1) / 2;
     const int64_t rows = y.numel() / (2 * h);
