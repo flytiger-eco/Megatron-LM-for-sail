@@ -2,7 +2,6 @@
 
 import json
 import os
-import sys
 import time
 from pathlib import Path
 
@@ -64,13 +63,6 @@ def pytest_collection_finish(session):
     global _collection_seconds
     _collection_seconds = time.monotonic() - _started
     _selected.update(item.nodeid for item in session.items)
-    # DeepEP's native Config queries NVML between tests. Hold one reference
-    # per rank even when individual tests release their own NVML handles.
-    if session.items and "deep_ep" in sys.modules:
-        import pynvml
-
-        pynvml.nvmlInit()
-        session.config.add_cleanup(pynvml.nvmlShutdown)
 
 
 def pytest_collectreport(report):

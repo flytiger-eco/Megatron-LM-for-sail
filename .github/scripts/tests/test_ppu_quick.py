@@ -5,7 +5,6 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -753,21 +752,6 @@ def test_real_pytest_plugin_reports(tmp_path, source, complete, extra):
             "test_sample.py::TestOther::test_excluded": "passed",
         }
         assert len(report["collected"]) == (4 if "parametrize" in source else 3)
-
-
-def test_deepep_keeps_nvml_initialized_until_rank_cleanup(monkeypatch):
-    plugin = load_module("ppu_pytest_policy")
-    session = Mock(items=[Mock(nodeid="test_dispatch")])
-    nvml = Mock()
-    monkeypatch.setitem(sys.modules, "pynvml", nvml)
-    monkeypatch.delitem(sys.modules, "deep_ep", raising=False)
-    plugin.pytest_collection_finish(session)
-    nvml.nvmlInit.assert_not_called()
-    monkeypatch.setitem(sys.modules, "deep_ep", Mock())
-    plugin.pytest_collection_finish(session)
-    nvml.nvmlInit.assert_called_once_with()
-    session.config.add_cleanup.assert_called_once_with(nvml.nvmlShutdown)
-    nvml.nvmlShutdown.assert_not_called()
 
 
 def test_workflow_trust_and_resource_boundaries():
