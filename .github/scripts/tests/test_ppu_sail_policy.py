@@ -623,9 +623,9 @@ def test_upstream_dev_multimodal_bucket_keeps_its_directory_boundary(
         ]
 
 
-def test_inference_pairs_run_on_two_ranks_without_losing_or_repeating_files():
-    config = {"suite_family": "nvidia-dev", "repeat": 1, "timeout": 30}
-    cases = ci.unit_cases(config)
+def test_inference_pairs_run_on_two_ranks_without_losing_or_repeating_files(tmp_path):
+    config = {"suite_family": "nvidia-dev", "repeat": 1, "timeout": 30, "unit_test": True}
+    cases = ci.generate(config, tmp_path)["unit"]
     inference = "tests/unit_tests/inference/"
     pairs = inference + "isolated/two_rank/"
     by_bucket = {case["bucket"]: case for case in cases.values()}
@@ -633,11 +633,12 @@ def test_inference_pairs_run_on_two_ranks_without_losing_or_repeating_files():
     child = by_bucket[pairs + "**/*.py"]
     assert parent["cards"] == 8
     assert child["cards"] == 2
-    assert child["args"] == [pairs.rstrip("/")]
+    assert child["args"][0] == pairs.rstrip("/")
+    assert not any(arg.startswith("--ignore=" + pairs) for arg in child["args"])
     expected = {p.relative_to(ROOT).as_posix() for p in ROOT.glob(inference + "**/*.py")}
     actual = [f for case in cases.values() for f in case["files"] if f.startswith(inference)]
     assert sorted(actual) == sorted(expected)
-    assert all(f"--ignore={f}" in parent["args"] for f in child["files"])
+    assert "--ignore=" + pairs.rstrip("/") in parent["args"]
 
 
 @pytest.mark.parametrize("cards", [2, 4, 8])
