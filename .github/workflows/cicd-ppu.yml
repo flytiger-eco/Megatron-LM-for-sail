@@ -286,7 +286,7 @@ jobs:
       (needs.authorize.outputs.pr_number == '0' ||
        (needs.pr-pending.result == 'success' && needs.pr-pending.outputs.status_result == 'published'))
     concurrency:
-      group: sail-ppu-hardware
+      group: sail-ppu-hardware-main
       queue: max
       cancel-in-progress: false
     permissions:

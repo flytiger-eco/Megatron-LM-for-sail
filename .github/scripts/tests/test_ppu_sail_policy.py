@@ -257,15 +257,18 @@ def test_asset_preflight_workflow_reports_only_the_diagnostic(tmp_path, diagnost
     assert (plan / "assets-report.json").exists() == (diagnostic != "path_configuration")
 
 
-def test_combined_functional_job_requires_successful_unit_tests():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())
-    condition = workflow["jobs"]["functional-tests"]["if"]
-    assert "test_kind == 'combined' && needs.unit-tests.result == 'success'" in condition
-    result = workflow["jobs"]["result"]["steps"][0]["run"]
+def test_combined_jobs_run_in_parallel_after_build_and_join_at_result():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ppu-execute.yml").read_text())["jobs"]
+    assert jobs["unit-tests"]["needs"] == ["configure", "build"]
+    assert jobs["functional-tests"]["needs"] == ["configure", "functional-assets", "build"]
+    assert "test_kind == 'combined'" in jobs["functional-tests"]["if"]
+    assert "needs.unit-tests" not in jobs["functional-tests"]["if"]
+    assert {"unit-tests", "functional-tests"} <= set(jobs["result"]["needs"])
+    result = jobs["result"]["steps"][0]["run"]
     assert '[[ "$UT_RESULT" == success && "$UT_ENABLED" == true ]]' in result
     build = yaml.safe_load((ROOT / ".github/workflows/cicd-ppu.yml").read_text())
     assert build["jobs"]["execute"]["concurrency"] == {
-        "group": "sail-ppu-hardware",
+        "group": "sail-ppu-hardware-main",
         "queue": "max",
         "cancel-in-progress": False,
     }
@@ -306,7 +309,7 @@ def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure, 
         "GITHUB_OUTPUT": str(outputs),
         "UT_ENABLED": "true",
         "TEST_KIND": "combined",
-        "FUNCTIONAL_SUCCESS": "false" if failure else "true",
+        "FUNCTIONAL_SUCCESS": "true" if failure in ("", "unit-tests") else "false",
         "ASSET_DIAGNOSTIC": diagnostic,
         "TARGET_SHA": "a" * 40,
         "CONTROL_SHA": "b" * 40,
@@ -315,7 +318,7 @@ def test_combined_summary_reports_failure_and_preserves_gate(tmp_path, failure, 
     outcome = "success"
     for stage, key in stages.items():
         env[key] = "failure" if stage == failure else outcome
-        if stage == failure:
+        if stage == failure and stage != "unit-tests":
             outcome = "skipped"
     run = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env)
     assert run.returncode == int(bool(failure))

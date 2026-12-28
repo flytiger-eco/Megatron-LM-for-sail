@@ -356,6 +356,8 @@ def quick_cases(config: dict) -> dict:
             "environment": "dev",
             "cards": 8,
             "minutes": minutes,
+            "action_minutes": 7140,
+            "job_minutes": 7200,
             "repeat": 1,
             "args": selectors,
             "excluded": excluded,
@@ -447,19 +449,7 @@ def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     keys = ("id", "environment", "bucket", "cards", "action_minutes", "job_minutes")
-    if quick and cases:
-        rows = [
-            {
-                "id": "quick",
-                "environment": "dev",
-                "bucket": "PR representative suite",
-                "cards": 8,
-                "action_minutes": 7140,
-                "job_minutes": 7200,
-            }
-        ]
-    else:
-        rows = [{key: row[key] for key in keys} for row in cases.values()]
+    rows = [{key: row[key] for key in keys} for row in cases.values()]
     if len(rows) > 256:
         raise ValueError("UT exceeds the GitHub limit of 256 matrix jobs")
     emit("unit_matrix", json.dumps({"include": rows or [{"id": "unused"}]}))
@@ -605,9 +595,7 @@ def case_results(
     }
 
 
-def result_directory(manifest: dict, directory: Path, case_id: str) -> Path:
-    if manifest["config"].get("scope") == "quick":
-        return directory / f"{policy.artifact_prefix()}ppu-ut-quick" / case_id
+def result_directory(directory: Path, case_id: str) -> Path:
     return directory / f"{policy.artifact_prefix()}ppu-ut-{case_id}"
 
 
@@ -644,19 +632,21 @@ def summarize(manifest: dict, directory: Path) -> dict:
         raise ValueError("Manifest gate does not match the test scope")
     counts = dict.fromkeys(OUTCOME_ORDER, 0)
     errors, failures, groups = [], [], {}
+    timings = {}
+    require_timing = manifest.get("schema_version", 2) >= 3
     for case in manifest["unit"].values():
-        result_dir = result_directory(manifest, directory, case["id"])
+        result_dir = result_directory(directory, case["id"])
         result = case_results(
             case,
             result_dir,
             manifest.get("identity"),
-            require_timing=manifest.get("schema_version", 2) >= 3,
+            require_timing=require_timing,
         )
         group_errors = result["errors"]
         timing_path = result_dir / "timing.json"
         timing = (
             read_timing(timing_path, group_errors)
-            if manifest.get("schema_version", 2) >= 3 or scope == "quick" or timing_path.exists()
+            if require_timing or scope == "quick" or timing_path.exists()
             else {}
         )
         try:
@@ -671,8 +661,13 @@ def summarize(manifest: dict, directory: Path) -> dict:
             selector = node.split(":", 2)[2].split("[", 1)[0]
             methods[selector] = methods.get(selector, 0) + seconds
         suite_timing = {}
-        if scope in ("full", "diagnostic") and manifest.get("schema_version", 2) >= 3:
+        if scope == "quick" or require_timing:
             suite_timing = read_timing(result_dir / "suite-timing.json", group_errors, suite=True)
+            if scope == "quick" or "build" not in timings:
+                build = read_timing(result_dir / "build-timing.json", group_errors)
+                if build != timings.setdefault("build", build):
+                    group_errors.append("Inconsistent build timing across UT groups")
+        if scope in ("full", "diagnostic") and require_timing:
             if set(result["durations"]) != set(result["outcomes"]):
                 group_errors.append("The full baseline is missing complete per-test durations")
         groups[case["id"]] = {
@@ -695,17 +690,21 @@ def summarize(manifest: dict, directory: Path) -> dict:
             if outcome == "failed":
                 failures.append(f"{case['id']}:{nodeid}")
         groups[case["id"]]["executed"] = group_counts["passed"] + group_counts["failed"]
-    timings = {}
-    if manifest["config"].get("scope") == "quick":
-        for name in ("build", "suite"):
-            path = directory / f"{policy.artifact_prefix()}ppu-ut-quick" / f"{name}-timing.json"
-            timings[name] = read_timing(path, errors, suite=name == "suite")
-    if scope in ("full", "diagnostic") and manifest.get("schema_version", 2) >= 3:
-        first = next(iter(manifest["unit"]), None)
-        if first:
-            timings["build"] = read_timing(
-                result_directory(manifest, directory, first) / "build-timing.json", errors
-            )
+    if scope == "quick" and groups:
+        # Concurrent workers overlap. Report the span from first start to last finish.
+        suites = [group["suite_timing"] for group in groups.values()]
+        if all(suites):
+            start = min(s["started_at"] for s in suites)
+            ready = min(s["prepared_at"] for s in suites)
+            end = max(s["completed_at"] for s in suites)
+            timings["suite"] = {
+                "started_at": start,
+                "prepared_at": ready,
+                "completed_at": end,
+                "elapsed_seconds": end - start,
+                "prepare_seconds": ready - start,
+                "execution_seconds": end - ready,
+            }
     total = counts["passed"] + counts["failed"]
     if os.environ.get("PPU_MATRIX_RESULT", "success") != "success":
         errors.append("At least one scheduling or artifact upload job did not succeed")
@@ -755,7 +754,7 @@ def write_summary(result: dict, directory: Path) -> None:
         for selector, reason in group["excluded"].items():
             text += f"  Explicit exclusion: {selector}; reason: {reason}\n"
     if result["timings"]:
-        text += f"In-pod timings (excluding uploads, hosted configuration, and aggregation): {result['timings']}\n"
+        text += f"Build and test timings (Quick spans first worker start to last finish): {result['timings']}\n"
     if result["errors"]:
         text += f"Execution or report errors: {len(result['errors'])}; see summary.json.\n"
     print(text)
