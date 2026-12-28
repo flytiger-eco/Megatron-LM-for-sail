@@ -2337,6 +2337,8 @@ def _triton_pre_gated_delta_rule_backward(
         )
         main = torch.cuda.current_stream(device)
         main.wait_stream(g_beta_stream)
+        d_A_log_fp32.record_stream(main)
+        d_dt_bias_fp32.record_stream(main)
         d_weight, d_A_log, d_dt_bias = _triton_finalize_pre_gdr_backward(
             d_weight.view(conv_dim, k_w),
             conv1d_weight,
