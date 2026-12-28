@@ -3,19 +3,18 @@ set -eo pipefail
 source /usr/local/pccl/envsetup.sh
 export CPATH="$NCCL_HOME/include${CPATH:+:$CPATH}"
 set -u
-selection_id="${1:?Missing UT bucket or suite ID}"
-[[ "$selection_id" == quick || "$selection_id" =~ ^(dev|lts)-[0-9]+$ ]]
+case_id="${1:?Missing UT group ID}"
+[[ "$case_id" =~ ^((dev|lts)-[0-9]+|dev-pr-[0-9]{2})$ ]]
 : "${PPU_RESULTS_DIR:?Missing results directory for this job}"
 : "${PPU_SOURCE_ROOT:?Missing source directory under test}"
 : "${PPU_CONTROL_DIR:?Missing trusted control script directory}"
 : "${PPU_ARTIFACT_DIR:?Missing build artifact directory}"
-results_root="$PPU_RESULTS_DIR"
 suite_started=$(date +%s)
 prepare_results_for_upload() {
     local exit_code="$1"
     trap - EXIT
-    if [[ -d "$results_root" ]]; then
-        if ! chmod -R -- a+rX "$results_root"; then
+    if [[ -d "$PPU_RESULTS_DIR" ]]; then
+        if ! chmod -R -- a+rX "$PPU_RESULTS_DIR"; then
             printf '::error::Unable to grant read permissions for uploading the UT results directory: %s\n' "$PPU_RESULTS_DIR" >&2
             if ((exit_code == 0)); then
                 exit_code=1
@@ -27,7 +26,8 @@ prepare_results_for_upload() {
 trap 'prepare_results_for_upload "$?"' EXIT
 umask 022
 mkdir -p "$PPU_RESULTS_DIR" /opt/data /workspace/data/cache /tmp/checkpoints
-export PPU_REPORT_DIR="$PPU_RESULTS_DIR"
+export PPU_CASE_ID="$case_id" PPU_REPORT_DIR="$PPU_RESULTS_DIR"
+export COVERAGE_FILE="$PPU_RESULTS_DIR/.coverage"
 : "${PPU_ENVIRONMENT_DIGEST:?Missing trusted Dockerfile build digest}"
 python3 -I "$PPU_CONTROL_DIR/ppu_ci_container.py" verify-image \
     --artifact "$PPU_ARTIFACT_DIR" --digest "$PPU_ENVIRONMENT_DIGEST" \
@@ -50,7 +50,7 @@ export NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1
 export GPUS_PER_NODE="${NPROC_PER_NODE:?}" NUM_NODES="${NNODES:?}" SLURM_NODEID="${NODE_RANK:-0}"
 unset WORLD_SIZE RANK LOCAL_RANK
 printf '=== PPU environment check ===\n'
-printf 'hostname=%s node=%s suite=%s\n' "$(hostname)" "${NODE_NAME:-unknown}" "$selection_id"
+printf 'hostname=%s node=%s suite=%s\n' "$(hostname)" "${NODE_NAME:-unknown}" "$case_id"
 python --version
 if command -v ppu-smi >/dev/null 2>&1; then
     ppu-smi || printf '%s\n' 'Warning: ppu-smi failed; continuing with the torch device check' >&2
@@ -85,7 +85,7 @@ install -D -m 0644 /opt/data/tokenizers/megatron/gpt2-merges.txt \
     /home/gitlab-runner/data/gpt3_data/gpt2-merges.txt
 # Nested pytest processes must not overwrite the launching rank's report.
 export ONE_LOGGER_JOB_CATEGORY=test
-python - "$selection_id" > .ppu-ci/suite-settings.txt <<'PY'
+python - "$case_id" > .ppu-ci/settings.txt <<'PY'
 import json
 import os
 import sys
@@ -94,43 +94,10 @@ manifest = json.loads(Path('.ppu-ci/manifest.json').read_text())
 identity = manifest['identity']
 assert identity['target_sha'] == os.environ['PPU_TARGET_SHA']
 assert identity['control_sha'] == os.environ['PPU_CONTROL_SHA']
-if sys.argv[1] == 'quick':
-    assert manifest['config']['scope'] == 'quick'
-    cases = list(manifest['unit'].values())
-else:
-    assert manifest['config']['scope'] in ('full', 'diagnostic')
-    cases = [manifest['unit'][sys.argv[1]]]
-assert cases
-print(sum(case['minutes'] for case in cases) * 60)
-print('\n'.join(case['id'] for case in cases))
-PY
-suite_settings=()
-while IFS= read -r setting; do suite_settings+=("$setting"); done < .ppu-ci/suite-settings.txt
-suite_deadline=$((SECONDS + suite_settings[0]))
-prepared_at=$(date +%s)
-overall=0
-run_with_budget() {
-    local remaining=$((deadline - SECONDS))
-    if ((remaining <= 0)); then
-        echo 'The total test time budget has been exhausted' >&2
-        return 124
-    fi
-    timeout --signal=TERM --kill-after=30s "$remaining" "$@"
-}
-for case_id in "${suite_settings[@]:1}"; do
-    export PPU_CASE_ID="$case_id"
-    export PPU_RESULTS_DIR="$results_root"
-    if [[ "$selection_id" == quick ]]; then
-        export PPU_RESULTS_DIR="$results_root/$case_id"
-    fi
-    mkdir -p "$PPU_RESULTS_DIR"
-    export PPU_REPORT_DIR="$PPU_RESULTS_DIR" COVERAGE_FILE="$PPU_RESULTS_DIR/.coverage"
-    python - "$case_id" > .ppu-ci/settings.txt <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-case = json.loads(Path('.ppu-ci/manifest.json').read_text())['unit'][sys.argv[1]]
+assert manifest['config']['scope'] in ('quick', 'full', 'diagnostic')
+case = manifest['unit'][sys.argv[1]]
+assert case['id'] == sys.argv[1]
+assert sys.argv[1].startswith('dev-pr-') == (manifest['config']['scope'] == 'quick')
 assert case['environment'] in ('dev', 'lts')
 assert case['environment'] == sys.argv[1].split('-', 1)[0]
 assert case['cards'] == int(os.environ['NPROC_PER_NODE'])
@@ -141,50 +108,58 @@ print('\n'.join(case['args']))
 for selector in case.get('excluded', {}):
     print(f'--ppu-exclude={selector}')
 PY
-    settings=()
-    while IFS= read -r setting; do settings+=("$setting"); done < .ppu-ci/settings.txt
-    seconds="${settings[0]}"
-    repeat="${settings[1]}"
-    marker="${settings[2]}"
-    args=("${settings[@]:3}")
-    # The isolated TE test checks this before it initializes model parallelism.
-    if [[ "${args[0]}" == tests/unit_tests/inference/isolated/test_batch_invariant_fp8.py ]]; then
-        export CUBLASLT_WORKSPACE_SIZE=0
+run_with_budget() {
+    local remaining=$((deadline - SECONDS))
+    if ((remaining <= 0)); then
+        echo 'The total test time budget has been exhausted' >&2
+        return 124
     fi
-    status=0
-    started_at=$(date +%s)
-    deadline=$((SECONDS + seconds))
-    if ((deadline > suite_deadline)); then deadline=$suite_deadline; fi
-    for ((iteration = 1; iteration <= repeat; iteration++)); do
-        export PPU_TEST_ITERATION="$iteration"
-        for phase in prod experimental; do
-            export PPU_TEST_PHASE="$phase"
-            selection="not experimental and $marker"
-            extra=(-m "$selection")
-            if [[ "$phase" == experimental ]]; then
-                selection="experimental and $marker"
-                extra=(-m "$selection" --experimental)
-            fi
-            # Override dev's pytest -x so every selected test reaches the rank report.
-            run_with_budget \
-                python -m torch.distributed.run --standalone --nproc-per-node "$NPROC_PER_NODE" \
-                --log-dir "$PPU_RESULTS_DIR/logs/$iteration/$phase" --tee 0:3 --redirects 3 \
-                -m coverage run --parallel-mode --source=megatron/core -m pytest -p ppu_pytest_policy \
-                "${args[@]}" -vs --maxfail=0 --tb=short -o faulthandler_timeout=300 \
-                "${extra[@]}" || status=$?
-        done
+    timeout --signal=TERM --kill-after=30s "$remaining" "$@"
+}
+overall=0
+prepared_at=$(date +%s)
+settings=()
+while IFS= read -r setting; do settings+=("$setting"); done < .ppu-ci/settings.txt
+seconds="${settings[0]}"
+repeat="${settings[1]}"
+marker="${settings[2]}"
+args=("${settings[@]:3}")
+# The isolated TE test checks this before it initializes model parallelism.
+if [[ "${args[0]}" == tests/unit_tests/inference/isolated/test_batch_invariant_fp8.py ]]; then
+    export CUBLASLT_WORKSPACE_SIZE=0
+fi
+status=0
+started_at=$(date +%s)
+deadline=$((SECONDS + seconds))
+for ((iteration = 1; iteration <= repeat; iteration++)); do
+    export PPU_TEST_ITERATION="$iteration"
+    for phase in prod experimental; do
+        export PPU_TEST_PHASE="$phase"
+        selection="not experimental and $marker"
+        extra=(-m "$selection")
+        if [[ "$phase" == experimental ]]; then
+            selection="experimental and $marker"
+            extra=(-m "$selection" --experimental)
+        fi
+        # Override dev's pytest -x so every selected test reaches the rank report.
+        run_with_budget \
+            python -m torch.distributed.run --standalone --nproc-per-node "$NPROC_PER_NODE" \
+            --log-dir "$PPU_RESULTS_DIR/logs/$iteration/$phase" --tee 0:3 --redirects 3 \
+            -m coverage run --parallel-mode --source=megatron/core -m pytest -p ppu_pytest_policy \
+            "${args[@]}" -vs --maxfail=0 --tb=short -o faulthandler_timeout=300 \
+            "${extra[@]}" || status=$?
     done
-    if python -m coverage combine --keep "$PPU_RESULTS_DIR"; then
-        python -m coverage xml -o "$PPU_RESULTS_DIR/coverage.xml" || true
-    fi
-    ended_at=$(date +%s)
-    printf '{"started_at":%s,"completed_at":%s,"elapsed_seconds":%s}\n' \
-        "$started_at" "$ended_at" "$((ended_at - started_at))" > "$PPU_RESULTS_DIR/timing.json"
-    python "$PPU_CONTROL_DIR/ppu_ci.py" case-result --case-id "$case_id" \
-        --results "$PPU_RESULTS_DIR" --runner-exit "$status" || overall=1
 done
+if python -m coverage combine --keep "$PPU_RESULTS_DIR"; then
+    python -m coverage xml -o "$PPU_RESULTS_DIR/coverage.xml" || true
+fi
+ended_at=$(date +%s)
+printf '{"started_at":%s,"completed_at":%s,"elapsed_seconds":%s}\n' \
+    "$started_at" "$ended_at" "$((ended_at - started_at))" > "$PPU_RESULTS_DIR/timing.json"
+python "$PPU_CONTROL_DIR/ppu_ci.py" case-result --case-id "$case_id" \
+    --results "$PPU_RESULTS_DIR" --runner-exit "$status" || overall=1
 ended_at=$(date +%s)
 printf '{"started_at":%s,"prepared_at":%s,"completed_at":%s,"elapsed_seconds":%s}\n' \
-    "$suite_started" "$prepared_at" "$ended_at" "$((ended_at - suite_started))" > "$results_root/suite-timing.json"
-cp .ppu-ci/build-timing.json "$results_root/build-timing.json"
+    "$suite_started" "$prepared_at" "$ended_at" "$((ended_at - suite_started))" > "$PPU_RESULTS_DIR/suite-timing.json"
+cp .ppu-ci/build-timing.json "$PPU_RESULTS_DIR/build-timing.json"
 prepare_results_for_upload "$overall"
