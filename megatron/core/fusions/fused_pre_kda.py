@@ -404,6 +404,203 @@ def _launch_conv_silu_project(
         )
 
 
+@triton.jit
+def _prepare_kda_beta_only_1d_kernel(
+    beta_ptr,
+    beta_out_ptr,
+    numel,
+    BLOCK_N: tl.constexpr,
+):
+    """Apply float32 sigmoid to contiguous batch-1 beta without copying raw_g or gate."""
+
+    offs = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs < numel
+    beta = tl.load(beta_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    tl.store(beta_out_ptr + offs, tl.sigmoid(beta), mask=mask)
+
+
+@triton.jit
+def _prepare_kda_beta_only_2d_kernel(
+    beta_ptr,
+    beta_out_ptr,
+    seq_len,
+    num_heads,
+    beta_s_stride,
+    beta_h_stride,
+    beta_out_s_stride,
+    beta_out_h_stride,
+    BLOCK_S: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Apply float32 sigmoid to strided batch-1 beta without copying raw_g or gate."""
+
+    s_offs = tl.program_id(0) * BLOCK_S + tl.arange(0, BLOCK_S)
+    h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = (s_offs[:, None] < seq_len) & (h_offs[None, :] < num_heads)
+    beta = tl.load(
+        beta_ptr + s_offs[:, None] * beta_s_stride + h_offs[None, :] * beta_h_stride,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    tl.store(
+        beta_out_ptr
+        + s_offs[:, None] * beta_out_s_stride
+        + h_offs[None, :] * beta_out_h_stride,
+        tl.sigmoid(beta),
+        mask=mask,
+    )
+
+
+@triton.jit
+def _prepare_kda_beta_only_backward_1d_kernel(
+    beta_ptr,
+    d_beta_out_ptr,
+    d_beta_ptr,
+    numel,
+    BLOCK_N: tl.constexpr,
+):
+    """Backward for contiguous batch-1 beta sigmoid without copying d_raw_g or d_gate."""
+
+    offs = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = offs < numel
+    beta = tl.load(beta_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    d_beta_out = tl.load(d_beta_out_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    beta_sigmoid = tl.sigmoid(beta)
+    d_beta = d_beta_out * beta_sigmoid * (1.0 - beta_sigmoid)
+    tl.store(d_beta_ptr + offs, d_beta, mask=mask)
+
+
+@triton.jit
+def _prepare_kda_beta_only_backward_2d_kernel(
+    beta_ptr,
+    d_beta_out_ptr,
+    d_beta_ptr,
+    seq_len,
+    num_heads,
+    beta_s_stride,
+    beta_h_stride,
+    d_beta_out_s_stride,
+    d_beta_out_h_stride,
+    d_beta_s_stride,
+    d_beta_h_stride,
+    BLOCK_S: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    """Backward for strided batch-1 beta sigmoid without copying d_raw_g or d_gate."""
+
+    s_offs = tl.program_id(0) * BLOCK_S + tl.arange(0, BLOCK_S)
+    h_offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = (s_offs[:, None] < seq_len) & (h_offs[None, :] < num_heads)
+    beta = tl.load(
+        beta_ptr + s_offs[:, None] * beta_s_stride + h_offs[None, :] * beta_h_stride,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    d_beta_out = tl.load(
+        d_beta_out_ptr
+        + s_offs[:, None] * d_beta_out_s_stride
+        + h_offs[None, :] * d_beta_out_h_stride,
+        mask=mask,
+        other=0.0,
+    ).to(tl.float32)
+    beta_sigmoid = tl.sigmoid(beta)
+    d_beta = d_beta_out * beta_sigmoid * (1.0 - beta_sigmoid)
+    tl.store(
+        d_beta_ptr + s_offs[:, None] * d_beta_s_stride + h_offs[None, :] * d_beta_h_stride,
+        d_beta,
+        mask=mask,
+    )
+
+
+def _triton_prepare_kda_beta_only(
+    beta: Tensor,
+    *,
+    num_heads: int,
+    stream: Optional["torch.cuda.Stream"] = None,
+) -> Tensor:
+    """Compute float32 sigmoid(beta) for batch == 1 without copying raw_g or gate."""
+
+    seq_len = beta.shape[0]
+    device = beta.device
+    beta_out = torch.empty((1, seq_len, num_heads), dtype=torch.float32, device=device)
+    numel = seq_len * num_heads
+    with _launch_context(device, stream):
+        if stream is not None:
+            beta.record_stream(stream)
+            beta_out.record_stream(stream)
+        if beta.is_contiguous():
+            block_n = 1024
+            grid = (triton.cdiv(numel, block_n),)
+            _prepare_kda_beta_only_1d_kernel[grid](
+                beta, beta_out, numel, BLOCK_N=block_n, num_warps=4
+            )
+        else:
+            block_s = 64
+            block_h = min(128, triton.next_power_of_2(max(1, num_heads)))
+            grid = (triton.cdiv(seq_len, block_s), triton.cdiv(num_heads, block_h))
+            _prepare_kda_beta_only_2d_kernel[grid](
+                beta,
+                beta_out,
+                seq_len,
+                num_heads,
+                beta.stride(0),
+                beta.stride(2),
+                beta_out.stride(1),
+                beta_out.stride(2),
+                BLOCK_S=block_s,
+                BLOCK_H=block_h,
+                num_warps=4,
+            )
+    return beta_out
+
+
+def _triton_prepare_kda_beta_only_backward(
+    beta: Tensor,
+    d_beta_out: Tensor,
+    *,
+    num_heads: int,
+    stream: Optional["torch.cuda.Stream"] = None,
+) -> Tensor:
+    """Compute sigmoid backward for batch == 1 beta without copying d_raw_g or d_gate."""
+
+    seq_len = beta.shape[0]
+    device = beta.device
+    d_beta = torch.empty((seq_len, 1, num_heads), dtype=beta.dtype, device=device)
+    numel = seq_len * num_heads
+    with _launch_context(device, stream):
+        if stream is not None:
+            beta.record_stream(stream)
+            d_beta_out.record_stream(stream)
+            d_beta.record_stream(stream)
+        if beta.is_contiguous() and d_beta_out.is_contiguous():
+            block_n = 1024
+            grid = (triton.cdiv(numel, block_n),)
+            _prepare_kda_beta_only_backward_1d_kernel[grid](
+                beta, d_beta_out, d_beta, numel, BLOCK_N=block_n, num_warps=4
+            )
+        else:
+            block_s = 64
+            block_h = min(128, triton.next_power_of_2(max(1, num_heads)))
+            grid = (triton.cdiv(seq_len, block_s), triton.cdiv(num_heads, block_h))
+            _prepare_kda_beta_only_backward_2d_kernel[grid](
+                beta,
+                d_beta_out,
+                d_beta,
+                seq_len,
+                num_heads,
+                beta.stride(0),
+                beta.stride(2),
+                d_beta_out.stride(1),
+                d_beta_out.stride(2),
+                d_beta.stride(0),
+                d_beta.stride(2),
+                BLOCK_S=block_s,
+                BLOCK_H=block_h,
+                num_warps=4,
+            )
+    return d_beta
+
+
 def _triton_prepare_kda_tail(
     raw_g: Tensor,
     gate: Tensor,
@@ -413,10 +610,42 @@ def _triton_prepare_kda_tail(
     head_dim: int,
     stream: Optional["torch.cuda.Stream"] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    """Prepare explicit KDA F-decay, output-gate, and beta tensors."""
+    """Prepare explicit KDA F-decay, output-gate, and beta tensors.
+
+    When ``batch == 1``, contiguous ``[S, 1, H * D]`` inputs share the exact same
+    memory layout as ``[1, S, H, D]`` outputs, so we return zero-copy views for
+    ``raw_g`` and/or ``gate`` and only launch a lightweight beta-only sigmoid kernel.
+    """
 
     seq_len, batch, _ = raw_g.shape
     device = raw_g.device
+    if batch == 1:
+        can_view_raw_g = raw_g.is_contiguous()
+        can_view_gate = gate.is_contiguous()
+        if can_view_raw_g or can_view_gate:
+            out_shape = (1, seq_len, num_heads, head_dim)
+            caller_stream = torch.cuda.current_stream(device) if stream is not None else None
+            if can_view_raw_g:
+                raw_g_out = raw_g.view(out_shape)
+            else:
+                with _launch_context(device, stream):
+                    if stream is not None:
+                        raw_g.record_stream(stream)
+                    raw_g_out = raw_g.contiguous().view(out_shape)
+                if caller_stream is not None:
+                    raw_g_out.record_stream(caller_stream)
+            if can_view_gate:
+                gate_out = gate.view(out_shape)
+            else:
+                with _launch_context(device, stream):
+                    if stream is not None:
+                        gate.record_stream(stream)
+                    gate_out = gate.contiguous().view(out_shape)
+                if caller_stream is not None:
+                    gate_out.record_stream(caller_stream)
+            beta_out = _triton_prepare_kda_beta_only(beta, num_heads=num_heads, stream=stream)
+            return raw_g_out, gate_out, beta_out
+
     raw_g_out = torch.empty((batch, seq_len, num_heads, head_dim), dtype=raw_g.dtype, device=device)
     gate_out = torch.empty_like(raw_g_out, dtype=gate.dtype)
     beta_out = torch.empty((batch, seq_len, num_heads), dtype=torch.float32, device=device)
@@ -466,11 +695,48 @@ def _triton_prepare_kda_tail_backward(
     head_dim: int,
     stream: Optional["torch.cuda.Stream"] = None,
 ) -> Tuple[Tensor, Tensor, Tensor]:
-    """Return gradients in the original explicit projection layouts."""
+    """Return gradients in the original explicit projection layouts.
+
+    When ``batch == 1``, contiguous gradients whose dtype already matches the
+    forward input dtype are returned as zero-copy views, leaving only the small
+    beta sigmoid backward kernel to run.
+    """
 
     batch, seq_len, _, _ = d_raw_g_out.shape
     device = beta.device
     input_shape = (seq_len, batch, num_heads * head_dim)
+    if batch == 1:
+        can_view_raw_g = d_raw_g_out.is_contiguous() and d_raw_g_out.dtype == raw_g_dtype
+        can_view_gate = d_gate_out.is_contiguous() and d_gate_out.dtype == gate_dtype
+        if can_view_raw_g or can_view_gate:
+            caller_stream = torch.cuda.current_stream(device) if stream is not None else None
+            if can_view_raw_g:
+                d_raw_g = d_raw_g_out.view(input_shape)
+            else:
+                with _launch_context(device, stream):
+                    if stream is not None:
+                        d_raw_g_out.record_stream(stream)
+                    d_raw_g = d_raw_g_out.to(
+                        dtype=raw_g_dtype, memory_format=torch.contiguous_format
+                    ).view(input_shape)
+                if caller_stream is not None:
+                    d_raw_g.record_stream(caller_stream)
+            if can_view_gate:
+                d_gate = d_gate_out.view(input_shape)
+            else:
+                with _launch_context(device, stream):
+                    if stream is not None:
+                        d_gate_out.record_stream(stream)
+                    d_gate = d_gate_out.to(
+                        dtype=gate_dtype, memory_format=torch.contiguous_format
+                    ).view(input_shape)
+                if caller_stream is not None:
+                    d_gate.record_stream(caller_stream)
+            d_beta = _triton_prepare_kda_beta_only_backward(
+                beta, d_beta_out, num_heads=num_heads, stream=stream
+            )
+            return d_raw_g, d_gate, d_beta
+
     d_raw_g = torch.empty(input_shape, dtype=raw_g_dtype, device=device)
     d_gate = torch.empty(input_shape, dtype=gate_dtype, device=device)
     d_beta = torch.empty_like(beta)
