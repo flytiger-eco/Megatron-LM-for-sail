@@ -9,6 +9,11 @@ std::vector<torch::Tensor> swiglu_cuda(
     torch::Tensor y, std::optional<torch::Tensor> g,
     std::optional<torch::Tensor> bias, std::optional<torch::Tensor> weights);
 
+std::vector<torch::Tensor> situlu_cuda(
+    torch::Tensor y, std::optional<torch::Tensor> g,
+    std::optional<torch::Tensor> weights, double beta1, double beta2);
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("swiglu_cuda", &swiglu_cuda, "SwiGLU CUDA C 融合前后向");
+    m.def("swiglu_cuda", &swiglu_cuda, "SwiGLU CUDA C fused forward/backward");
+    m.def("situlu_cuda", &situlu_cuda, "SiTU-GLU CUDA C fused forward/backward");
 }
