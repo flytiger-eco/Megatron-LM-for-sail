@@ -214,7 +214,21 @@ def unit_cases(config: dict) -> dict:
             )
         if not specs:
             raise ValueError(f"{environment} UT recipe is empty")
-        for index, spec in enumerate(sorted(specs, key=lambda row: row["test_case"])):
+        specs.sort(key=lambda row: row["test_case"])
+        # run_ci_test.sh launches the inference pairs on two ranks. Keep the
+        # original recipe IDs stable and let child-bucket handling partition files.
+        launch_buckets = buckets
+        pairs = "tests/unit_tests/inference/isolated/two_rank/**/*.py"
+        inference = "tests/unit_tests/inference/**/*.py"
+        if (
+            inference in selected_buckets
+            and pairs not in buckets
+            and (ROOT / helper.get_base_path(pairs)).is_dir()
+        ):
+            parent = next(spec for spec in specs if spec["test_case"] == inference)
+            specs.append({**parent, "test_case": pairs, "gpus": 2})
+            launch_buckets = [*buckets, pairs]
+        for index, spec in enumerate(specs):
             bucket = spec["test_case"]
             target = helper.get_base_path(bucket)
             test_root = ROOT / (
@@ -238,7 +252,7 @@ def unit_cases(config: dict) -> dict:
                 path.relative_to(ROOT).as_posix() for path in ROOT.glob(bucket) if path.is_file()
             }
             ignored = set()
-            for child in buckets:
+            for child in launch_buckets:
                 if child != bucket and helper.is_child_of_bucket(child, bucket):
                     ignored.update(
                         path.relative_to(ROOT).as_posix()
