@@ -39,6 +39,12 @@ from megatron.core.fusions.fused_pre_gated_delta_rule import (
     _wait_for_streams,
     causal_conv1d_bwd_function,
 )
+from megatron.core.ops.ssm.fused_conv_silu_l2_ppu import (
+    can_use_fused_pre_kda_ppu_bwd,
+    can_use_fused_pre_kda_ppu_fwd,
+    fused_pre_kda_conv_ppu_bwd,
+    fused_pre_kda_conv_ppu_fwd,
+)
 
 
 @triton.autotune(configs=_conv_autotune_configs(), key=["seq_len", "HEAD_DIM"])
@@ -405,12 +411,7 @@ def _launch_conv_silu_project(
 
 
 @triton.jit
-def _prepare_kda_beta_only_1d_kernel(
-    beta_ptr,
-    beta_out_ptr,
-    numel,
-    BLOCK_N: tl.constexpr,
-):
+def _prepare_kda_beta_only_1d_kernel(beta_ptr, beta_out_ptr, numel, BLOCK_N: tl.constexpr):
     """Apply float32 sigmoid to contiguous batch-1 beta without copying raw_g or gate."""
 
     offs = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -443,9 +444,7 @@ def _prepare_kda_beta_only_2d_kernel(
         other=0.0,
     ).to(tl.float32)
     tl.store(
-        beta_out_ptr
-        + s_offs[:, None] * beta_out_s_stride
-        + h_offs[None, :] * beta_out_h_stride,
+        beta_out_ptr + s_offs[:, None] * beta_out_s_stride + h_offs[None, :] * beta_out_h_stride,
         tl.sigmoid(beta),
         mask=mask,
     )
@@ -453,11 +452,7 @@ def _prepare_kda_beta_only_2d_kernel(
 
 @triton.jit
 def _prepare_kda_beta_only_backward_1d_kernel(
-    beta_ptr,
-    d_beta_out_ptr,
-    d_beta_ptr,
-    numel,
-    BLOCK_N: tl.constexpr,
+    beta_ptr, d_beta_out_ptr, d_beta_ptr, numel, BLOCK_N: tl.constexpr
 ):
     """Backward for contiguous batch-1 beta sigmoid without copying d_raw_g or d_gate."""
 
@@ -513,10 +508,7 @@ def _prepare_kda_beta_only_backward_2d_kernel(
 
 
 def _triton_prepare_kda_beta_only(
-    beta: Tensor,
-    *,
-    num_heads: int,
-    stream: Optional["torch.cuda.Stream"] = None,
+    beta: Tensor, *, num_heads: int, stream: Optional["torch.cuda.Stream"] = None
 ) -> Tensor:
     """Compute float32 sigmoid(beta) for batch == 1 without copying raw_g or gate."""
 
@@ -886,6 +878,34 @@ def _triton_pre_kda_forward(
     if left_boundary is None:
         left_boundary = qkv
 
+    if not has_left_boundary and can_use_fused_pre_kda_ppu_fwd(
+        qkv,
+        conv1d_weight,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        save_silu=save_silu,
+        cu_seqlens=cu_seqlens,
+        cp_active=cp_active,
+    ):
+        raw_g_out, gate_out, beta_out = _triton_prepare_kda_tail(
+            raw_g, gate, beta, num_heads=num_heads, head_dim=head_dim, stream=None
+        )
+        query, key, value = fused_pre_kda_conv_ppu_fwd(
+            qkv, conv1d_weight, num_heads=num_heads, head_dim=head_dim, eps=_L2NORM_EPS
+        )
+        return (
+            query,
+            key,
+            value,
+            gate_out,
+            beta_out,
+            raw_g_out,
+            None,
+            None,
+            global_token_offset,
+            global_seq_len,
+        )
+
     device = qkv.device
     qk_out = torch.empty((2, batch, seq_len, num_heads, head_dim), dtype=qkv.dtype, device=device)
     query = qk_out[0]
@@ -983,7 +1003,7 @@ def _triton_pre_kda_backward(
     qkv: Tensor,
     beta: Tensor,
     conv1d_weight: Tensor,
-    silu_qk_save: Tensor,
+    silu_qk_save: Optional[Tensor],
     dq: Tensor,
     dk: Tensor,
     dv: Tensor,
@@ -1001,9 +1021,60 @@ def _triton_pre_kda_backward(
     global_token_offset: int = 0,
     global_seq_len: Optional[int] = None,
     cp_group=None,
+    use_fused_conv_bwd: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Run the fused KDA preprocessing backward path."""
 
+    if use_fused_conv_bwd:
+        device = qkv.device
+        v_stream = _get_side_stream(device, slot=_V_STREAM_SLOT)
+        full_zero_copy_tail = (
+            d_raw_g_out.shape[0] == 1
+            and d_raw_g_out.is_contiguous()
+            and d_raw_g_out.dtype == raw_g_dtype
+            and dgate.is_contiguous()
+            and dgate.dtype == gate_dtype
+        )
+        if full_zero_copy_tail:
+            # Zero-copy d_raw_g/d_gate + tiny beta-only kernel on main stream:
+            # avoids side-stream event sync overhead and HBM contention with QK/V.
+            d_raw_g, d_gate, d_beta = _triton_prepare_kda_tail_backward(
+                beta,
+                d_raw_g_out,
+                dgate,
+                dbeta,
+                raw_g_dtype=raw_g_dtype,
+                gate_dtype=gate_dtype,
+                num_heads=num_heads,
+                head_dim=head_dim,
+                stream=None,
+            )
+            d_qkv, d_weight = fused_pre_kda_conv_ppu_bwd(
+                qkv, conv1d_weight, dq, dk, dv, eps=_L2NORM_EPS, v_stream=v_stream
+            )
+            return d_qkv, d_raw_g, d_gate, d_beta, d_weight
+
+        tail_stream = _get_side_stream(device, slot=_TAIL_STREAM_SLOT)
+        d_raw_g, d_gate, d_beta = _triton_prepare_kda_tail_backward(
+            beta,
+            d_raw_g_out,
+            dgate,
+            dbeta,
+            raw_g_dtype=raw_g_dtype,
+            gate_dtype=gate_dtype,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            stream=tail_stream,
+        )
+        for tensor in (beta, d_raw_g_out, dgate, dbeta, d_raw_g, d_gate, d_beta):
+            tensor.record_stream(tail_stream)
+        d_qkv, d_weight = fused_pre_kda_conv_ppu_bwd(
+            qkv, conv1d_weight, dq, dk, dv, eps=_L2NORM_EPS, v_stream=v_stream
+        )
+        torch.cuda.current_stream(device).wait_stream(tail_stream)
+        return d_qkv, d_raw_g, d_gate, d_beta, d_weight
+
+    assert silu_qk_save is not None
     seq_len, batch, conv_dim = qkv.shape
     qk_channels = num_heads * head_dim
     device = qkv.device
@@ -1175,6 +1246,17 @@ class FusedPreKDAFunction(torch.autograd.Function):
             seq_idx_ready_event.record(torch.cuda.current_stream(qkv.device))
         ctx.seq_idx_ready_event = seq_idx_ready_event
 
+        use_fused_conv_bwd = can_use_fused_pre_kda_ppu_bwd(
+            qkv,
+            conv1d_weight,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            cu_seqlens=cu_seqlens,
+            seq_idx=seq_idx_for_backward,
+            cp_active=cp_active,
+        )
+        ctx.use_fused_conv_bwd = use_fused_conv_bwd
+
         (
             query,
             key,
@@ -1194,17 +1276,19 @@ class FusedPreKDAFunction(torch.autograd.Function):
             conv1d_weight,
             num_heads=num_heads,
             head_dim=head_dim,
-            save_silu=True,
+            save_silu=not use_fused_conv_bwd,
             cu_seqlens=cu_seqlens,
             cp_group=cp_group,
             cp_size=cp_size,
         )
-        assert silu_qk_save is not None
         ctx.has_left_boundary = left_boundary is not None
         ctx.global_token_offset = global_token_offset
         ctx.global_seq_len = global_seq_len
         ctx.has_seq_idx = seq_idx_for_backward is not None
-        saved_tensors = [qkv, beta, conv1d_weight, silu_qk_save]
+        saved_tensors = [qkv, beta, conv1d_weight]
+        if not use_fused_conv_bwd:
+            assert silu_qk_save is not None
+            saved_tensors.append(silu_qk_save)
         if ctx.has_seq_idx:
             saved_tensors.append(seq_idx_for_backward)
         if ctx.has_cu_seqlens:
@@ -1225,8 +1309,11 @@ class FusedPreKDAFunction(torch.autograd.Function):
         saved_idx += 1
         conv1d_weight = ctx.saved_tensors[saved_idx]
         saved_idx += 1
-        silu_qk_save = ctx.saved_tensors[saved_idx]
-        saved_idx += 1
+        if not ctx.use_fused_conv_bwd:
+            silu_qk_save = ctx.saved_tensors[saved_idx]
+            saved_idx += 1
+        else:
+            silu_qk_save = None
         if ctx.has_seq_idx:
             seq_idx = ctx.saved_tensors[saved_idx]
             saved_idx += 1
@@ -1265,6 +1352,7 @@ class FusedPreKDAFunction(torch.autograd.Function):
             global_token_offset=ctx.global_token_offset,
             global_seq_len=ctx.global_seq_len,
             cp_group=ctx.cp_group if ctx.cp_active else None,
+            use_fused_conv_bwd=ctx.use_fused_conv_bwd,
         )
         return (d_qkv, d_raw_g, d_gate, d_beta, d_weight, None, None, None, None, None, None)
 

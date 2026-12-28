@@ -6,8 +6,8 @@ The public entry point consumes the dense ``qkvzba`` projection and returns
 ``query``, ``key``, ``value``, ``gate``, ``beta``, and ``g`` in the layouts
 expected by the gated delta rule. The forward path keeps QK, V, and G/Beta as
 separate streamed scopes and returns Z as a strided view into ``qkvzba`` rather
-than materializing a contiguous gate tensor. The backward mirrors those scopes
-for layout/l2norm/g-beta work, then delegates depthwise conv gradients to the
+than materializing a contiguous gate tensor. Eligible dense PPU backward calls
+share the PPU sm_90 fused convolution kernel. Other configurations use the
 ``causal_conv1d`` backend.
 
 Unsupported cases are rejected at the Python entry point: CPU tensors,
@@ -23,6 +23,13 @@ import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+
+from megatron.core.ops.ssm.fused_conv_silu_l2_ppu import (
+    can_use_fused_pre_gdn_ppu_bwd,
+    can_use_fused_pre_gdn_ppu_fwd,
+    fused_conv_silu_l2_ppu_bwd,
+    fused_conv_silu_l2_ppu_fwd,
+)
 
 try:
     from causal_conv1d.cpp_functions import causal_conv1d_bwd_function
@@ -1798,11 +1805,15 @@ def _triton_pre_gated_delta_rule_forward(
     cu_seqlens: Optional[Tensor] = None,
     cp_group=None,
     cp_size: int = 1,
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], int, int]:
+    save_silu: bool = True,
+) -> Tuple[
+    Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor], int, int
+]:
     """Triton-backed forward for the pre-gated-delta-rule front-end.
 
     Returns ``(query, key, value, gate, beta, g, silu_qk_save, left_boundary,
-    global_token_offset, global_seq_len)``. ``silu_qk_save`` is the bf16-rounded
+    global_token_offset, global_seq_len)``. ``silu_qk_save`` is ``None`` when
+    recomputed on the PPU fused path, otherwise the bf16-rounded
     ``silu(conv(x))`` for the QK channel range laid out channel-last for the QK
     l2norm/repeat backward scope. ``left_boundary`` is returned so the autograd
     wrapper can save it for backward.
@@ -1863,6 +1874,66 @@ def _triton_pre_gated_delta_rule_forward(
 
     # Output buffers: contiguous (b, s, h, d) for q/k/v and (b, s, h) for g/beta.
     # g and beta stay fp32 to match the unfused pre-GDR contract.
+    if (
+        not has_left_boundary
+        and not is_packed_thd
+        and not save_silu
+        and can_use_fused_pre_gdn_ppu_fwd(
+            qkvzba,
+            conv1d_weight,
+            num_key_heads,
+            num_value_heads,
+            key_head_dim,
+            value_head_dim,
+            save_silu=save_silu,
+        )
+    ):
+        g = torch.empty(batch, seq_len, num_value_heads, dtype=torch.float32, device=device)
+        beta = torch.empty(batch, seq_len, num_value_heads, dtype=torch.float32, device=device)
+        z_channel_offset = 2 * qk_channels + v_channels
+        gate = (
+            qkvzba[:, :, z_channel_offset : z_channel_offset + v_channels]
+            .view(seq_len, batch, num_value_heads, value_head_dim)
+            .permute(1, 0, 2, 3)
+        )
+        beta_channel_offset = 2 * qk_channels + 2 * v_channels
+        alpha_channel_offset = beta_channel_offset + num_value_heads
+        g_beta_grid = lambda meta: (
+            batch,
+            triton.cdiv(seq_len, meta["BLOCK_S"]),
+            triton.cdiv(num_value_heads, meta["BLOCK_H"]),
+        )
+        _compute_g_and_beta_kernel[g_beta_grid](
+            qkvzba,
+            A_log,
+            dt_bias,
+            g,
+            beta,
+            seq_len,
+            num_value_heads,
+            beta_channel_offset,
+            alpha_channel_offset,
+            qkvzba.stride(0),
+            qkvzba.stride(1),
+            qkvzba.stride(2),
+            g.stride(0),
+            g.stride(1),
+            g.stride(2),
+            beta.stride(0),
+            beta.stride(1),
+            beta.stride(2),
+        )
+        query, key, value = fused_conv_silu_l2_ppu_fwd(
+            qkvzba[:, :, :conv_dim],
+            conv1d_weight,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            key_head_dim=key_head_dim,
+            value_head_dim=value_head_dim,
+            eps=_L2NORM_EPS,
+        )
+        return (query, key, value, gate, beta, g, None, None, global_token_offset, global_seq_len)
+
     # Q and K share one allocation so the fused-streamed QK kernel can select
     # the logical group by pointer stride instead of branching between two
     # unrelated base pointers inside Triton.
@@ -1897,13 +1968,15 @@ def _triton_pre_gated_delta_rule_forward(
         .permute(1, 0, 2, 3)
     )
 
-    # Persist the QK silu(conv(x)) intermediate in channel-last layout so the
-    # backward can feed it directly into the l2norm backward.
-    silu_qk_save = torch.empty(
-        (batch, seq_len, 2 * qk_channels), dtype=out_dtype, device=device
-    ).permute(
-        0, 2, 1
-    )  # → (b, 2*qk_c, s) with stride(1)==1
+    # The dense PPU kernel recomputes SiLU. With SAVE_SILU=False the Triton
+    # kernel discards all accesses to this placeholder at compile time.
+    silu_qk_save = (
+        torch.empty((batch, seq_len, 2 * qk_channels), dtype=out_dtype, device=device).permute(
+            0, 2, 1
+        )
+        if save_silu
+        else qkvzba
+    )
     silu_save_b_stride = silu_qk_save.stride(0)
     silu_save_c_stride = silu_qk_save.stride(1)
     silu_save_s_stride = silu_qk_save.stride(2)
@@ -2009,7 +2082,7 @@ def _triton_pre_gated_delta_rule_forward(
                 NUM_GROUPS=2,
                 HAS_BIAS=False,
                 HAS_LEFT_BOUNDARY=has_left_boundary,
-                SAVE_SILU=True,
+                SAVE_SILU=save_silu,
                 APPLY_L2=True,
             )
         else:
@@ -2049,7 +2122,7 @@ def _triton_pre_gated_delta_rule_forward(
                 NUM_GROUPS=2,
                 HAS_BIAS=False,
                 HAS_LEFT_BOUNDARY=has_left_boundary,
-                SAVE_SILU=True,
+                SAVE_SILU=save_silu,
                 APPLY_L2=True,
             )
 
@@ -2159,7 +2232,7 @@ def _triton_pre_gated_delta_rule_forward(
         gate,
         beta,
         g,
-        silu_qk_save,
+        silu_qk_save if save_silu else None,
         left_boundary if has_left_boundary else None,
         global_token_offset,
         global_seq_len,
@@ -2169,7 +2242,7 @@ def _triton_pre_gated_delta_rule_forward(
 def _triton_pre_gated_delta_rule_backward(
     qkvzba: Tensor,
     conv1d_weight: Tensor,
-    silu_qk_save: Tensor,
+    silu_qk_save: Optional[Tensor],
     dq: Tensor,
     dk: Tensor,
     dv: Tensor,
@@ -2198,7 +2271,7 @@ def _triton_pre_gated_delta_rule_backward(
     ``(d_qkvzba, d_weight, d_A_log, d_dt_bias, d_left_boundary)``. The
     last element is ``None`` unless chunkwise CP supplied a left boundary.
 
-    The hand-tuned C++ ``causal_conv1d_bwd_function`` computes the main
+    Outside dense PPU recompute, ``causal_conv1d_bwd_function`` computes the main
     conv+SiLU input and weight gradients. Chunkwise CP passes the left boundary as
     causal-conv initial states for the main backward and uses a tiny Triton
     kernel only for the left-boundary gradient that must be sent to the previous
@@ -2213,62 +2286,9 @@ def _triton_pre_gated_delta_rule_backward(
     k_w = conv1d_weight.shape[-1]
     device = qkvzba.device
 
-    # Rebuild the conv input as a NON-contiguous (b, c, s) view of qkvzba.
-    # ``causal_conv1d_fn`` / ``_bwd_function`` accept inputs where either
-    # ``stride(1) == 1`` or ``stride(2) == 1``; the permuted view of qkvzba
-    # satisfies the former (channel stride is 1 in the original (s, b, c)
-    # layout), so we can skip a 256 MB ``.contiguous()`` copy.
-    qkvzba_conv = qkvzba[:, :, :conv_dim].permute(1, 2, 0)
-    weight_2d = conv1d_weight.view(conv1d_weight.shape[0], k_w)
-    initial_states = None if left_boundary is None else left_boundary.permute(1, 2, 0)
-    if global_seq_len is None:
-        global_seq_len = seq_len
-
-    # ``silu_qk_save`` is the (b, 2*qk_channels, s) bf16 buffer the
-    # forward wrote ``silu(conv(x))`` into for QK. Reuse it directly as
-    # the silu input to the l2norm backward.
-    silu_conv = silu_qk_save
-
-    # Allocate d_silu_conv channel-last (stride(1)==1) — that's what
-    # ``causal_conv1d_channellast_bwd_kernel`` consumes natively.
-    d_silu_conv = torch.empty(
-        (batch, seq_len, conv_dim), dtype=qkvzba.dtype, device=device
-    ).permute(0, 2, 1)
-
-    # Use the same stream slots as the forward for the matching scopes.
-    qk_stream = _get_side_stream(device, slot=_QK_STREAM_SLOT)
-    v_stream = _get_side_stream(device, slot=_V_STREAM_SLOT)
     g_beta_stream = _get_side_stream(device, slot=_G_BETA_STREAM_SLOT)
     z_stream = _get_side_stream(device, slot=_Z_STREAM_SLOT)
-
-    # Q + K: l2norm + REPEAT backward writes into d_silu_conv's Q/K slices.
-    _triton_qk_l2norm_repeat_backward(
-        dq,
-        dk,
-        silu_conv,
-        d_silu_conv,
-        num_key_heads=num_key_heads,
-        num_value_heads=num_value_heads,
-        key_head_dim=key_head_dim,
-        stream=qk_stream,
-    )
-
-    # V: no l2norm and no REPEAT in forward, so d_silu_conv's V slice is
-    # just dv re-laid-out from (b, s, num_v_heads, value_head_dim) to
-    # (b, v_channels, s).
-    _triton_v_layout_to_conv(
-        dv,
-        d_silu_conv,
-        v_channel_offset=2 * qk_channels,
-        num_value_heads=num_value_heads,
-        value_head_dim=value_head_dim,
-        stream=v_stream,
-    )
-
     d_qkvzba = torch.empty_like(qkvzba)
-    overlap_boundary_grad_exchange = cp_group is not None and k_w > 1
-    d_A_log_fp32: Optional[Tensor] = None
-    d_dt_bias_fp32: Optional[Tensor] = None
 
     def _launch_g_beta_and_z_backward() -> Tuple[Tensor, Tensor]:
         # g + beta backward fully stores d_qkvzba's alpha + beta slices, plus
@@ -2299,6 +2319,93 @@ def _triton_pre_gated_delta_rule_backward(
         )
         return d_A_log_fp32, d_dt_bias_fp32
 
+    if silu_qk_save is None:
+        # Only the dense path can omit the forward save. The three writers
+        # own disjoint QKV, Z and beta/alpha slices of the same allocation.
+        assert cp_group is None and seq_idx is None and left_boundary is None
+        d_A_log_fp32, d_dt_bias_fp32 = _launch_g_beta_and_z_backward()
+        _, d_weight = fused_conv_silu_l2_ppu_bwd(
+            qkvzba[:, :, :conv_dim],
+            conv1d_weight,
+            dq,
+            dk,
+            dv,
+            num_key_heads=num_key_heads,
+            out=d_qkvzba[:, :, :conv_dim],
+            eps=_L2NORM_EPS,
+            v_stream=_get_side_stream(device, slot=_V_STREAM_SLOT),
+        )
+        main = torch.cuda.current_stream(device)
+        main.wait_stream(g_beta_stream)
+        d_weight, d_A_log, d_dt_bias = _triton_finalize_pre_gdr_backward(
+            d_weight.view(conv_dim, k_w),
+            conv1d_weight,
+            d_A_log_fp32,
+            A_log,
+            d_dt_bias_fp32,
+            dt_bias,
+            d_qkvzba,
+            None,
+            conv_dim=conv_dim,
+            boundary=k_w - 1,
+        )
+        main.wait_stream(z_stream)
+        return d_qkvzba, d_weight, d_A_log, d_dt_bias, None
+
+    # Rebuild the conv input as a NON-contiguous (b, c, s) view of qkvzba.
+    # ``causal_conv1d_fn`` / ``_bwd_function`` accept inputs where either
+    # ``stride(1) == 1`` or ``stride(2) == 1``; the permuted view of qkvzba
+    # satisfies the former (channel stride is 1 in the original (s, b, c)
+    # layout), so we can skip a 256 MB ``.contiguous()`` copy.
+    qkvzba_conv = qkvzba[:, :, :conv_dim].permute(1, 2, 0)
+    weight_2d = conv1d_weight.view(conv1d_weight.shape[0], k_w)
+    initial_states = None if left_boundary is None else left_boundary.permute(1, 2, 0)
+    if global_seq_len is None:
+        global_seq_len = seq_len
+
+    # ``silu_qk_save`` is the (b, 2*qk_channels, s) bf16 buffer the
+    # forward wrote ``silu(conv(x))`` into for QK. Reuse it directly as
+    # the silu input to the l2norm backward.
+    silu_conv = silu_qk_save
+
+    # Allocate d_silu_conv channel-last (stride(1)==1) — that's what
+    # ``causal_conv1d_channellast_bwd_kernel`` consumes natively.
+    d_silu_conv = torch.empty(
+        (batch, seq_len, conv_dim), dtype=qkvzba.dtype, device=device
+    ).permute(0, 2, 1)
+
+    # Use the same stream slots as the forward for the matching scopes.
+    qk_stream = _get_side_stream(device, slot=_QK_STREAM_SLOT)
+    v_stream = _get_side_stream(device, slot=_V_STREAM_SLOT)
+
+    # Q + K: l2norm + REPEAT backward writes into d_silu_conv's Q/K slices.
+    _triton_qk_l2norm_repeat_backward(
+        dq,
+        dk,
+        silu_conv,
+        d_silu_conv,
+        num_key_heads=num_key_heads,
+        num_value_heads=num_value_heads,
+        key_head_dim=key_head_dim,
+        stream=qk_stream,
+    )
+
+    # V: no l2norm and no REPEAT in forward, so d_silu_conv's V slice is
+    # just dv re-laid-out from (b, s, num_v_heads, value_head_dim) to
+    # (b, v_channels, s).
+    _triton_v_layout_to_conv(
+        dv,
+        d_silu_conv,
+        v_channel_offset=2 * qk_channels,
+        num_value_heads=num_value_heads,
+        value_head_dim=value_head_dim,
+        stream=v_stream,
+    )
+
+    overlap_boundary_grad_exchange = cp_group is not None and k_w > 1
+    d_A_log_fp32: Optional[Tensor] = None
+    d_dt_bias_fp32: Optional[Tensor] = None
+
     if not overlap_boundary_grad_exchange:
         d_A_log_fp32, d_dt_bias_fp32 = _launch_g_beta_and_z_backward()
 
@@ -2314,9 +2421,17 @@ def _triton_pre_gated_delta_rule_backward(
     # element [s, b, c] sits at offset s*b_stride + b*c_stride + c.
     # Re-interpreting that storage as (b, conv_dim, s) lets causal_conv1d
     # backward write d_x directly into the right cells.
-    seq_stride = qkvzba.stride(0)
-    batch_stride = qkvzba.stride(1)
-    d_x_conv_view = d_qkvzba.as_strided((batch, conv_dim, seq_len), (batch_stride, 1, seq_stride))
+    d_x_conv_view = d_qkvzba[:, :, :conv_dim].permute(1, 2, 0)
+    # With an odd number of head pairs, the two scalar tails can break
+    # causal-conv1d's eight-element channel-last pitch requirement.
+    realign = any(buf.stride(0) % 8 or buf.stride(2) % 8 for buf in (qkvzba_conv, d_x_conv_view))
+    if realign:
+        qkvzba_conv = (
+            qkvzba_conv.transpose(1, 2).clone(memory_format=torch.contiguous_format).transpose(1, 2)
+        )
+        dx_aligned = torch.empty_strided(
+            qkvzba_conv.shape, qkvzba_conv.stride(), dtype=qkvzba.dtype, device=device
+        )
 
     apply_boundary_correction = left_boundary is not None and seq_idx is not None
     causal_initial_states = None if apply_boundary_correction else initial_states
@@ -2337,10 +2452,12 @@ def _triton_pre_gated_delta_rule_backward(
         seq_idx,
         causal_initial_states,
         None,  # dfinal_states
-        d_x_conv_view,  # dx pre-allocated into d_qkvzba's conv slice
+        dx_aligned if realign else d_x_conv_view,
         False,  # return_dinitial_states
         True,  # activation (silu)
     )
+    if realign:
+        d_x_conv_view.copy_(dx_aligned)
     d_weight_accum = d_weight_accum.view(conv1d_weight.shape[0], conv1d_weight.shape[-1])
     if left_boundary is None:
         d_left_boundary = None
@@ -2401,7 +2518,7 @@ def _triton_pre_gated_delta_rule_backward(
 class FusedPreGatedDeltaRuleFunction(torch.autograd.Function):
     """Thin :class:`torch.autograd.Function` wrapper around the fused path.
 
-    Stashes the forward inputs + the saved ``silu_qk_save`` intermediate
+    Stashes the forward inputs and optional ``silu_qk_save`` intermediate
     in ``ctx`` and dispatches to :func:`_triton_pre_gated_delta_rule_forward`
     / :func:`_triton_pre_gated_delta_rule_backward`. The actual kernel
     logic lives in those two free functions so it's easy to read and
@@ -2425,6 +2542,17 @@ class FusedPreGatedDeltaRuleFunction(torch.autograd.Function):
         value_head_dim,
     ):
         """Run the fused pre-GDR forward path and stash tensors for backward."""
+        # Fix the choice at forward time. Backward must not re-read device eligibility.
+        use_shared = (
+            cp_size == 1
+            and cu_seqlens is None
+            and seq_idx is None
+            and qkvzba.is_contiguous()
+            and qkvzba.numel() > 0
+            and can_use_fused_pre_gdn_ppu_bwd(
+                qkvzba, conv1d_weight, num_key_heads, num_value_heads, key_head_dim, value_head_dim
+            )
+        )
 
         ctx.num_key_heads = num_key_heads
         ctx.num_value_heads = num_value_heads
@@ -2474,6 +2602,7 @@ class FusedPreGatedDeltaRuleFunction(torch.autograd.Function):
             cu_seqlens=cu_seqlens,
             cp_group=cp_group,
             cp_size=cp_size,
+            save_silu=not use_shared,
         )
         ctx.has_left_boundary = left_boundary is not None
         ctx.global_token_offset = global_token_offset

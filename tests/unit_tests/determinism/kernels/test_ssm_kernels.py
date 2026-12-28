@@ -27,6 +27,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tests.unit_tests.determinism.correctness.test_ssm_conv1d import (
+    _build_mixer,
+    requires_deterministic_conv1d,
+)
+from tests.unit_tests.test_utilities import Utils
 
 from megatron.core.ssm import mamba_mixer as mamba_mixer_module
 from megatron.core.ssm.ops.common import determinism as ssm_determinism
@@ -37,17 +42,12 @@ from megatron.core.ssm.ops.mamba2.cudnn_ssd import (
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.tuning import autotune_configs, choice_log
 from megatron.core.tuning import policy as tuning_policy
-from tests.unit_tests.determinism.correctness.test_ssm_conv1d import (
-    _build_mixer,
-    requires_deterministic_conv1d,
-)
 from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     deterministic_algorithms,
     seeded,
 )
-from tests.unit_tests.test_utilities import Utils
 
 try:
     import triton  # noqa: F401
@@ -1467,3 +1467,62 @@ def test_kda_pre_gdr_fusion_is_rejected_under_deterministic_mode():
             )
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("num_key_heads,num_value_heads,head_dim", [(8, 8, 128), (4, 8, 64)])
+def test_fused_conv_silu_l2_ppu_replays_bit_exact(num_key_heads, num_value_heads, head_dim):
+    """Bit-exact replay for the sm_90 PPU fused Conv1d + SiLU + QK L2Norm forward and backward."""
+    from megatron.core.ops.ssm import fused_conv_silu_l2_ppu
+
+    device = torch.device("cuda")
+    if not fused_conv_silu_l2_ppu._is_supported_device(device):
+        pytest.skip("fused_conv_silu_l2_ppu is enabled only on sm_90 ZW-V900P")
+
+    torch.manual_seed(2026 + num_key_heads + num_value_heads + head_dim)
+    seq_len, batch = 257, 2
+    channels = 2 * num_key_heads * head_dim + num_value_heads * head_dim
+    qkv = torch.randn(seq_len, batch, channels, device=device, dtype=torch.bfloat16) * 0.5
+    weight = torch.randn(channels, 1, 4, device=device, dtype=torch.bfloat16) * 0.5
+    dq = (
+        torch.randn(batch, seq_len, num_value_heads, head_dim, device=device, dtype=torch.bfloat16)
+        * 0.5
+    )
+    dk = (
+        torch.randn(batch, seq_len, num_value_heads, head_dim, device=device, dtype=torch.bfloat16)
+        * 0.5
+    )
+    dv = (
+        torch.randn(batch, seq_len, num_value_heads, head_dim, device=device, dtype=torch.bfloat16)
+        * 0.5
+    )
+
+    def forward_op(x, w):
+        return fused_conv_silu_l2_ppu.fused_conv_silu_l2_ppu_fwd(
+            x,
+            w,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            key_head_dim=head_dim,
+            value_head_dim=head_dim,
+            fit_waves=(num_key_heads == num_value_heads),
+        )
+
+    def backward_op(x, w, gq, gk, gv):
+        return fused_conv_silu_l2_ppu.fused_conv_silu_l2_ppu_bwd(
+            x, w, gq, gk, gv, num_key_heads=num_key_heads
+        )
+
+    assert_replays_bit_exact(
+        forward_op,
+        (qkv, weight),
+        backward=False,
+        contention=True,
+        what="fused_conv_silu_l2_ppu fwd",
+    )
+    assert_replays_bit_exact(
+        backward_op,
+        (qkv, weight, dq, dk, dv),
+        backward=False,
+        contention=True,
+        what="fused_conv_silu_l2_ppu bwd",
+    )

@@ -20,6 +20,7 @@ include = [
 [tool.setuptools.package-data]
 "megatron.core.allocator" = ["csrc/*.cpp"]
 "megatron.core.ops.activation" = ["kernels/*.cpp", "kernels/*.cu", "kernels/LICENSE"]
+"megatron.core.ops.ssm" = ["kernels/*.cpp", "kernels/*.cu"]
 
 [tool.setuptools.dynamic]
 version = { attr = "megatron.core.package_info.__version__" }

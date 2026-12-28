@@ -954,6 +954,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "numerical parity and the rejection guard are covered by the GDN fusion unit tests.",
     ),
     KernelEntry(
+        name="fused_conv_silu_l2_ppu",
+        sources=(
+            "megatron/core/ops/ssm/kernels/fused_conv_silu_l2_ppu.cpp",
+            "megatron/core/ops/ssm/kernels/fused_conv_silu_l2_ppu_fwd.cu",
+            "megatron/core/ops/ssm/kernels/fused_conv_silu_l2_ppu_bwd.cu",
+            "megatron/core/ops/ssm/fused_conv_silu_l2_ppu.py",
+        ),
+        tests=(K + "test_ssm_kernels.py",),
+        kind="cuda-ext",
+        notes="sm_90 ZW-V900P fused Conv1d+SiLU+L2Norm forward and backward bit-exact "
+        "replay for KDA and dense GDN (skips on other architectures).",
+    ),
+    KernelEntry(
         name="kda_pre_gated_delta_rule_fusion",
         sources=("megatron/core/fusions/fused_pre_kda.py",),
         kind="triton",
