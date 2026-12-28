@@ -661,21 +661,39 @@ def test_upstream_dev_multimodal_bucket_keeps_its_directory_boundary(
         ]
 
 
-def test_inference_pairs_run_on_two_ranks_without_losing_or_repeating_files(tmp_path):
+@pytest.mark.parametrize("scope", ["full", "diagnostic"])
+def test_inference_launches_match_upstream_world_sizes_and_selection(tmp_path, scope):
     config = {"suite_family": "nvidia-dev", "repeat": 1, "timeout": 30, "unit_test": True}
-    cases = ci.generate(config, tmp_path)["unit"]
     inference = "tests/unit_tests/inference/"
+    bucket = inference + "**/*.py"
+    if scope == "diagnostic":
+        config.update(scope=scope, build=True, trigger_kind="manual", unit_bucket=bucket)
+    cases = ci.generate(config, tmp_path)["unit"]
     pairs = inference + "isolated/two_rank/"
+    fp8 = inference + "isolated/test_batch_invariant_fp8.py"
     by_bucket = {case["bucket"]: case for case in cases.values()}
-    parent = by_bucket[inference + "**/*.py"]
+    parent = by_bucket[bucket]
     child = by_bucket[pairs + "**/*.py"]
     assert parent["cards"] == 8
     assert child["cards"] == 2
     assert child["args"][0] == pairs.rstrip("/")
     assert not any(arg.startswith("--ignore=" + pairs) for arg in child["args"])
-    expected = {p.relative_to(ROOT).as_posix() for p in ROOT.glob(inference + "**/*.py")}
+    assert "--ignore=" + fp8 in parent["args"]
+    assert fp8 not in parent["files"]
+    for recipe in ("delayed", "blockwise", "mxfp8"):
+        profile = by_bucket[f"{fp8} [{recipe}]"]
+        assert profile["cards"] == 1
+        assert profile["files"] == [fp8]
+        selection = "not mxfp8 and not blockwise" if recipe == "delayed" else recipe
+        assert profile["args"] == [fp8, "-k", selection]
+    if scope == "diagnostic":
+        assert len(cases) == 5
+        expected = next(c["files"] for c in ci.unit_cases(config).values() if c["bucket"] == bucket)
+    else:
+        expected = [p.relative_to(ROOT).as_posix() for p in ROOT.glob(bucket)]
     actual = [f for case in cases.values() for f in case["files"] if f.startswith(inference)]
-    assert sorted(actual) == sorted(expected)
+    # Only this file appears in three launches with disjoint -k selectors.
+    assert sorted(actual) == sorted([*expected, fp8, fp8])
     assert "--ignore=" + pairs.rstrip("/") in parent["args"]
 
 

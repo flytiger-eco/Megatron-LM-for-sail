@@ -367,31 +367,45 @@ def quick_cases(config: dict) -> dict:
     return cases
 
 
-def split_inference_pairs(cases: dict) -> None:
-    """Match the two-rank pairs launch in run_ci_test.sh after recipe selection."""
+def split_inference_launches(cases: dict) -> None:
+    """Match run_ci_test.sh's isolated launches after upstream bucket selection."""
     directory = "tests/unit_tests/inference/isolated/two_rank"
+    fp8 = "tests/unit_tests/inference/isolated/test_batch_invariant_fp8.py"
     for case in list(cases.values()):
         if case["bucket"] != "tests/unit_tests/inference/**/*.py":
             continue
         pairs = [path for path in case["files"] if path.startswith(directory + "/")]
-        if not pairs:
-            continue
+        launches = []
+        if pairs:
+            launches.append((directory + "/**/*.py", 2, [directory, *case["args"][1:]], pairs))
+            case["args"].append(f"--ignore={directory}")
+        if fp8 in case["files"]:
+            # The first launch includes the admission tests. Each recipe needs
+            # a fresh interpreter, just as in run_ci_test.sh's profile_spec.
+            for recipe in ("delayed", "blockwise", "mxfp8"):
+                selection = "not mxfp8 and not blockwise" if recipe == "delayed" else recipe
+                launches.append((f"{fp8} [{recipe}]", 1, [fp8, "-k", selection], [fp8]))
+            case["args"].append(f"--ignore={fp8}")
         env = case["environment"]
         index = 1 + max(int(key.split("-")[1]) for key in cases if key.startswith(env + "-"))
-        key = f"{env}-{index:03d}"
+        isolated = set()
         excluded = case["excluded"]
-        cases[key] = {
-            **case,
-            "id": key,
-            "bucket": directory + "/**/*.py",
-            "cards": 2,
-            "args": [directory, *case["args"][1:]],
-            "files": pairs,
-            "excluded": {k: v for k, v in excluded.items() if k.startswith(directory + "/")},
+        for idx, (bucket, cards, args, files) in enumerate(launches, index):
+            key = f"{env}-{idx:03d}"
+            cases[key] = {
+                **case,
+                "id": key,
+                "bucket": bucket,
+                "cards": cards,
+                "args": args,
+                "files": files,
+                "excluded": {k: v for k, v in excluded.items() if k.split("::")[0] in files},
+            }
+            isolated.update(files)
+        case["files"] = [path for path in case["files"] if path not in isolated]
+        case["excluded"] = {
+            k: v for k, v in excluded.items() if k.split("::")[0] not in isolated
         }
-        case["args"].append(f"--ignore={directory}")
-        case["files"] = [path for path in case["files"] if not path.startswith(directory + "/")]
-        case["excluded"] = {k: v for k, v in excluded.items() if not k.startswith(directory + "/")}
 
 
 def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
@@ -416,7 +430,7 @@ def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
                 "unit_bucket must exactly match one upstream DEV bucket; empty runs or expanded scope are not allowed"
             )
     if not quick:
-        split_inference_pairs(cases)
+        split_inference_launches(cases)
     if quick and cases:
         full = unit_cases({**config, "suite_family": "nvidia-dev", "repeat": 1, "timeout": 30})
         for case in cases.values():

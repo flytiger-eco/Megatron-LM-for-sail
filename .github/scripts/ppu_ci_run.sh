@@ -147,6 +147,10 @@ PY
     repeat="${settings[1]}"
     marker="${settings[2]}"
     args=("${settings[@]:3}")
+    # The isolated TE test checks this before it initializes model parallelism.
+    if [[ "${args[0]}" == tests/unit_tests/inference/isolated/test_batch_invariant_fp8.py ]]; then
+        export CUBLASLT_WORKSPACE_SIZE=0
+    fi
     status=0
     started_at=$(date +%s)
     deadline=$((SECONDS + seconds))
