@@ -124,8 +124,19 @@ class TestFusedPreKDA:
 
         self._compare_forward_backward(reference, fused, hidden_states)
 
-    def test_activation_recompute_initial_forward_skips_backward_state(self, monkeypatch):
-        """Allocate Q/K SiLU state only in the backward-triggered recomputation."""
+    @pytest.mark.parametrize("use_ppu_conv", [False, True])
+    def test_activation_recompute_initial_forward_skips_backward_state(
+        self, monkeypatch, use_ppu_conv
+    ):
+        """Verify Q/K SiLU state saving under selective recompute for fallback and PPU paths."""
+        from megatron.core.ops.ssm import fused_conv_silu_l2_ppu
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        if use_ppu_conv:
+            if not fused_conv_silu_l2_ppu._is_supported_device(device):
+                pytest.skip("PPU fused conv kernel requires sm_90 ZW-V900P.")
+        else:
+            monkeypatch.setattr(fused_conv_silu_l2_ppu, "_is_supported_device", lambda _dev: False)
 
         config = replace(
             _make_config(f_lora_rank=8, gate_lora_rank=12),
@@ -159,7 +170,8 @@ class TestFusedPreKDA:
 
         output.float().sum().backward()
 
-        assert save_silu_calls == [False, True]
+        expected_calls = [False, False] if use_ppu_conv else [False, True]
+        assert save_silu_calls == expected_calls
         assert hidden_states.grad is not None
         assert kda.conv1d.weight.grad is not None
 
