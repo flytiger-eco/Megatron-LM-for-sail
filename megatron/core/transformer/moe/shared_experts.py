@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from megatron.core.activations import situ_glu, situlu, tanh_soft_clamp
 import os as _os
-if _os.environ.get("MEGATRON_SWIGLU_USE_CUDAC") == "1":
+if _os.environ.get("MEGATRON_SWIGLU_USE_CUDAC", "1") != "0":
     from megatron.core.ops.activation import swiglu_cudac as _swiglu_cudac
 else:
     _swiglu_cudac = None

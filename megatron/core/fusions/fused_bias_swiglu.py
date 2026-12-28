@@ -15,7 +15,7 @@ from megatron.core.fusions.fused_bias_grad import bias_with_main_grad
 from megatron.core.jit import jit_fuser
 from megatron.core.utils import nvtx_decorator
 
-if os.environ.get("MEGATRON_SWIGLU_USE_CUDAC") == "1":
+if os.environ.get("MEGATRON_SWIGLU_USE_CUDAC", "1") != "0":
     from megatron.core.ops.activation import swiglu_cudac
 else:
     swiglu_cudac = None
@@ -45,7 +45,7 @@ def _prefer_native_weighted_swiglu(
 ) -> bool:
     """Whether the token-weighted SwiGLU should stay on the native backend.
 
-    With ``MEGATRON_SWIGLU_USE_CUDAC=1`` the intended fast path is the CUDA C
+    Unless ``MEGATRON_SWIGLU_USE_CUDAC=0`` disables it, the intended fast path is the CUDA C
     kernel inside ``WeightedSwiGLUFunction``; when that kernel cannot run (for
     example when ``torch.compile`` is the active fusion backend) the compiled
     torch kernel inside the same function still measured faster than the Triton

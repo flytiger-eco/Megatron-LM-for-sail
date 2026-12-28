@@ -21,7 +21,7 @@ from megatron.core import tensor_parallel
 from megatron.core._rank_utils import warn_single_rank
 from megatron.core.activations import situ_glu, situlu, squared_relu, tanh_soft_clamp
 import os as _os
-if _os.environ.get("MEGATRON_SWIGLU_USE_CUDAC") == "1":
+if _os.environ.get("MEGATRON_SWIGLU_USE_CUDAC", "1") != "0":
     from megatron.core.ops.activation import swiglu_cudac as _swiglu_cudac
 else:
     _swiglu_cudac = None
