@@ -53,6 +53,7 @@ def _fp64_conv_silu_l2_bwd_ref(qkv, weight, dq, dk, dv, H, D=128, eps=_L2NORM_EP
     "cap,name,expected",
     [
         ((9, 0), "ZW-V900P", True),
+        ((9, 0), "PPU-900S", True),
         ((8, 0), "PPU-890P", False),
         ((8, 0), "ZW-V900P", False),
         ((10, 0), "NVIDIA B200", False),
@@ -61,11 +62,12 @@ def _fp64_conv_silu_l2_bwd_ref(qkv, weight, dq, dk, dv, H, D=128, eps=_L2NORM_EP
     ],
 )
 def test_sm90_device_gating(monkeypatch, cap, name, expected):
-    """Framework admission must restrict the PPU fused kernel strictly to sm_90 ZW-V900P."""
+    """Framework admission must restrict the PPU fused kernel to sm_90 900-series devices."""
     dev = torch.device("cuda")
     qkv = torch.randn(64, 1, 3 * 4 * 128, dtype=torch.bfloat16, device=dev)
     w = torch.randn(3 * 4 * 128, 1, 4, dtype=torch.bfloat16, device=dev)
 
+    monkeypatch.delenv("MEGATRON_FUSED_CONV_USE_PPU", raising=False)
     monkeypatch.setattr(fused_conv_mod, "_supported_device_cache", {})
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=None: cap)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=None: name)
@@ -77,6 +79,39 @@ def test_sm90_device_gating(monkeypatch, cap, name, expected):
     assert can_use_fused_pre_kda_ppu_bwd(qkv, w, num_heads=4, head_dim=128) is expected
     assert can_use_fused_pre_gdn_ppu_fwd(qkv, w, 4, 4, 128, 128) is expected
     assert can_use_fused_pre_gdn_ppu_bwd(qkv, w, 4, 4, 128, 128) is expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
+def test_env_var_emergency_fallback(monkeypatch):
+    """MEGATRON_FUSED_CONV_USE_PPU=0 must disable PPU admission and fall back cleanly."""
+    dev = torch.device("cuda")
+    qkv = torch.randn(64, 1, 3 * 4 * 128, dtype=torch.bfloat16, device=dev)
+    w = torch.randn(3 * 4 * 128, 1, 4, dtype=torch.bfloat16, device=dev)
+
+    monkeypatch.setattr(fused_conv_mod, "_is_supported_device", lambda _dev: True)
+    monkeypatch.setattr(fused_conv_mod, "_get_extension", lambda _dev=None: object())
+
+    monkeypatch.delenv("MEGATRON_FUSED_CONV_USE_PPU", raising=False)
+    assert fused_conv_mod._is_enabled() is True
+    assert can_use_fused_pre_kda_ppu_fwd(qkv, w, num_heads=4, head_dim=128) is True
+    assert can_use_fused_pre_kda_ppu_bwd(qkv, w, num_heads=4, head_dim=128) is True
+    assert can_use_fused_pre_gdn_ppu_fwd(qkv, w, 4, 4, 128, 128) is True
+    assert can_use_fused_pre_gdn_ppu_bwd(qkv, w, 4, 4, 128, 128) is True
+
+    monkeypatch.setenv("MEGATRON_FUSED_CONV_USE_PPU", "1")
+    assert fused_conv_mod._is_enabled() is True
+    assert can_use_fused_pre_kda_ppu_fwd(qkv, w, num_heads=4, head_dim=128) is True
+
+    def _fail_if_called(_dev=None):
+        raise AssertionError("Extension must not be built when disabled via env var")
+
+    monkeypatch.setenv("MEGATRON_FUSED_CONV_USE_PPU", "0")
+    monkeypatch.setattr(fused_conv_mod, "_get_extension", _fail_if_called)
+    assert fused_conv_mod._is_enabled() is False
+    assert can_use_fused_pre_kda_ppu_fwd(qkv, w, num_heads=4, head_dim=128) is False
+    assert can_use_fused_pre_kda_ppu_bwd(qkv, w, num_heads=4, head_dim=128) is False
+    assert can_use_fused_pre_gdn_ppu_fwd(qkv, w, 4, 4, 128, 128) is False
+    assert can_use_fused_pre_gdn_ppu_bwd(qkv, w, 4, 4, 128, 128) is False
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")

@@ -3,11 +3,13 @@
 """PPU sm_90 fused forward and backward kernels for KDA/GDN Conv1d + SiLU + QK L2Norm.
 
 Lazily builds and caches the C++/CUDA extension on the first eligible call on
-``sm_90`` PPU devices (``ZW-V900P``). Unsupported devices, layouts, or
-unavailable builds fall back cleanly to the Triton/causal-conv1d path.
+``sm_90`` 900-series PPU devices (e.g. ``ZW-V900P``). Unsupported devices,
+layouts, unavailable builds, or setting ``MEGATRON_FUSED_CONV_USE_PPU=0`` fall
+back cleanly to the Triton/causal-conv1d path.
 """
 
 import hashlib
+import os
 import threading
 import warnings
 from pathlib import Path
@@ -18,6 +20,7 @@ from torch import Tensor
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
 _CSRC_DIR = Path(__file__).resolve().parent / "kernels"
+_ENV_ENABLE_VAR = "MEGATRON_FUSED_CONV_USE_PPU"
 _extension = None
 _extension_lock = threading.Lock()
 _extension_error: Optional[str] = None
@@ -26,15 +29,20 @@ _sm_count_cache = {}
 _side_stream_cache = {}
 
 
+def _is_enabled() -> bool:
+    """Return True unless explicitly disabled via ``MEGATRON_FUSED_CONV_USE_PPU=0``."""
+    return os.environ.get(_ENV_ENABLE_VAR, "1") != "0"
+
+
 def _is_supported_device(device: torch.device) -> bool:
-    """Return True only on sm_90 ZW-V900P devices."""
+    """Return True only on sm_90 900-series PPU devices."""
     idx = device.index if device.index is not None else torch.cuda.current_device()
     cached = _supported_device_cache.get(idx)
     if cached is not None:
         return cached
     cap = torch.cuda.get_device_capability(idx)
     name = torch.cuda.get_device_name(idx)
-    ok = (cap == (9, 0)) and ("V900P" in name)
+    ok = (cap == (9, 0)) and ("900" in name)
     _supported_device_cache[idx] = ok
     return ok
 
@@ -152,6 +160,8 @@ def _ensure_aligned_bf16_4d(t: Tensor) -> Tensor:
 
 def _eligible(qkv: Tensor, conv1d_weight: Tensor, conv_dim: int) -> bool:
     global _extension_error
+    if not _is_enabled():
+        return False
     if torch.compiler.is_compiling() or torch.jit.is_tracing():
         return False
     if _get_current_dispatch_mode() is not None or torch.overrides.has_torch_function_unary(qkv):

@@ -963,7 +963,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(K + "test_ssm_kernels.py",),
         kind="cuda-ext",
-        notes="sm_90 ZW-V900P fused Conv1d+SiLU+L2Norm forward and backward bit-exact "
+        notes="sm_90 900-series PPU fused Conv1d+SiLU+L2Norm forward and backward bit-exact "
         "replay for KDA and dense GDN (skips on other architectures).",
     ),
     KernelEntry(

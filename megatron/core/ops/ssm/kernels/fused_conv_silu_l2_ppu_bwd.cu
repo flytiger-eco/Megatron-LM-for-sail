@@ -1008,8 +1008,8 @@ void fused_conv_silu_l2_ppu_bwd_launch(
     c10::cuda::CUDAGuard guard(qkv.device());
     const auto* prop = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(
-        prop->major == 9 && prop->minor == 0 && std::strstr(prop->name, "V900P") != nullptr,
-        "fused_conv_silu_l2_ppu only supports sm_90 V900P devices, got ",
+        prop->major == 9 && prop->minor == 0 && std::strstr(prop->name, "900") != nullptr,
+        "fused_conv_silu_l2_ppu only supports sm_90 900-series PPU devices, got ",
         prop->name,
         " (sm_",
         prop->major,
