@@ -124,6 +124,15 @@ def _is_aligned16_bf16_3d(t: Tensor) -> bool:
     )
 
 
+def _is_aligned16_bf16_4d_contig_h(t: Tensor, dim: int) -> bool:
+    return (
+        (t.data_ptr() % 16 == 0)
+        and (t.stride(0) % 8 == 0)
+        and (t.stride(1) % 8 == 0)
+        and (t.stride(2) == dim)
+    )
+
+
 def _ensure_aligned_bf16_4d(t: Tensor) -> Tensor:
     if (
         t.is_cuda
@@ -475,7 +484,8 @@ def fused_conv_silu_l2_ppu_bwd(
         d_weight.zero_()
         return d_qkv, d_weight
 
-    slots = _get_sm_count(device) * 8
+    sms = _get_sm_count(device)
+    slots = sms * 8
     heads_per_cta = 256 // D
     v_heads_per_cta = 256 // V
     qk_blocks = 2 * B * ((Kh + heads_per_cta - 1) // heads_per_cta)
@@ -513,6 +523,22 @@ def fused_conv_silu_l2_ppu_bwd(
 
     main_stream = torch.cuda.current_stream(device)
     side_stream = v_stream if v_stream is not None else _get_default_v_stream(device)
+    use_v8_qk = (
+        D == 128
+        and Kh == H
+        and (Kh % 4 == 0)
+        and _is_aligned16_bf16_3d(qkv)
+        and _is_aligned16_bf16_3d(d_qkv)
+        and _is_aligned16_bf16_4d_contig_h(dq, 128)
+        and _is_aligned16_bf16_4d_contig_h(dk, 128)
+    )
+    # When V8 QK saturates all SMs (>= 1 full wave at 4 CTAs/SM), launching V
+    # concurrently on a side stream lets V4 V co-schedule into V8 QK's leftover
+    # per-partition registers and contend on VMEM/L2; running V back-to-back on
+    # main_stream eliminates both contention and cross-stream sync overhead.
+    use_side_stream = (side_stream != main_stream) and not (
+        use_v8_qk and (2 * B * (Kh // 4) * nt_qk >= 4 * sms)
+    )
 
     if nt_qk == nt_v:
         direct_dw = B == 1 and nt_qk == 1
@@ -521,7 +547,7 @@ def fused_conv_silu_l2_ppu_bwd(
             if direct_dw
             else torch.empty((B * nt_qk, C, 4), dtype=torch.float32, device=device)
         )
-        if side_stream != main_stream:
+        if use_side_stream:
             side_stream.wait_stream(main_stream)
             ext.launch_conv_bwd(
                 qkv,
@@ -604,7 +630,7 @@ def fused_conv_silu_l2_ppu_bwd(
             if (B == 1 and nt_v == 1)
             else torch.empty((B * nt_v, v_c, 4), dtype=torch.float32, device=device)
         )
-        if side_stream != main_stream:
+        if use_side_stream:
             side_stream.wait_stream(main_stream)
             ext.launch_conv_bwd(
                 qkv,
