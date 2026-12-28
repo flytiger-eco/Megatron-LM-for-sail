@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 BRANCH = "refs/heads/main"
-DEV_REF = "refs/heads/dev"
+DEV_REF = "refs/heads/test/ppu-ci-dev-117"
 STATUS_CONTEXT = "PPU dev PR Quick"
 
 
@@ -126,6 +126,8 @@ def require_maintainer(actor: str, api=github_api) -> None:
 def resume_authorization(authorization: dict, api=github_api) -> dict:
     """Revalidate a retry without rewriting the identity of reusable build artifacts."""
     attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    if attempt != 1:
+        raise ValueError("Only the original hardware measurement is authorized")
     if (
         str(authorization["run_id"]) != os.environ["GITHUB_RUN_ID"]
         or not 1 <= int(authorization["run_attempt"]) <= attempt
@@ -190,6 +192,19 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
     if context.get("artifact_prefix"):
         raise ValueError("Artifact namespaces are reserved for the trusted sync handoff")
     event_name, ref = context["event_name"], context["ref"]
+    if (
+        event_name != "workflow_dispatch"
+        or ref != "refs/heads/test/ppu-ci-dev-117"
+        or context["actor"] != "Yhorm26" or context["triggering_actor"] != "Yhorm26"
+        or int(context["run_attempt"]) != 1 or time.time() >= 1798461881
+        or inputs.get("test_kind") != "unit" or inputs.get("scope") != "full"
+        or inputs.get("unit_bucket") or inputs.get("suite_family") != "nvidia-dev"
+        or str(inputs.get("timeout")) != "60" or str(inputs.get("repeat")) != "1"
+        or any(inputs.get(key) for key in ("pr_number", "pr_sha", "pr_base_sha"))
+        or context["sha"] != context["control_sha"]
+        or not base_is_current(context["sha"], api, ref)
+    ):
+        raise ValueError("Only the operator's manual run of the current test tip is allowed")
     if event_name == "issue_comment":
         event = pr_from_comment(event, context, api)
     automatic_pr = event_name in ("issue_comment", "pull_request_target")
@@ -280,6 +295,9 @@ def authorize(event: dict, inputs: dict, context: dict, api=github_api, sleep=ti
         )
 
     if not (manual_pr or automatic_pr):
+        if event_name == "workflow_dispatch":
+            # This signed full-suite measurement uses the normal L0 numerical policy.
+            result.update(test_kind="combined", labels=[], functional_policy=policy.event_policy("push"))
         return result
     if not re.fullmatch(r"[1-9][0-9]{0,8}", number):
         raise ValueError("Invalid PR number")
