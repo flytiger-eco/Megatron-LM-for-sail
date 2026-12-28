@@ -292,3 +292,115 @@ def test_fused_streamed_pre_kda_autograd_with_zero_copy_tail(batch_size):
     torch.autograd.backward((rg_ref, g_ref, b_ref), (graw, ggate, gbeta))
     assert torch.equal(x.grad, x_ref.grad)
     assert torch.allclose(beta.grad.float(), b_in_ref.grad.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required.")
+@pytest.mark.parametrize("copy_target", ["raw_g", "gate"])
+def test_kda_tail_mbs1_partial_zero_copy_side_stream_and_strided_cast(copy_target):
+    """Verify side-stream output lifetime tracking and single-pass strided FP32->BF16 cast."""
+    torch.manual_seed(2029 if copy_target == "raw_g" else 2030)
+    dev = torch.device("cuda")
+    seq_len, num_heads, head_dim = 513, 12, 128
+    channels = num_heads * head_dim
+
+    raw_g = torch.randn(seq_len, 1, channels, dtype=torch.bfloat16, device=dev)
+    gate = torch.randn(seq_len, 1, channels, dtype=torch.bfloat16, device=dev)
+    if copy_target == "raw_g":
+        raw_g = torch.randn(seq_len, 1, channels + 64, dtype=torch.bfloat16, device=dev)[
+            :, :, :channels
+        ]
+    else:
+        gate = torch.randn(seq_len, 1, channels + 64, dtype=torch.bfloat16, device=dev)[
+            :, :, :channels
+        ]
+    beta = torch.randn(seq_len, 1, num_heads, dtype=torch.bfloat16, device=dev)
+
+    # Dense non-contiguous FP32 gradient on the copied branch, contiguous BF16 on the view branch.
+    d_raw_g_out = torch.randn(1, seq_len, num_heads, head_dim, dtype=torch.bfloat16, device=dev)
+    d_gate_out = torch.randn(1, seq_len, num_heads, head_dim, dtype=torch.bfloat16, device=dev)
+    if copy_target == "raw_g":
+        d_raw_g_out = torch.randn(
+            1, num_heads, seq_len, head_dim, dtype=torch.float32, device=dev
+        ).transpose(1, 2)
+        assert not d_raw_g_out.is_contiguous()
+    else:
+        d_gate_out = torch.randn(
+            1, num_heads, seq_len, head_dim, dtype=torch.float32, device=dev
+        ).transpose(1, 2)
+        assert not d_gate_out.is_contiguous()
+    d_beta_out = torch.randn(1, seq_len, num_heads, dtype=torch.float32, device=dev)
+
+    rg_ref, g_ref, b_ref = _ref_tail_fwd(raw_g, gate, beta, num_heads, head_dim)
+    drg_ref, dg_ref, db_ref = _ref_tail_bwd(
+        beta,
+        d_raw_g_out,
+        d_gate_out,
+        d_beta_out,
+        torch.bfloat16,
+        torch.bfloat16,
+        num_heads,
+        head_dim,
+    )
+
+    caller_stream = torch.cuda.current_stream(dev)
+    side_stream = torch.cuda.Stream(device=dev)
+
+    # Exercise repeated cross-stream handoff + immediate side-stream reallocation to catch
+    # missing caller-stream record_stream tracking on copied outputs.
+    for _ in range(4):
+        side_stream.wait_stream(caller_stream)
+        rg_opt, g_opt, b_opt = _triton_prepare_kda_tail(
+            raw_g, gate, beta, num_heads=num_heads, head_dim=head_dim, stream=side_stream
+        )
+        caller_stream.wait_stream(side_stream)
+        if copy_target == "raw_g":
+            assert g_opt.data_ptr() == gate.data_ptr()
+            assert rg_opt.is_contiguous()
+            copied_fwd, ref_fwd = rg_opt, rg_ref
+        else:
+            assert rg_opt.data_ptr() == raw_g.data_ptr()
+            assert g_opt.is_contiguous()
+            copied_fwd, ref_fwd = g_opt, g_ref
+
+        # Queue consumer work on caller_stream, drop Python ref, then clobber on side_stream.
+        consumed_fwd = (copied_fwd + 0.0).clone()
+        del rg_opt, g_opt, copied_fwd
+        with torch.cuda.stream(side_stream):
+            clobber = torch.empty_like(ref_fwd)
+            clobber.fill_(-999.0)
+            del clobber
+        torch.cuda.synchronize(dev)
+        assert torch.equal(consumed_fwd, ref_fwd)
+        assert torch.equal(b_opt, b_ref)
+
+        side_stream.wait_stream(caller_stream)
+        drg_opt, dg_opt, db_opt = _triton_prepare_kda_tail_backward(
+            beta,
+            d_raw_g_out,
+            d_gate_out,
+            d_beta_out,
+            raw_g_dtype=torch.bfloat16,
+            gate_dtype=torch.bfloat16,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            stream=side_stream,
+        )
+        caller_stream.wait_stream(side_stream)
+        if copy_target == "raw_g":
+            assert dg_opt.data_ptr() == d_gate_out.data_ptr()
+            assert drg_opt.is_contiguous() and drg_opt.dtype == torch.bfloat16
+            copied_bwd, ref_bwd = drg_opt, drg_ref
+        else:
+            assert drg_opt.data_ptr() == d_raw_g_out.data_ptr()
+            assert dg_opt.is_contiguous() and dg_opt.dtype == torch.bfloat16
+            copied_bwd, ref_bwd = dg_opt, dg_ref
+
+        consumed_bwd = (copied_bwd + 0.0).clone()
+        del drg_opt, dg_opt, copied_bwd
+        with torch.cuda.stream(side_stream):
+            clobber = torch.empty_like(ref_bwd)
+            clobber.fill_(-999.0)
+            del clobber
+        torch.cuda.synchronize(dev)
+        assert torch.equal(consumed_bwd, ref_bwd)
+        assert torch.equal(db_opt, db_ref)

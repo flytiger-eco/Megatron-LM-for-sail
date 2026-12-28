@@ -624,6 +624,7 @@ def _triton_prepare_kda_tail(
         can_view_gate = gate.is_contiguous()
         if can_view_raw_g or can_view_gate:
             out_shape = (1, seq_len, num_heads, head_dim)
+            caller_stream = torch.cuda.current_stream(device) if stream is not None else None
             if can_view_raw_g:
                 raw_g_out = raw_g.view(out_shape)
             else:
@@ -631,8 +632,8 @@ def _triton_prepare_kda_tail(
                     if stream is not None:
                         raw_g.record_stream(stream)
                     raw_g_out = raw_g.contiguous().view(out_shape)
-                    if stream is not None:
-                        raw_g_out.record_stream(stream)
+                if caller_stream is not None:
+                    raw_g_out.record_stream(caller_stream)
             if can_view_gate:
                 gate_out = gate.view(out_shape)
             else:
@@ -640,8 +641,8 @@ def _triton_prepare_kda_tail(
                     if stream is not None:
                         gate.record_stream(stream)
                     gate_out = gate.contiguous().view(out_shape)
-                    if stream is not None:
-                        gate_out.record_stream(stream)
+                if caller_stream is not None:
+                    gate_out.record_stream(caller_stream)
             beta_out = _triton_prepare_kda_beta_only(beta, num_heads=num_heads, stream=stream)
             return raw_g_out, gate_out, beta_out
 
@@ -708,24 +709,29 @@ def _triton_prepare_kda_tail_backward(
         can_view_raw_g = d_raw_g_out.is_contiguous() and d_raw_g_out.dtype == raw_g_dtype
         can_view_gate = d_gate_out.is_contiguous() and d_gate_out.dtype == gate_dtype
         if can_view_raw_g or can_view_gate:
+            caller_stream = torch.cuda.current_stream(device) if stream is not None else None
             if can_view_raw_g:
                 d_raw_g = d_raw_g_out.view(input_shape)
             else:
                 with _launch_context(device, stream):
                     if stream is not None:
                         d_raw_g_out.record_stream(stream)
-                    d_raw_g = d_raw_g_out.to(dtype=raw_g_dtype).contiguous().view(input_shape)
-                    if stream is not None:
-                        d_raw_g.record_stream(stream)
+                    d_raw_g = d_raw_g_out.to(
+                        dtype=raw_g_dtype, memory_format=torch.contiguous_format
+                    ).view(input_shape)
+                if caller_stream is not None:
+                    d_raw_g.record_stream(caller_stream)
             if can_view_gate:
                 d_gate = d_gate_out.view(input_shape)
             else:
                 with _launch_context(device, stream):
                     if stream is not None:
                         d_gate_out.record_stream(stream)
-                    d_gate = d_gate_out.to(dtype=gate_dtype).contiguous().view(input_shape)
-                    if stream is not None:
-                        d_gate.record_stream(stream)
+                    d_gate = d_gate_out.to(
+                        dtype=gate_dtype, memory_format=torch.contiguous_format
+                    ).view(input_shape)
+                if caller_stream is not None:
+                    d_gate.record_stream(caller_stream)
             d_beta = _triton_prepare_kda_beta_only_backward(
                 beta, d_beta_out, num_heads=num_heads, stream=stream
             )
