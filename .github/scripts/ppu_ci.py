@@ -214,21 +214,7 @@ def unit_cases(config: dict) -> dict:
             )
         if not specs:
             raise ValueError(f"{environment} UT recipe is empty")
-        specs.sort(key=lambda row: row["test_case"])
-        # run_ci_test.sh launches the inference pairs on two ranks. Keep the
-        # original recipe IDs stable and let child-bucket handling partition files.
-        launch_buckets = buckets
-        pairs = "tests/unit_tests/inference/isolated/two_rank/**/*.py"
-        inference = "tests/unit_tests/inference/**/*.py"
-        if (
-            inference in selected_buckets
-            and pairs not in buckets
-            and (ROOT / helper.get_base_path(pairs)).is_dir()
-        ):
-            parent = next(spec for spec in specs if spec["test_case"] == inference)
-            specs.append({**parent, "test_case": pairs, "gpus": 2})
-            launch_buckets = [*buckets, pairs]
-        for index, spec in enumerate(specs):
+        for index, spec in enumerate(sorted(specs, key=lambda row: row["test_case"])):
             bucket = spec["test_case"]
             target = helper.get_base_path(bucket)
             test_root = ROOT / (
@@ -252,7 +238,7 @@ def unit_cases(config: dict) -> dict:
                 path.relative_to(ROOT).as_posix() for path in ROOT.glob(bucket) if path.is_file()
             }
             ignored = set()
-            for child in launch_buckets:
+            for child in buckets:
                 if child != bucket and helper.is_child_of_bucket(child, bucket):
                     ignored.update(
                         path.relative_to(ROOT).as_posix()
@@ -381,6 +367,33 @@ def quick_cases(config: dict) -> dict:
     return cases
 
 
+def split_inference_pairs(cases: dict) -> None:
+    """Match the two-rank pairs launch in run_ci_test.sh after recipe selection."""
+    directory = "tests/unit_tests/inference/isolated/two_rank"
+    for case in list(cases.values()):
+        if case["bucket"] != "tests/unit_tests/inference/**/*.py":
+            continue
+        pairs = [path for path in case["files"] if path.startswith(directory + "/")]
+        if not pairs:
+            continue
+        env = case["environment"]
+        index = 1 + max(int(key.split("-")[1]) for key in cases if key.startswith(env + "-"))
+        key = f"{env}-{index:03d}"
+        excluded = case["excluded"]
+        cases[key] = {
+            **case,
+            "id": key,
+            "bucket": directory + "/**/*.py",
+            "cards": 2,
+            "args": [directory, *case["args"][1:]],
+            "files": pairs,
+            "excluded": {k: v for k, v in excluded.items() if k.startswith(directory + "/")},
+        }
+        case["args"].append(f"--ignore={directory}")
+        case["files"] = [path for path in case["files"] if not path.startswith(directory + "/")]
+        case["excluded"] = {k: v for k, v in excluded.items() if not k.startswith(directory + "/")}
+
+
 def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
     output.mkdir(parents=True, exist_ok=True)
     quick = config.get("scope", "full") == "quick"
@@ -402,6 +415,8 @@ def generate(config: dict, output: Path, identity: dict | None = None) -> dict:
             raise ValueError(
                 "unit_bucket must exactly match one upstream DEV bucket; empty runs or expanded scope are not allowed"
             )
+    if not quick:
+        split_inference_pairs(cases)
     if quick and cases:
         full = unit_cases({**config, "suite_family": "nvidia-dev", "repeat": 1, "timeout": 30})
         for case in cases.values():
