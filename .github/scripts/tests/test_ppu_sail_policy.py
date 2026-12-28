@@ -661,6 +661,23 @@ def test_upstream_dev_multimodal_bucket_keeps_its_directory_boundary(
         ]
 
 
+def test_inference_pairs_run_on_two_ranks_without_losing_or_repeating_files():
+    config = {"suite_family": "nvidia-dev", "repeat": 1, "timeout": 30}
+    cases = ci.unit_cases(config)
+    inference = "tests/unit_tests/inference/"
+    pairs = inference + "isolated/two_rank/"
+    by_bucket = {case["bucket"]: case for case in cases.values()}
+    parent = by_bucket[inference + "**/*.py"]
+    child = by_bucket[pairs + "**/*.py"]
+    assert parent["cards"] == 8
+    assert child["cards"] == 2
+    assert child["args"] == [pairs.rstrip("/")]
+    expected = {p.relative_to(ROOT).as_posix() for p in ROOT.glob(inference + "**/*.py")}
+    actual = [f for case in cases.values() for f in case["files"] if f.startswith(inference)]
+    assert sorted(actual) == sorted(expected)
+    assert all(f"--ignore={f}" in parent["args"] for f in child["files"])
+
+
 @pytest.mark.parametrize("cards", [2, 4, 8])
 def test_gtp_world_size_matches_upstream_script(tmp_path, monkeypatch, cards):
     recipe = yaml.safe_load((ROOT / ci.RECIPE_PATH).read_text())
