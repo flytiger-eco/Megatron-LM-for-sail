@@ -78,6 +78,15 @@ if not HAVE_FA3:
     except ImportError as e:
         pass
 
+if not HAVE_FA3:
+    try:
+        from flash_attn_interface import _flash_attn_forward
+        from flash_attn_interface import flash_attn_with_kvcache as flash_attn3_with_kvcache
+
+        HAVE_FA3 = True
+    except ImportError:
+        pass
+
 # The FA4 version is tracked by the `flash-attn-4` distribution metadata,
 # not `flash_attn.__version__` (which reports the 2.x version) or
 # `flash_attn.cute.__version__` (which is 0.0.0), so we cannot use
