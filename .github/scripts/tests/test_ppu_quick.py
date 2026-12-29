@@ -939,6 +939,13 @@ def test_suite_runner_with_fake_hardware(tmp_path, failure):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     cases = {f"dev-pr-{i:02d}": synthetic_case(f"dev-pr-{i:02d}") for i in range(1, 7)}
+    long_compilations = (
+        "tests/unit_tests/fusions/test_fused_mhc_kernels.py",
+        "tests/unit_tests/ssm/gated_delta_net/test_kda.py",
+        "tests/unit_tests/transformer/test_cuda_graphs.py",
+    )
+    for index, path in enumerate(long_compilations, start=2):
+        cases[f"dev-pr-{index:02d}"]["args"] = [path]
     cases["dev-pr-06"]["excluded"] = {
         "tests/unit_tests/test_example.py::test_excluded": "known defect"
     }
@@ -1035,6 +1042,9 @@ def test_suite_runner_with_fake_hardware(tmp_path, failure):
             else 'not experimental and not flaky_in_dev'
         )
         assert marker in args
+        path = args[args.index('ppu_pytest_policy') + 1]
+        dump_seconds = 0 if path in long_compilations else 300
+        assert f'faulthandler_timeout={dump_seconds}' in args
         exclusions = [arg for arg in args if arg.startswith('--ppu-exclude=')]
         if '/ppu-ut-dev-pr-06/' in args[args.index('--log-dir') + 1]:
             assert exclusions == ['--ppu-exclude=tests/unit_tests/test_example.py::test_excluded']

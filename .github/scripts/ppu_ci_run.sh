@@ -128,6 +128,16 @@ args=("${settings[@]:3}")
 if [[ "${args[0]}" == tests/unit_tests/inference/isolated/test_batch_invariant_fp8.py ]]; then
     export CUBLASLT_WORKSPACE_SIZE=0
 fi
+traceback_seconds=300
+case "${args[0]}" in
+    tests/unit_tests/fusions/test_fused_mhc_kernels.py|\
+    tests/unit_tests/ssm/gated_delta_net/test_kda.py|\
+    tests/unit_tests/transformer/test_cuda_graphs.py)
+        # On Python 3.12 these long compilations have crashed mid-dump. Disable
+        # only the timed thread dump, keeping fatal-signal dumps and the job deadline.
+        traceback_seconds=0
+        ;;
+esac
 status=0
 started_at=$(date +%s)
 deadline=$((SECONDS + seconds))
@@ -146,7 +156,7 @@ for ((iteration = 1; iteration <= repeat; iteration++)); do
             python -m torch.distributed.run --standalone --nproc-per-node "$NPROC_PER_NODE" \
             --log-dir "$PPU_RESULTS_DIR/logs/$iteration/$phase" --tee 0:3 --redirects 3 \
             -m coverage run --parallel-mode --source=megatron/core -m pytest -p ppu_pytest_policy \
-            "${args[@]}" -vs --maxfail=0 --tb=short -o faulthandler_timeout=300 \
+            "${args[@]}" -vs --maxfail=0 --tb=short -o "faulthandler_timeout=$traceback_seconds" \
             "${extra[@]}" || status=$?
     done
 done
