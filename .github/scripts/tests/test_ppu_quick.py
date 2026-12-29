@@ -834,9 +834,9 @@ def test_workflow_trust_and_resource_boundaries():
     )
     assert execute["jobs"]["configure"]["if"] == "inputs.allowed"
     ft = yaml.safe_load((ROOT / ".github/workflows/ppu-functional.yml").read_text())
-    for workflow in (ut, ft):
+    for workflow, limit in ((ut, 6), (ft, 3)):
         strategy = workflow["jobs"]["test"]["strategy"]
-        assert strategy["max-parallel"] == 3
+        assert strategy["max-parallel"] == limit
         assert strategy["fail-fast"] is False
         assert workflow["jobs"]["result"]["needs"] == "test"
     assert "inputs.threshold_percent" in ut["jobs"]["result"]["name"]
@@ -982,7 +982,7 @@ def test_suite_runner_with_fake_hardware(tmp_path, failure):
         assert json.loads((results / "status.json").read_text())["complete"] is not failed
         return [json.loads(line) for line in (source / "commands.jsonl").read_text().splitlines()]
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         commands = [cmd for worker in pool.map(run_worker, cases) for cmd in worker]
     verifications = [c for c in commands if c['name'] == 'python3' and 'verify-image' in c['args']]
     assert len(verifications) == len(cases)
