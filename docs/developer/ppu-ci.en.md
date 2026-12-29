@@ -19,9 +19,10 @@ flowchart TD
     C --> D[CPU: asset preflight]
     D --> E[CPU: build and verify runtime bundle]
     E --> B[Stage bundle on NAS; validate on one PPU]
-    B --> U[SAIL Pod: UT]
-    U -->|Pass| F[SAIL Pod: upstream FT driver and comparators]
-    F --> R[Aggregate results and update status]
+    B --> U[UT matrix]
+    B --> F[FT matrix with upstream driver and comparators]
+    U --> R[Aggregate results and update status]
+    F --> R
 ```
 
 - Synchronization keeps the existing candidate-PR flow for main and direct
@@ -38,8 +39,10 @@ flowchart TD
   lightweight observation; `Run functional tests` expands numerical testing to L1.
 - Documentation and orchestration-only PRs skip device tests. Image, dependency,
   execution-script, recipe, golden, and model changes still require testing.
-  The automatic combined path runs UT before FT and shares the runtime bundle;
-  either failure fails the combined result.
+  After the build, combined runs schedule UT and FT in parallel using the same
+  verified runtime bundle. Each matrix runs up to three jobs at a time. A failed
+  job leaves the others running. Both suites must pass for the combined check to pass.
+  Main and dev queue independently, with one hardware workflow at a time per branch.
 - Manual `cicd-ppu.yml` dispatch supports a single UT bucket, FT assets, or FT
   regression. Assets mode does not train; release tags currently run UT only.
   Manual diagnostics use the trusted main/dev branches.
@@ -82,7 +85,9 @@ including resource queueing, startup, and execution. The outer self-hosted job
 allows 7200 minutes (five days), leaving one hour for preparation and finalization.
 The shared action still counts queueing against its overall deadline; these larger
 budgets mitigate queue timeouts without requiring a new action interface.
-Each of the six Quick UT groups receives 60 minutes (360 total). Full UT and FT
+Each of the six Quick UT groups runs in its own Pod with a 60-minute budget.
+Quick timing spans the first worker start to the last finish, including any
+queueing between groups. Full UT and FT
 retain their existing per-case execution budgets. CPU image and cache builds allow
 360 minutes, the GitHub-hosted runner limit. Five days is the self-hosted job limit.
 GitHub job tokens still expire after at most 24 hours, which can cause subsequent

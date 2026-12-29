@@ -18,9 +18,10 @@ flowchart TD
     C --> D[CPU：资产预检查]
     D --> E[CPU：构建与校验 runtime bundle]
     E --> B[Bundle 落 NAS；单卡 PPU 环境验证]
-    B --> U[SAIL Pod：UT]
-    U -->|通过| F[SAIL Pod：上游 FT 驱动与比较器]
-    F --> R[汇总结果并更新状态]
+    B --> U[UT 矩阵]
+    B --> F[FT 矩阵：上游驱动与比较器]
+    U --> R[汇总结果并更新状态]
+    F --> R
 ```
 
 - 同步沿用现有 main 候选 PR / dev 直接发布机制。发布后通过 `sync_request`
@@ -32,7 +33,9 @@ flowchart TD
 - 普通 push、同步和已获授权的无标签 PR：UT quick、FT L0、运行一次、每 case 30 分钟训练预算。
   `Run tests` 选择轻量观察，`Run functional tests` 扩大数值测试到 L1。
 - 文档和纯编排 PR 豁免设备；镜像、依赖、执行脚本、recipe、golden 和模型代码仍需测试。
-  自动 combined 路径先 UT 后 FT，共用 runtime bundle；任一失败则组合失败。
+  自动 combined 路径在构建完成后并行调度 UT 与 FT，共用已校验的 runtime bundle。
+  两个矩阵各最多并发 3 个任务。任一任务失败时，其余任务继续执行，UT 与 FT 都通过后组合检查才通过。
+  main 与 dev 独立排队，同一分支的设备工作流仍按顺序执行。
 - 手动 `cicd-ppu.yml` 支持单 UT bucket、FT assets 或 regression。assets 不训练；
   release tag 当前只执行 UT。手动诊断使用受信任的 main/dev 分支。
 - `ppu-control-tests.yml` 在相关路径的 PR（包括 `pyproject.toml` 和 `uv.lock`）及手动调度时运行独立的 CPU 回归。
@@ -65,7 +68,8 @@ main 使用自己的控制代码，dev 请求交给 `cicd-ppu.yml@dev` 再次校
 PPU Build、UT 和 FT 的 cluster-task 总额度为 7140 分钟（119 小时），
 包含资源排队、启动和执行；外层自托管 job 为 7200 分钟（5 天），为准备和收尾留出 1 小时余量。
 当前共享 action 仍将排队计入总耗时；本仓库通过增加额度缓解排队中断，不依赖新的超时接口。
-Quick UT 六组各 60 分钟，总计 360 分钟；完整 UT 和 FT 保留各用例原有的执行预算。
+Quick UT 六组各用一个独立 Pod，每组预算 60 分钟。汇总计时从首个 Pod 启动到最后一个结束，
+包括中途排队时间。完整 UT 和 FT 保留各用例原有的执行预算。
 CPU 镜像构建及缓存构建 job 放宽到 GitHub 托管 runner 的上限 360 分钟。
 5 天是自托管 job 的平台上限。GitHub 任务令牌最长有效 24 小时，超过此期限可能导致
 GitHub API 校验和结果上传失败；放宽超时不延长凭据有效期，也不保证跨多天任务能完整收尾。

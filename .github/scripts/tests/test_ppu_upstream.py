@@ -292,7 +292,7 @@ def test_full_timing_and_rank_duration_aggregation(tmp_path):
         "identity": IDENTITY,
         "unit": {case["id"]: case},
     }
-    directory = ci.result_directory(manifest, tmp_path, case["id"])
+    directory = ci.result_directory(tmp_path, case["id"])
     write_reports(directory, case, failed=0)
     timing = {"started_at": 100, "prepared_at": 102, "completed_at": 110, "elapsed_seconds": 10}
     (directory / "suite-timing.json").write_text(json.dumps(timing))
@@ -359,7 +359,8 @@ def test_new_two_card_bucket_preserves_quick_and_full_plans(tmp_path, monkeypatc
     rows = json.loads(capsys.readouterr().out.removeprefix("unit_matrix="))["include"]
     if scope == "quick":
         assert len(manifest["unit"]) == len(ci.load_policy()["groups"])
-        assert len(rows) == 1 and rows[0]["cards"] == 8
+        assert [row["id"] for row in rows] == list(manifest["unit"])
+        assert all(row["cards"] == 8 for row in rows)
         assert all(
             bucket not in case["source_buckets"].values() for case in manifest["unit"].values()
         )
@@ -716,7 +717,7 @@ def test_diagnostic_results_never_count_as_full_baseline(tmp_path, capsys, state
     manifest = ci.generate(config, tmp_path / "plan", IDENTITY)
     case_id = next(iter(manifest["unit"]))
     case = manifest["unit"][case_id]
-    directory = ci.result_directory(manifest, tmp_path, case["id"])
+    directory = ci.result_directory(tmp_path, case["id"])
     write_reports(directory, case, failed=0, skipped=state == "all_skipped")
     for path in directory.glob("*-rank-*.json"):
         report = json.loads(path.read_text())
@@ -752,17 +753,18 @@ def test_diagnostic_runner_selects_only_requested_group(tmp_path, monkeypatch, c
     block = next(
         block
         for block in re.findall(r"<<'PY'\n(.*?)\nPY", script, re.S)
-        if "suite" not in block and "print(sum(case['minutes']" in block
+        if "case = manifest['unit'][sys.argv[1]]" in block
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PPU_TARGET_SHA", SHA)
     monkeypatch.setenv("PPU_CONTROL_SHA", CONTROL_SHA)
     monkeypatch.setattr(sys, "argv", ["-", case_id])
-    exec(compile(block, "ppu-suite-settings", "exec"), {})
-    assert capsys.readouterr().out.splitlines() == [
-        str(manifest["unit"][case_id]["minutes"] * 60),
-        case_id,
-    ]
+    case = manifest["unit"][case_id]
+    monkeypatch.setenv("NPROC_PER_NODE", str(case["cards"]))
+    exec(compile(block, "ppu-settings", "exec"), {})
+    settings = capsys.readouterr().out.splitlines()
+    assert settings[:2] == [str(case["minutes"] * 60), str(case["repeat"])]
+    assert settings[3 : 3 + len(case["args"])] == case["args"]
 
 
 @pytest.fixture
