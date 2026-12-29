@@ -367,6 +367,119 @@ def _setup():
     return cfg, layers
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("keys", [2048, 4096, 8192])
+@torch.no_grad()
+def test_weighted_relu_sum(keys, monkeypatch):
+    """Run the actual kernel, including noncontiguous head weights and exact ties."""
+    pytest.importorskip("triton")
+    from megatron.core.ops.attention.csa import indexer_reductions as indexer
+
+    device = "cuda"
+    g = torch.Generator(device=device).manual_seed(410)
+    dots = torch.randn(33, 32, keys, device=device, generator=g)
+    weights = torch.randn(33, 64, device=device, generator=g)[:, ::2]
+    dots[0].zero_()
+    dots[1, 7, 5] = torch.nan
+    dots[2, 13, 5] = -torch.inf
+    dots[:, :, -1] = dots[:, :, 0]
+    calls = []
+    kernel = indexer._weighted_relu_sum
+
+    class Track:
+        def __getitem__(self, grid):
+            calls.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(indexer, "_weighted_relu_sum", Track())
+    ref = (dots.relu() * weights[:, :, None]).sum(1)
+    actual = indexer.weighted_relu_sum(dots, weights)
+    assert len(calls) == 1
+    # Small row counts and different devices can use different reduction trees.
+    torch.testing.assert_close(actual, ref, atol=4e-6, rtol=1e-6, equal_nan=True)
+    assert torch.equal(actual[:, -1], actual[:, 0])
+    assert not actual[0].count_nonzero()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("mode", ["grad", "strided", "key_count", "heads", "bf16", "empty"])
+def test_weighted_relu_sum_fallback(mode, monkeypatch):
+    """A shape/dtype mismatch or active autograd must bypass the kernel."""
+    pytest.importorskip("triton")
+    from megatron.core.ops.attention.csa import indexer_reductions as indexer
+
+    monkeypatch.setattr(indexer, "_weighted_relu_sum", None)
+    n = 512 if mode == "key_count" else 2048
+    h = 16 if mode == "heads" else 32
+    rows = 0 if mode == "empty" else 4
+    dtype = torch.bfloat16 if mode == "bf16" else torch.float32
+    x = torch.randn(rows, h, n, device="cuda", dtype=dtype)
+    if mode == "strided":
+        x = x.transpose(0, 1).contiguous().transpose(0, 1)
+    w = torch.randn(rows, h, device="cuda", dtype=dtype)
+    with torch.set_grad_enabled(mode == "grad"):
+        x.requires_grad_()
+        w.requires_grad_()
+        ref = (x.relu() * w.unsqueeze(-1)).sum(1)
+        out = indexer.weighted_relu_sum(x, w)
+        assert torch.equal(out, ref)
+        if mode == "grad":
+            expected = torch.autograd.grad(ref.sum(), (x, w))
+            actual = torch.autograd.grad(out.sum(), (x, w))
+            for a, b in zip(actual, expected):
+                assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bf16_selection_reduce(monkeypatch):
+    """Default hard selection fuses on GPU. Dense supervision keeps the gradient graph."""
+    pytest.importorskip("triton")
+    from megatron.core.ops.attention.csa import indexer_reductions
+    from megatron.core.transformer.experimental_attention_variant import csa2
+
+    cfg, _ = _setup()
+    cfg.dsa_indexer_n_heads = 32
+    cfg.dsa_indexer_precision = "bf16"
+    layer = CSA2Indexer(
+        cfg,
+        CSA2IndexerSubmodules(Linear, Linear, Norm, Linear),
+        compress_ratio=1,
+        pg_collection=SimpleNamespace(tp=Group(), cp=Group()),
+    )
+    calls = []
+    kernel = indexer_reductions._weighted_relu_sum
+
+    class Track:
+        def __getitem__(self, grid):
+            assert not torch.is_grad_enabled()
+            calls.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(indexer_reductions, "_weighted_relu_sum", Track())
+    # Use a small query tile and the smallest supported key length.
+    for batch, dtype in ((1, torch.bfloat16), (2, torch.bfloat16), (1, torch.float32)):
+        q, k, w = [
+            torch.randn(*shape, dtype=dtype, device="cuda", requires_grad=True)
+            for shape in ((16, batch, 32, 8), (2048, batch, 8), (16, batch, 32))
+        ]
+        monkeypatch.setattr(layer, "_project_inputs", lambda *args, **kwargs: (q, k, w))
+        args = (None, None, None, None)
+        indices, inputs, _ = layer.forward_with_scores(*args, return_loss_inputs=True)
+        assert inputs.q.requires_grad and inputs.k.requires_grad
+        expected, scores, _ = layer.forward_with_scores(*args, return_scores=True)
+        assert torch.equal(indices, expected)
+        scores.masked_fill(~scores.isfinite(), 0).sum().backward()
+        assert all(t.grad is not None for t in (q, k, w))
+    assert len(calls) == 1
+
+    monkeypatch.setattr(csa2, "HAVE_TRITON", False)
+    monkeypatch.setattr(
+        layer, "_project_inputs", lambda *args, **kwargs: (q.bfloat16(), k.bfloat16(), w)
+    )
+    layer.forward_with_scores(*args)
+    assert len(calls) == 1
+
+
 def _muon_attention(monkeypatch, layer_number):
     """Construct real V4.1 attention modules with CPU projection implementations."""
     from megatron.core.transformer.experimental_attention_variant import (

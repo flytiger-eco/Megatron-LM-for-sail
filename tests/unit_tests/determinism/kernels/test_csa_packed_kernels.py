@@ -585,6 +585,25 @@ def test_native_h32_mxfp8_selection_matches_padded_h64_at_64k_cp16(monkeypatch, 
 
 
 @pytest.mark.skipif(not csa2_indexer.HAVE_TRITON, reason="requires Triton")
+@pytest.mark.parametrize("keys", [2048, 4096, 8192])
+@torch.no_grad()
+def test_weighted_relu_sum_replays(keys):
+    """Hard selection must preserve score bits under concurrent GPU work."""
+    from megatron.core.ops.attention.csa.indexer_reductions import weighted_relu_sum
+
+    seeded()
+    dots = torch.randn(128, 32, keys, device="cuda", dtype=torch.float32)
+    weights = torch.randn(128, 32, device="cuda", dtype=torch.float32)
+    assert_replays_bit_exact(
+        weighted_relu_sum,
+        (dots, weights),
+        backward=False,
+        contention=True,
+        what="CSA2 weighted ReLU",
+    )
+
+
+@pytest.mark.skipif(not csa2_indexer.HAVE_TRITON, reason="requires Triton")
 @pytest.mark.parametrize("width", [72, 512])
 def test_cudnn_indexer_loss_slot_map_replays_and_matches_reference(width):
     """The slot map of the opt-in cuDNN sparse indexer loss (MCORE_CSA2_CUDNN_INDEXER_LOSS).

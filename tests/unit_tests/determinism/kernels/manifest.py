@@ -1081,6 +1081,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="csa2_shared_attention",
         sources=(
             "megatron/core/ops/attention/csa/indexer_quantization.py",
+            "megatron/core/ops/attention/csa/indexer_reductions.py",
             "megatron/core/transformer/experimental_attention_variant/csa2.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_candidates.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_indexer.py",
@@ -1097,7 +1098,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="triton",
         notes="CPU owner-gradient and packed-capacity contracts, plus window/sink teacher GPU parity "
-        "and bit-exact replay. Full FlashMLA attention and shared-K atomic gradients remain "
+        "and bit-exact replay. BF16 hard selection uses a fixed FP32 accumulation order per "
+        "output and replays under stream contention for 2K, 4K and 8K keys. "
+        "Full FlashMLA attention and shared-K atomic gradients remain "
         "unqualified for deterministic mode; this draft rejects that mode. test_component_nvtx "
         "covers the opt-in component NVTX ranges on the compressor, indexer and attention paths; "
         "test_csa_packed_kernels checks that THD layouts are bit-identical with the opt-in device "
