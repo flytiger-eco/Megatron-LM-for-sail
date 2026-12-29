@@ -72,6 +72,7 @@ from .csa_utils.csa2_context_parallel import (
     build_csa2_cp_compression_layout,
 )
 from .csa_utils.csa2_indexer import (
+    HAVE_TRITON,
     CSA2IndexerInputs,
     fused_candidate_topk,
     fused_compact_topk,
@@ -914,6 +915,7 @@ class CSA2Indexer(MegatronModule):
         thd_layout: CSA2THDLayout | None = None,
         compressed_layout: CSA2THDCompressionLayout | None = None,
         v900_selection: bool = False,
+        hard_selection: bool = False,
     ) -> torch.Tensor:
         """Native masked scores for supervision and candidate selection."""
         if isinstance(candidates, CSA2CandidateBlocks):
@@ -946,8 +948,20 @@ class CSA2Indexer(MegatronModule):
 
             scores = indexer_scores(q, k, scaled_weights)
         else:
-            scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float()).relu()
-            scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
+            scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float())
+            if (
+                hard_selection
+                and HAVE_TRITON
+                and scores.is_cuda
+                and q.dtype == k.dtype == torch.bfloat16
+                and q.shape[1] == 1
+            ):
+                from megatron.core.ops.attention.csa.indexer_reductions import weighted_relu_sum
+
+                scores = weighted_relu_sum(scores[0], scaled_weights[:, 0]).unsqueeze(0)
+            else:
+                scores = scores.relu()
+                scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
         visible = torch.arange(1, q.shape[0] + 1, device=q.device) // self.compress_ratio
         causal = torch.arange(k.shape[0], device=q.device)[None, :] < visible[:, None]
         scores = scores.masked_fill(~causal, -torch.inf)
@@ -1134,7 +1148,9 @@ class CSA2Indexer(MegatronModule):
             if native_selection and self.precision == "bf16" and not return_scores:
                 # Hard selection does not use the dense score graph. Keep the projections
                 # above connected for the compact indexer loss and shared K gradients.
-                selection_scores = self._score_projected(q, k, weights, **score_kwargs)
+                selection_scores = self._score_projected(
+                    q, k, weights, hard_selection=True, **score_kwargs
+                )
             elif native_selection and self.precision == "mxfp8":
                 selection_scores = self._score_projected(
                     q, k, weights, v900_selection=True, **score_kwargs

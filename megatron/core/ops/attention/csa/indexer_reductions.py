@@ -1,7 +1,64 @@
 """FP32 CSA2 teacher normalization and weighted ReLU reductions on query tiles."""
 
+import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _relu(x):
+    # Preserve NaNs from the GEMM so they remain visible to selection and debugging.
+    return tl.maximum(x, 0.0, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _weighted_relu_sum(dots, weights, output, N: tl.constexpr, BLOCK: tl.constexpr):
+    # One program reduces 32 heads for a row and a tile of consecutive keys.
+    # Use wide offsets: at S=N=8192 the FP32 score tensor occupies 8 GiB.
+    row = tl.program_id(0).to(tl.int64)
+    key = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    # Match the four-way FP32 reduction order of the native PPU implementation.
+    # Changing the tree or contracting mul/add can change ties at the Top-K boundary.
+    a = tl.full((BLOCK,), 0.0, tl.float32)
+    b = tl.full((BLOCK,), 0.0, tl.float32)
+    c = tl.full((BLOCK,), 0.0, tl.float32)
+    d = tl.full((BLOCK,), 0.0, tl.float32)
+    for j in tl.static_range(8):
+        h = row * 32 + j * 4
+        p = dots + h * N + key
+        a += _relu(tl.load(p)) * tl.load(weights + h)
+        b += _relu(tl.load(p + N)) * tl.load(weights + h + 1)
+        c += _relu(tl.load(p + 2 * N)) * tl.load(weights + h + 2)
+        d += _relu(tl.load(p + 3 * N)) * tl.load(weights + h + 3)
+    tl.store(output + row * N + key, ((a + b) + c) + d)
+
+
+def weighted_relu_sum(dots: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Reduce [rows, heads, keys] scores with [rows, heads] weights.
+
+    Fuse only the FP32, no-grad selection step. Leave training gradients and
+    unsupported layouts to PyTorch. No implicit copy of the large dots tensor.
+    """
+    rows, heads, keys = dots.shape
+    if (
+        not dots.is_cuda
+        or weights.device != dots.device
+        or dots.dtype != torch.float32
+        or weights.dtype != torch.float32
+        or weights.shape != (rows, heads)
+        or heads != 32
+        or keys not in (2048, 4096, 8192)
+        or rows == 0
+        or not dots.is_contiguous()
+        or torch.is_grad_enabled()
+    ):
+        return (dots.relu() * weights.unsqueeze(-1)).sum(dim=1)
+    output = dots.new_empty((rows, keys))
+    with torch.cuda.device(dots.device):
+        _weighted_relu_sum[(rows, keys // 256)](
+            dots, weights.contiguous(), output, keys, 256, num_warps=4, enable_fp_fusion=False
+        )
+    return output
 
 
 @triton.jit

@@ -502,6 +502,13 @@ layout and `--moe-megakernel-backend te_mxfp8` for TP=EP=1 dropless experts.
 Megatron owns routing, the shared expert and optimizer state in both cases.
 These runs check training on one device with reduced expert counts.
 
+Native BF16 selection (`--dsa-kernel-backend none --dsa-indexer-precision bf16`)
+automatically fuses ReLU, head weighting and summation in Megatron when Triton
+is available on the GPU. The FP32 QK einsum is unchanged. The kernel handles
+contiguous scores in SBHD mode with batch size 1, 32 heads and 2,048, 4,096
+or 8,192 keys (4K/8K sequences with compression ratio 1 or 2). Other shapes
+and differentiable scores keep the PyTorch reduction.
+
 ## V900 single-node EP8 training
 
 Use eight V900s on one host and a V900 build of Transformer Engine with
