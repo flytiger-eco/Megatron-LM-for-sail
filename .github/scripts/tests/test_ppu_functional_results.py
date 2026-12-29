@@ -385,6 +385,29 @@ def failed_repeat(manifest, case, directory, attempt=1, message="DistNetworkErro
     return path
 
 
+@pytest.mark.parametrize("stale", [False, True])
+def test_failed_metrics_require_matching_evidence_and_declared_names(evidence, stale):
+    manifest, case, directory = evidence
+    path = failed_repeat(manifest, case, directory, message="AssertionError")
+    phase = path / "pytest-regular.json"
+    report = json.loads(phase.read_text())
+    metric = case["metrics"][0]
+    report.update(exitstatus=1, failed_metrics=[metric, "unrelated log data"])
+    next(iter(report["tests"].values()))["call"] = "failed"
+    if stale:
+        report["repeat"] = 2
+    write_json(phase, report)
+    completion(manifest, case, directory)
+    result = results.verify_case(manifest, case, directory)
+    assert not result["success"] and result["classification"] == "hard_failure"
+    if stale:
+        assert "required successful repetitions" in result["errors"][0]
+    else:
+        assert result["errors"] == [
+            f"Upstream regular comparison failed on attempt 1, repeat 1 for {metric}"
+        ]
+
+
 def test_retry_requires_entire_new_successful_attempt(evidence):
     manifest, case, directory = evidence
     failed_repeat(manifest, case, directory)
@@ -550,3 +573,4 @@ def test_plugin_collects_real_upstream_pytest_without_changing_assertions(
     assert report["complete"] and report["exitstatus"] == run.returncode
     assert len(report["tests"]) == 1
     assert next(iter(report["tests"].values()))["call"] == ("failed" if bad_numeric else "passed")
+    assert report.get("failed_metrics", []) == ([metric] if bad_numeric else [])
