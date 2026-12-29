@@ -40,7 +40,7 @@ flowchart TD
 - Documentation and orchestration-only PRs skip device tests. Image, dependency,
   execution-script, recipe, golden, and model changes still require testing.
   After the build, combined runs schedule UT and FT in parallel using the same
-  verified runtime bundle. Each matrix runs up to three jobs at a time. A failed
+  verified runtime bundle. UT runs up to six jobs at a time and FT up to three. A failed
   job leaves the others running. Both suites must pass for the combined check to pass.
   Main and dev queue independently, with one hardware workflow at a time per branch.
 - Manual `cicd-ppu.yml` dispatch supports a single UT bucket, FT assets, or FT
