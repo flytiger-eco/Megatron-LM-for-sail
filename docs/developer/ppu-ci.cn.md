@@ -34,7 +34,7 @@ flowchart TD
   `Run tests` 选择轻量观察，`Run functional tests` 扩大数值测试到 L1。
 - 文档和纯编排 PR 豁免设备；镜像、依赖、执行脚本、recipe、golden 和模型代码仍需测试。
   自动 combined 路径在构建完成后并行调度 UT 与 FT，共用已校验的 runtime bundle。
-  两个矩阵各最多并发 3 个任务。任一任务失败时，其余任务继续执行，UT 与 FT 都通过后组合检查才通过。
+  UT 最多并发 6 个任务，FT 最多并发 3 个任务。任一任务失败时，其余任务继续执行，UT 与 FT 都通过后组合检查才通过。
   main 与 dev 独立排队，同一分支的设备工作流仍按顺序执行。
 - 手动 `cicd-ppu.yml` 支持单 UT bucket、FT assets 或 regression。assets 不训练；
   release tag 当前只执行 UT。手动诊断使用受信任的 main/dev 分支。
