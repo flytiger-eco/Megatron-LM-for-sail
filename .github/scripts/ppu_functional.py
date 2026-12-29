@@ -115,10 +115,6 @@ def enabled(value) -> bool:
 
 def authorization_trigger(authorization: dict) -> str:
     event = authorization.get("event_name")
-    if (event == "workflow_dispatch" and authorization.get("base_ref") in policy.REFS
-            and authorization.get("actor") == "Yhorm26" and not authorization.get("pr_number")
-            and authorization.get("run_attempt") == 1):
-        return "push"
     if event in ("push", "merge_group"):
         return event
     if authorization.get("pr_number") and event in (
