@@ -947,21 +947,19 @@ class CSA2Indexer(MegatronModule):
             from transformer_engine.pytorch.cpp_extensions.v900_gemm import indexer_scores
 
             scores = indexer_scores(q, k, scaled_weights)
-        else:
-            scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float())
-            if (
-                hard_selection
-                and HAVE_TRITON
-                and scores.is_cuda
-                and q.dtype == k.dtype == torch.bfloat16
-                and q.shape[1] == 1
-            ):
-                from megatron.core.ops.attention.csa.indexer_reductions import weighted_relu_sum
+        elif (
+            hard_selection
+            and HAVE_TRITON
+            and q.is_cuda
+            and q.dtype == k.dtype == torch.bfloat16
+            and q.shape[1] == 1
+        ):
+            from megatron.core.ops.attention.csa.indexer_reductions import bf16_selection_scores
 
-                scores = weighted_relu_sum(scores[0], scaled_weights[:, 0]).unsqueeze(0)
-            else:
-                scores = scores.relu()
-                scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
+            scores = bf16_selection_scores(q[:, 0], k[:, 0], scaled_weights[:, 0]).unsqueeze(0)
+        else:
+            scores = torch.einsum("sbhd,tbd->bsht", q.float(), k.float()).relu()
+            scores = (scores * scaled_weights.permute(1, 0, 2).unsqueeze(-1)).sum(dim=2)
         visible = torch.arange(1, q.shape[0] + 1, device=q.device) // self.compress_ratio
         causal = torch.arange(k.shape[0], device=q.device)[None, :] < visible[:, None]
         scores = scores.masked_fill(~causal, -torch.inf)

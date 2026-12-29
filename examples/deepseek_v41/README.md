@@ -503,11 +503,13 @@ Megatron owns routing, the shared expert and optimizer state in both cases.
 These runs check training on one device with reduced expert counts.
 
 Native BF16 selection (`--dsa-kernel-backend none --dsa-indexer-precision bf16`)
-automatically fuses ReLU, head weighting and summation in Megatron when Triton
-is available on the GPU. The FP32 QK einsum is unchanged. The kernel handles
-contiguous scores in SBHD mode with batch size 1, 32 heads and 2,048, 4,096
-or 8,192 keys (4K/8K sequences with compression ratio 1 or 2). Other shapes
-and differentiable scores keep the PyTorch reduction.
+automatically fuses QK, ReLU, head weighting and summation on BF16-capable
+Triton GPUs (compute capability 8.0 or newer). For SBHD batch size 1, 32 heads,
+head dimension 128 and 2,048, 4,096 or 8,192 keys, the kernel reads BF16 Q/K,
+accumulates and reduces in FP32, and writes only the final score per key.
+The dot product accumulation order can change the selected keys near the
+Top-K cutoff. Other head dimensions retain the FP32 QK computation with
+the fused reduction where supported. Differentiable scores stay on PyTorch.
 
 ## V900 single-node EP8 training
 

@@ -1098,8 +1098,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="triton",
         notes="CPU owner-gradient and packed-capacity contracts, plus window/sink teacher GPU parity "
-        "and bit-exact replay. BF16 hard selection uses a fixed FP32 accumulation order per "
-        "output and replays under stream contention for 2K, 4K and 8K keys. "
+        "and bit-exact replay. The BF16 QK kernel and the standalone FP32 weighted ReLU "
+        "reduction replay under stream contention for 2K, 4K and 8K keys. "
         "Full FlashMLA attention and shared-K atomic gradients remain "
         "unqualified for deterministic mode; this draft rejects that mode. test_component_nvtx "
         "covers the opt-in component NVTX ranges on the compressor, indexer and attention paths; "

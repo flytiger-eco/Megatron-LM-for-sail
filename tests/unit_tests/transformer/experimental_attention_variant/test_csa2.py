@@ -431,14 +431,72 @@ def test_weighted_relu_sum_fallback(mode, monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_bf16_selection_reduce(monkeypatch):
+@pytest.mark.parametrize("keys", [2048, 4096, 8192])
+@torch.no_grad()
+def test_bf16_qk_relu_sum(keys, monkeypatch):
+    """Keep FP32 dot outputs and head sums, including for strided BF16 projections."""
+    pytest.importorskip("triton")
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires BF16 dot products")
+    from megatron.core.ops.attention.csa import indexer_reductions as indexer
+
+    g = torch.Generator(device="cuda").manual_seed(410)
+    kw = dict(device="cuda", generator=g, dtype=torch.bfloat16)
+    q = torch.randn(17, 32, 256, **kw)[:, :, ::2]
+    k = torch.randn(keys, 256, **kw)[:, ::2]
+    w = (torch.randn(17, 64, device="cuda", generator=g) / 64)[:, ::2]
+    q[0].zero_()
+    k[-1] = k[0]
+    k[1, 0] = torch.nan
+    calls = []
+    kernel = indexer._bf16_qk_relu_sum
+
+    class Track:
+        def __getitem__(self, grid):
+            calls.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(indexer, "_bf16_qk_relu_sum", Track())
+    ref = indexer.weighted_relu_sum(torch.einsum("shd,td->sht", q.float(), k.float()), w)
+    actual = indexer.bf16_selection_scores(q, k, w)
+    assert calls == [(keys // 256, 17)]
+    torch.testing.assert_close(actual, ref, atol=1e-5, rtol=1e-5, equal_nan=True)
+    assert torch.equal(actual[:, -1], actual[:, 0])
+    assert actual[:, 1].isnan().all()
+    assert not actual[0, 2:].count_nonzero()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_bf16_qk_autograd(monkeypatch):
+    """Autograd must retain the original FP32 score graph even for an eligible shape."""
+    pytest.importorskip("triton")
+    from megatron.core.ops.attention.csa import indexer_reductions as indexer
+
+    monkeypatch.setattr(indexer, "_bf16_qk_relu_sum", None)
+    q = torch.randn(4, 32, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(2048, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.randn(4, 32, device="cuda", requires_grad=True)
+    actual = indexer.bf16_selection_scores(q, k, w)
+    ref = (torch.einsum("shd,td->sht", q.float(), k.float()).relu() * w[..., None]).sum(1)
+    assert torch.equal(actual, ref)
+    expected = torch.autograd.grad(ref.sum(), (q, k, w))
+    for a, b in zip(torch.autograd.grad(actual.sum(), (q, k, w)), expected):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("dim,kernel_name", [(8, "_weighted_relu_sum"), (128, "_bf16_qk_relu_sum")])
+def test_bf16_selection_reduce(dim, kernel_name, monkeypatch):
     """Default hard selection fuses on GPU. Dense supervision keeps the gradient graph."""
     pytest.importorskip("triton")
+    if dim == 128 and torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires BF16 dot products")
     from megatron.core.ops.attention.csa import indexer_reductions
     from megatron.core.transformer.experimental_attention_variant import csa2
 
     cfg, _ = _setup()
     cfg.dsa_indexer_n_heads = 32
+    cfg.dsa_indexer_head_dim = dim
     cfg.dsa_indexer_precision = "bf16"
     layer = CSA2Indexer(
         cfg,
@@ -447,7 +505,7 @@ def test_bf16_selection_reduce(monkeypatch):
         pg_collection=SimpleNamespace(tp=Group(), cp=Group()),
     )
     calls = []
-    kernel = indexer_reductions._weighted_relu_sum
+    kernel = getattr(indexer_reductions, kernel_name)
 
     class Track:
         def __getitem__(self, grid):
@@ -455,13 +513,19 @@ def test_bf16_selection_reduce(monkeypatch):
             calls.append(grid)
             return kernel[grid]
 
-    monkeypatch.setattr(indexer_reductions, "_weighted_relu_sum", Track())
+    monkeypatch.setattr(indexer_reductions, kernel_name, Track())
     # Use a small query tile and the smallest supported key length.
     for batch, dtype in ((1, torch.bfloat16), (2, torch.bfloat16), (1, torch.float32)):
         q, k, w = [
             torch.randn(*shape, dtype=dtype, device="cuda", requires_grad=True)
-            for shape in ((16, batch, 32, 8), (2048, batch, 8), (16, batch, 32))
+            for shape in ((16, batch, 32, dim), (2048, batch, dim), (16, batch, 32))
         ]
+        if dim == 128:
+            # Use exactly representable dot products to test dispatch independently of rounding.
+            with torch.no_grad():
+                q.zero_()[..., 0] = 1
+                k[:16, :, 0] = torch.arange(16, device="cuda")[:, None]
+                w.fill_(1)
         monkeypatch.setattr(layer, "_project_inputs", lambda *args, **kwargs: (q, k, w))
         args = (None, None, None, None)
         indices, inputs, _ = layer.forward_with_scores(*args, return_loss_inputs=True)

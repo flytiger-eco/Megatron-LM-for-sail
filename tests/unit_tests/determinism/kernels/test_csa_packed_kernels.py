@@ -587,6 +587,28 @@ def test_native_h32_mxfp8_selection_matches_padded_h64_at_64k_cp16(monkeypatch, 
 @pytest.mark.skipif(not csa2_indexer.HAVE_TRITON, reason="requires Triton")
 @pytest.mark.parametrize("keys", [2048, 4096, 8192])
 @torch.no_grad()
+def test_bf16_qk_relu_sum_replays(keys):
+    """Score BF16 tiles under contention, with no split-K atomic accumulation."""
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires BF16 dot products")
+    from megatron.core.ops.attention.csa.indexer_reductions import bf16_selection_scores
+
+    seeded()
+    q = torch.randn(128, 32, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(keys, 128, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(128, 32, device="cuda", dtype=torch.float32)
+    assert_replays_bit_exact(
+        bf16_selection_scores,
+        (q, k, weights),
+        backward=False,
+        contention=True,
+        what="CSA2 BF16 QK and weighted ReLU",
+    )
+
+
+@pytest.mark.skipif(not csa2_indexer.HAVE_TRITON, reason="requires Triton")
+@pytest.mark.parametrize("keys", [2048, 4096, 8192])
+@torch.no_grad()
 def test_weighted_relu_sum_replays(keys):
     """Hard selection must preserve score bits under concurrent GPU work."""
     from megatron.core.ops.attention.csa.indexer_reductions import weighted_relu_sum

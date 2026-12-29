@@ -1,4 +1,4 @@
-"""FP32 CSA2 teacher normalization and weighted ReLU reductions on query tiles."""
+"""CSA2 teacher normalization, BF16 selection scores and FP32 head reductions."""
 
 import torch
 import triton
@@ -59,6 +59,77 @@ def weighted_relu_sum(dots: torch.Tensor, weights: torch.Tensor) -> torch.Tensor
             dots, weights.contiguous(), output, keys, 256, num_warps=4, enable_fp_fusion=False
         )
     return output
+
+
+@triton.jit
+def _sum_eight(x):
+    # Unpack the last three binary axes in index order. A tree reduction here
+    # would introduce an additional rounding change at the Top-K boundary.
+    even, odd = tl.split(x)
+    e0, e2 = tl.split(even)
+    o1, o3 = tl.split(odd)
+    x0, x4 = tl.split(e0)
+    x1, x5 = tl.split(o1)
+    x2, x6 = tl.split(e2)
+    x3, x7 = tl.split(o3)
+    return x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7
+
+
+@triton.jit
+def _bf16_qk_relu_sum(Q, K, W, Out, N: tl.constexpr, BLOCK: tl.constexpr):
+    # Each program owns one query and a full tile of keys. Keep all 32 head
+    # scores in FP32 on chip instead of writing an [S, 32, N] tensor to HBM.
+    row = tl.program_id(1)
+    keys = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    heads = row * 32 + tl.arange(0, 32)
+    features = tl.arange(0, 128)
+    q = tl.load(Q + heads[:, None] * 128 + features[None, :])
+    k = tl.load(K + keys[:, None] * 128 + features[None, :])
+    weights = tl.load(W + heads)
+    dots = tl.dot(q, tl.trans(k), out_dtype=tl.float32)
+    weighted = _relu(dots) * weights[:, None]
+    # Split on the low two bits of the head index to match _weighted_relu_sum.
+    groups = tl.reshape(tl.trans(weighted), (BLOCK, 2, 2, 2, 2, 2))
+    even, odd = tl.split(groups)
+    a, c = tl.split(even)
+    b, d = tl.split(odd)
+    result = ((_sum_eight(a) + _sum_eight(b)) + _sum_eight(c)) + _sum_eight(d)
+    tl.store(Out + row * N + keys, result)
+
+
+def bf16_selection_scores(q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Score single-batch BF16 queries [S,H,D] against shared keys [N,D] for hard selection."""
+    rows, heads, dim = q.shape
+    keys = k.shape[0]
+    if (
+        q.is_cuda
+        and q.device == k.device == weights.device
+        and q.dtype == k.dtype == torch.bfloat16
+        and weights.dtype == torch.float32
+        and not torch.is_grad_enabled()
+        and 0 < rows <= 65535
+        and (heads, dim) == (32, 128)
+        and k.shape == (keys, dim)
+        and weights.shape == (rows, heads)
+        and keys in (2048, 4096, 8192)
+        and torch.cuda.get_device_capability(q.device)[0] >= 8
+    ):
+        output = weights.new_empty((rows, keys))
+        with torch.cuda.device(q.device):
+            _bf16_qk_relu_sum[(keys // 256, rows)](
+                q.contiguous(),
+                k.contiguous(),
+                weights.contiguous(),
+                output,
+                keys,
+                256,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+        return output
+
+    dots = torch.einsum("shd,td->sht", q.float(), k.float())
+    return weighted_relu_sum(dots, weights)
 
 
 @triton.jit
