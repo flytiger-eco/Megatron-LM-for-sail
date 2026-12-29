@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Self-contained PPU training image for the SAIL 0.20 release line: the
-# Megatron-LM source tree lives in /opt/megatron-lm. It is installed editable
-# first (matching how upstream runs training) and then overlaid with the
-# published megatron-core wheel; training still starts from the checkout.
+# Megatron-LM source tree lives in /opt/megatron-lm, installed editable and then
+# overlaid with the published megatron-core wheel; training runs from the checkout.
 # Build from the repository root with docker build -f docker/Dockerfile.sdk.2.2.2-ppu .
 # PPU SDK 2.2.2 / PyTorch 2.13.0 / Ubuntu 24.04 / CUDA 13.0 / Python 3.12.
 ARG PPU_IMAGE=pkg.flytiger-eco.com/docker_release/pytorch:2.13.0-ubuntu24.04-cuda13.0-py312-v2.2.2
@@ -151,9 +150,7 @@ RUN python3 -m pip install --no-build-isolation "tilelang==${TILELANG_REF}" 'apa
 
 FROM dependencies AS runtime
 # Upstream Megatron-LM runs training from a source checkout that is installed
-# editable: the megatron-core wheel does not ship megatron.rl, megatron.inference,
-# megatron.post_training, megatron.elastification, megatron/rank_log_setup.py,
-# or megatron/core/datasets/Makefile.
+# editable: the megatron-core wheel ships only megatron.core and megatron.training.
 COPY megatron/ /opt/megatron-lm/megatron/
 COPY pretrain_gpt.py pretrain_hybrid.py pretrain_mamba.py pretrain_vlm.py \
     train_rl.py gpt_builders.py hybrid_builders.py mamba_builders.py model_provider.py \
@@ -168,29 +165,10 @@ python3 -c 'import gpt_builders, hybrid_builders, mamba_builders, model_provider
 python3 -c 'import megatron.rl, megatron.rank_log_setup, pretrain_gpt, train_rl'
 PPU_RUNTIME
 
-# Install the released megatron-core package over the editable checkout. Flytiger
-# publishes this branch as megatron-core 0.20.0+v0.1.0.ppu2.2.1 (tag 0.20.0+v0.1.0
-# is the merge base and megatron/ has not changed since it, so the wheel matches
-# the checkout). Its launcher sdist (sha256
-# bb54b8f63cf35001c8ef9038090aea98f2872714026cf53ea8679b2b8a90702c) resolves to
-# megatron_core-0.20.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl
-# (sha256 4bd552972641f15e067f7129a19ba1d5f8381d8f70085f9ef2b0479f478f6327),
-# whose megatron/core and megatron/training carry the prebuilt helpers_cpp
-# extension. This step needs PIP_INDEX_URL, unlike the offline PPU_RUNTIME checks
-# above.
-#
-# Training still starts from /opt/megatron-lm: modules present in both trees
-# resolve to the checkout, while pip now reports the published distribution and
-# an interpreter outside the checkout imports the wheel. pyproject.toml packages
-# only megatron.core* and megatron.training*, so copy the remaining megatron/
-# entries into site-packages; they are not in the wheel RECORD, so
-# pip uninstall megatron-core leaves them behind. The wheel ships
-# megatron/core/datasets/helpers.cpp but not its Makefile, which
-# compile_helpers() in megatron/training/initialize.py runs with make, and not
-# megatron/core/resharding/nvshmem_copy_service/kernels/chunked_kernel.cu, which
-# the copy service opens relative to __file__. The egg-info left by the editable
-# install is removed so importlib.metadata reports the wheel from
-# /opt/megatron-lm too.
+# Also register the published megatron-core distribution (needs PIP_INDEX_URL).
+# Training still resolves to /opt/megatron-lm; the wheel replaces the editable
+# registration, so copy the entries pyproject.toml does not package, plus the
+# datasets Makefile and nvshmem kernels that the wheel omits.
 ARG MCORE_REF="0.20.0+v0.1.0.ppu2.2.1"
 RUN site=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))') \
     && export MCORE_SITE="$site" MCORE_REF="${MCORE_REF}" \
