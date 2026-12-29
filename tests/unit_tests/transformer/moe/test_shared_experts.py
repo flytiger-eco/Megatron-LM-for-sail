@@ -589,13 +589,13 @@ class TestSharedExperts:
         # Forward pass.
         output_overlap, _ = moe_layer_overlap(hidden_states)
         output_no_overlap, _ = moe_layer_no_overlap(hidden_states_no_overlap)
-        torch.testing.assert_close(output_overlap, output_no_overlap)
 
-        # Backward pass.
+        # Finish both collective backward passes before a rank-local assertion
+        # can send one rank into teardown while its peers still need it.
         output_overlap.mean().backward()
         output_no_overlap.mean().backward()
 
-        # Check gradients.
+        torch.testing.assert_close(output_overlap, output_no_overlap)
         for p_overlap, p_no_overlap in zip(
             moe_layer_overlap.parameters(), moe_layer_no_overlap.parameters()
         ):
