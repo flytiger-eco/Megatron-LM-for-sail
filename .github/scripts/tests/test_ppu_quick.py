@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -181,7 +182,7 @@ def test_non_main_routes_reject_config_and_authorization(branch, event_name):
         auth.authorize(event, {}, ctx, lambda path: pytest.fail("Untrusted route reached the API"))
 
 
-def test_quick_selection_and_single_job(tmp_path, monkeypatch):
+def test_quick_selection_and_independent_jobs(tmp_path, monkeypatch):
     output = {}
     monkeypatch.setattr(ci, "emit", lambda key, value: output.update({key: value}))
     manifest = ci.generate({"scope": "quick", "unit_test": True}, tmp_path, IDENTITY)
@@ -193,8 +194,8 @@ def test_quick_selection_and_single_job(tmp_path, monkeypatch):
     assert len({path for c in cases for path in c["files"]}) == 22
     assert all(c["cards"] == 8 and c["repeat"] == 1 and c["environment"] == "dev" for c in cases)
     rows = json.loads(output["unit_matrix"])["include"]
-    assert len(rows) == 1 and rows[0]["id"] == "quick"
-    assert rows[0]["action_minutes"] == 7140 and rows[0]["job_minutes"] == 7200
+    assert [row["id"] for row in rows] == list(manifest["unit"])
+    assert all(row["action_minutes"] == 7140 and row["job_minutes"] == 7200 for row in rows)
     assert set(cases[-1]["excluded"]) == {EXCLUDED_UT}
     assert all(not case["excluded"] for case in cases[:-1])
     for case in cases:
@@ -448,8 +449,8 @@ def write_reports(directory, case, failed=1, skipped=False, total=5):
     (directory / "status.json").write_text(json.dumps({"complete": True, "exit_code": 0}))
     timing = {"started_at": 100, "completed_at": 110, "elapsed_seconds": 10}
     (directory / "timing.json").write_text(json.dumps(timing))
-    (directory.parent / "build-timing.json").write_text(json.dumps(timing))
-    (directory.parent / "suite-timing.json").write_text(json.dumps({**timing, "prepared_at": 102}))
+    (directory / "build-timing.json").write_text(json.dumps(timing))
+    (directory / "suite-timing.json").write_text(json.dumps({**timing, "prepared_at": 102}))
 
 
 @pytest.mark.parametrize("scope,threshold", [("quick", 100), ("full", 90), ("diagnostic", 90)])
@@ -459,7 +460,7 @@ def test_gate_counts_unique_tests_and_any_rank_failure(
 ):
     case = synthetic_case()
     manifest = {"config": {"scope": scope}, "identity": IDENTITY, "unit": {case["id"]: case}}
-    write_reports(ci.result_directory(manifest, tmp_path, case["id"]), case, failed, total=10)
+    write_reports(ci.result_directory(tmp_path, case["id"]), case, failed, total=10)
     result = ci.summarize(manifest, tmp_path)
     success = failed == 0 if scope == "quick" else failed <= 1
     assert result["success"] is success
@@ -490,7 +491,7 @@ def test_scope_gate_across_groups(tmp_path, scope, success):
     manifest = {"config": {"scope": scope}, "identity": IDENTITY, "unit": cases}
     for index, case in enumerate(cases.values()):
         write_reports(
-            ci.result_directory(manifest, tmp_path, case["id"]), case, failed=1 if index == 0 else 0
+            ci.result_directory(tmp_path, case["id"]), case, failed=1 if index == 0 else 0
         )
     result = ci.summarize(manifest, tmp_path)
     assert result["success"] is success and result["pass_rate"] == 0.9
@@ -501,7 +502,7 @@ def test_scope_gate_across_groups(tmp_path, scope, success):
 def test_existing_partial_skips_are_not_counted_as_passes(tmp_path, scope):
     case = synthetic_case()
     manifest = {"config": {"scope": scope}, "identity": IDENTITY, "unit": {case["id"]: case}}
-    directory = ci.result_directory(manifest, tmp_path, case["id"])
+    directory = ci.result_directory(tmp_path, case["id"])
     write_reports(directory, case, failed=0)
     for path in directory.glob("prod-*-rank-*.json"):
         report = json.loads(path.read_text())
@@ -522,7 +523,7 @@ def test_exclusion_report_integrity(tmp_path, capsys, mutation):
     elif mutation == "all_excluded":
         case["excluded"] = dict.fromkeys(nodes, "nothing left to run")
     manifest = {"config": {"scope": "quick"}, "identity": IDENTITY, "unit": {case["id"]: case}}
-    directory = ci.result_directory(manifest, tmp_path, case["id"])
+    directory = ci.result_directory(tmp_path, case["id"])
     write_reports(directory, case, failed=0)
     if mutation == "missing":
         for path in directory.glob("*-rank-*.json"):
@@ -549,7 +550,7 @@ def test_exclusion_report_integrity(tmp_path, capsys, mutation):
 def test_incomplete_rank_failure_is_diagnostic_only(tmp_path, capsys, damage):
     case = synthetic_case()
     manifest = {"config": {"scope": "quick"}, "identity": IDENTITY, "unit": {case["id"]: case}}
-    directory = ci.result_directory(manifest, tmp_path, case["id"])
+    directory = ci.result_directory(tmp_path, case["id"])
     write_reports(directory, case, failed=1)
     path = directory / "prod-1-rank-7.json"
     report = json.loads(path.read_text())
@@ -571,15 +572,32 @@ def test_incomplete_rank_failure_is_diagnostic_only(tmp_path, capsys, damage):
     assert "failed with incomplete evidence" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "filename", ["build-timing.json", "suite-timing.json", "dev-pr-01/timing.json"]
-)
+def test_quick_timing_counts_overlapping_workers_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("PPU_ARTIFACT_PREFIX", "sync-dev-")
+    cases = {name: synthetic_case(name) for name in ("dev-pr-01", "dev-pr-02")}
+    manifest = {"config": {"scope": "quick"}, "identity": IDENTITY, "unit": cases}
+    for name, case in cases.items():
+        write_reports(tmp_path / f"sync-dev-ppu-ut-{name}", case, failed=0)
+    second = tmp_path / "sync-dev-ppu-ut-dev-pr-02"
+    (second / "suite-timing.json").write_text(
+        json.dumps({"started_at": 104, "prepared_at": 106, "completed_at": 114, "elapsed_seconds": 10})
+    )
+    result = ci.summarize(manifest, tmp_path)
+    assert result["success"] and result["total"] == 10
+    assert result["timings"]["suite"]["elapsed_seconds"] == 14
+    (second / "build-timing.json").write_text(
+        json.dumps({"started_at": 101, "completed_at": 111, "elapsed_seconds": 10})
+    )
+    assert not ci.summarize(manifest, tmp_path)["success"]
+
+
+@pytest.mark.parametrize("filename", ["build-timing.json", "suite-timing.json", "timing.json"])
 @pytest.mark.parametrize("mutation", ["missing", "nan", "inconsistent", "prepared"])
 def test_timing_integrity(tmp_path, filename, mutation):
     case = synthetic_case()
     manifest = {"config": {"scope": "quick"}, "identity": IDENTITY, "unit": {case["id"]: case}}
-    write_reports(ci.result_directory(manifest, tmp_path, case["id"]), case, failed=0)
-    path = tmp_path / "ppu-ut-quick" / filename
+    write_reports(ci.result_directory(tmp_path, case["id"]), case, failed=0)
+    path = ci.result_directory(tmp_path, case["id"]) / filename
     if mutation == "missing":
         path.rename(path.with_suffix(".missing"))
     else:
@@ -625,7 +643,7 @@ def test_timing_integrity(tmp_path, filename, mutation):
 def test_integrity_errors_cannot_be_hidden_by_pass_rate(tmp_path, mutation, scope):
     case = synthetic_case()
     manifest = {"config": {"scope": scope}, "identity": IDENTITY, "unit": {case["id"]: case}}
-    directory = ci.result_directory(manifest, tmp_path, case["id"])
+    directory = ci.result_directory(tmp_path, case["id"])
     write_reports(directory, case, failed=0, skipped=mutation == "skipped")
     path = directory / "prod-1-rank-7.json"
     report = json.loads(path.read_text())
@@ -680,7 +698,7 @@ def test_full_matrix_report_parity(tmp_path):
     cases = ci.unit_cases({"repeat": 1, "timeout": 30})
     manifest = {"config": {"scope": "full"}, "identity": IDENTITY, "unit": cases}
     for case in cases.values():
-        write_reports(ci.result_directory(manifest, tmp_path, case["id"]), case)
+        write_reports(ci.result_directory(tmp_path, case["id"]), case)
     result = ci.summarize(manifest, tmp_path)
     assert not result["success"] and not result["errors"]
     assert result["threshold_percent"] == 90
@@ -693,7 +711,7 @@ def test_full_matrix_report_parity(tmp_path):
 def test_matrix_failure_blocks_success(tmp_path, monkeypatch, scope):
     case = synthetic_case()
     manifest = {"config": {"scope": scope}, "identity": IDENTITY, "unit": {case["id"]: case}}
-    write_reports(ci.result_directory(manifest, tmp_path, case["id"]), case, failed=0)
+    write_reports(ci.result_directory(tmp_path, case["id"]), case, failed=0)
     monkeypatch.setenv("PPU_MATRIX_RESULT", "failure")
     assert not ci.summarize(manifest, tmp_path)["success"]
 
@@ -815,7 +833,12 @@ def test_workflow_trust_and_resource_boundaries():
         build["jobs"]["control-environment"]["steps"][0]["with"]["ref"]
     )
     assert execute["jobs"]["configure"]["if"] == "inputs.allowed"
-    assert ut["jobs"]["test"]["strategy"]["max-parallel"] == 1
+    ft = yaml.safe_load((ROOT / ".github/workflows/ppu-functional.yml").read_text())
+    for workflow in (ut, ft):
+        strategy = workflow["jobs"]["test"]["strategy"]
+        assert strategy["max-parallel"] == 3
+        assert strategy["fail-fast"] is False
+        assert workflow["jobs"]["result"]["needs"] == "test"
     assert "inputs.threshold_percent" in ut["jobs"]["result"]["name"]
     for field in ("scope", "threshold_percent"):
         assert execute["jobs"]["configure"]["outputs"][field] == (
@@ -889,25 +912,16 @@ elif name in ('python', 'python3'):
 
 @pytest.mark.parametrize("failure", ["none", "timeout", "budget"])
 def test_suite_runner_with_fake_hardware(tmp_path, failure):
-    source, artifacts, results, bin_dir = [
-        tmp_path / name for name in ("source", "artifacts", "ppu-ut-quick", "bin")
-    ]
-    for path in (source, artifacts, results, bin_dir):
-        path.mkdir()
-    (artifacts / "data").mkdir()
-    (artifacts / "data/.ready").touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
     cases = {f"dev-pr-{i:02d}": synthetic_case(f"dev-pr-{i:02d}") for i in range(1, 7)}
     cases["dev-pr-06"]["excluded"] = {
         "tests/unit_tests/test_example.py::test_excluded": "known defect"
     }
-    (artifacts / "build-timing.json").write_text(
-        json.dumps({"started_at": 1, "completed_at": 2, "elapsed_seconds": 1})
-    )
     if failure == "budget":
         for case in cases.values():
             case["minutes"] = 0
     manifest = {"config": {"scope": "quick"}, "identity": IDENTITY, "unit": cases}
-    (artifacts / "manifest.json").write_text(json.dumps(manifest))
     for name in (
         "python",
         "python3",
@@ -925,11 +939,7 @@ def test_suite_runner_with_fake_hardware(tmp_path, failure):
     env = {
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "TEST_ROOT": str(tmp_path),
         "TEST_FAILURE": failure,
-        "PPU_RESULTS_DIR": str(results),
-        "PPU_SOURCE_ROOT": str(source),
-        "PPU_ARTIFACT_DIR": str(artifacts),
         "PPU_RUNTIME_ARCHIVE": str(tmp_path / "environment.tar.gz"),
         "PPU_CONTROL_DIR": str(SCRIPTS),
         "PPU_TARGET_SHA": SHA,
@@ -944,11 +954,38 @@ def test_suite_runner_with_fake_hardware(tmp_path, failure):
     runner.write_text(
         (SCRIPTS / "ppu_ci_run.sh").read_text().replace("/usr/local/pccl/envsetup.sh", "/dev/null")
     )
-    run = subprocess.run(["bash", str(runner), "quick"], env=env, capture_output=True, text=True)
-    assert run.returncode == (0 if failure == "none" else 1), run.stdout + run.stderr
-    commands = [json.loads(line) for line in (tmp_path / "commands.jsonl").read_text().splitlines()]
+
+    def run_worker(case_id):
+        source = tmp_path / case_id
+        source.mkdir()
+        artifacts = source / "artifacts"
+        (artifacts / "data").mkdir(parents=True)
+        (artifacts / "data/.ready").touch()
+        (artifacts / "manifest.json").write_text(json.dumps(manifest))
+        (artifacts / "build-timing.json").write_text(
+            json.dumps({"started_at": 1, "completed_at": 2, "elapsed_seconds": 1})
+        )
+        results = tmp_path / f"ppu-ut-{case_id}"
+        results.mkdir()
+        worker = {
+            **env,
+            "TEST_ROOT": str(source),
+            "PPU_RESULTS_DIR": str(results),
+            "PPU_SOURCE_ROOT": str(source),
+            "PPU_ARTIFACT_DIR": str(artifacts),
+        }
+        run = subprocess.run(
+            ["bash", str(runner), case_id], env=worker, capture_output=True, text=True, timeout=60
+        )
+        failed = failure == "budget" or (failure == "timeout" and case_id == "dev-pr-01")
+        assert run.returncode == int(failed), run.stdout + run.stderr
+        assert json.loads((results / "status.json").read_text())["complete"] is not failed
+        return [json.loads(line) for line in (source / "commands.jsonl").read_text().splitlines()]
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        commands = [cmd for worker in pool.map(run_worker, cases) for cmd in worker]
     verifications = [c for c in commands if c['name'] == 'python3' and 'verify-image' in c['args']]
-    assert len(verifications) == 1
+    assert len(verifications) == len(cases)
     for flag, variable in (
         ('--digest', 'PPU_ENVIRONMENT_DIGEST'),
         ('--image-digest', 'PPU_IMAGE_DIGEST'),
@@ -975,7 +1012,7 @@ def test_suite_runner_with_fake_hardware(tmp_path, failure):
         )
         assert marker in args
         exclusions = [arg for arg in args if arg.startswith('--ppu-exclude=')]
-        if '/dev-pr-06/' in args[args.index('--log-dir') + 1]:
+        if '/ppu-ut-dev-pr-06/' in args[args.index('--log-dir') + 1]:
             assert exclusions == ['--ppu-exclude=tests/unit_tests/test_example.py::test_excluded']
         else:
             assert exclusions == []
@@ -983,16 +1020,12 @@ def test_suite_runner_with_fake_hardware(tmp_path, failure):
         assert args[args.index('--log-dir') + 1].endswith(
             '/experimental' if experimental else '/prod'
         )
-    for case_id in cases:
-        status = json.loads((results / case_id / 'status.json').read_text())
-        assert status['complete'] is (
-            failure == 'none' or failure == 'timeout' and case_id != 'dev-pr-01'
-        )
     timeouts = [c for c in commands if c['name'] == 'timeout']
     assert all(0 < int(c['args'][2]) <= 60 for c in timeouts)
     result = ci.summarize(manifest, tmp_path)
     assert result["success"] is (failure == "none")
     assert len(result["groups"]) == 6
     if failure == "none":
+        results = tmp_path / "summary"
         ci.write_summary(result, results)
         assert json.loads((results / "summary.json").read_text())["total"] == 6

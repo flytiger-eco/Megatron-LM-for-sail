@@ -498,11 +498,11 @@ jobs:
       threshold_percent: ${{ needs.configure.outputs.threshold_percent }}
       scope: ${{ needs.configure.outputs.scope }}
   functional-tests:
-    needs: [configure, functional-assets, build, unit-tests]
+    needs: [configure, functional-assets, build]
     if: >-
       always() && !cancelled() && needs.configure.result == 'success' &&
       needs.functional-assets.result == 'success' && needs.build.result == 'success' &&
-      ((needs.configure.outputs.test_kind == 'combined' && needs.unit-tests.result == 'success') ||
+      (needs.configure.outputs.test_kind == 'combined' ||
        (needs.configure.outputs.test_kind == 'functional' && needs.configure.outputs.functional_mode == 'regression'))
     permissions:
       contents: read
