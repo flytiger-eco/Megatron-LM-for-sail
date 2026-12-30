@@ -10,6 +10,7 @@ from torch import Tensor
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.inference.utils import lm_head_can_emit
 from megatron.core.models.backends import backend_slot, get_backend_from_config
+from megatron.core.module_nvtx import module_function
 from megatron.core.ops.loss.backends import select_cross_entropy
 from megatron.core.pipeline_parallel.utils import (
     is_pp_first_stage,
@@ -174,6 +175,7 @@ class LanguageModule(MegatronModule):
         return False
 
     # pylint: disable=line-too-long
+    @module_function("decoder.cross_entropy")
     def compute_language_model_loss(
         self, labels: Tensor, logits: Tensor, return_argmax: bool = False
     ) -> Union[Tensor, Tuple[Tensor, Optional[Tensor]]]:
