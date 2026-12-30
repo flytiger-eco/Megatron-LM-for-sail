@@ -108,6 +108,8 @@ K = "tests/unit_tests/determinism/kernels/"
 C = "tests/unit_tests/determinism/correctness/"
 R = "tests/unit_tests/context_parallel/runtime/"
 
+DSV4_ZIGZAG = "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_zigzag_cp.py"
+
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="mtp_packed_cp1_roll",
@@ -128,7 +130,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_indexer_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
         ),
-        tests=(K + "test_dsv4_dev_replay.py",),
+        tests=(K + "test_dsv4_dev_replay.py", DSV4_ZIGZAG),
         kind="triton",
         notes="Real CuTe compaction forward/unique-store backward, Triton/compiled integer "
         "routing metadata, and the cuDNN ``sparse_attn_score_recompute_wrapper`` indexer-loss "
@@ -338,7 +340,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/fused_bias_geglu.py",
             "megatron/core/fusions/fused_bias_swiglu.py",
         ),
-        tests=(K + "test_fused_activations.py",),
+        tests=(
+            K + "test_fused_activations.py",
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
+        ),
         kind="torch.compile",
         notes="Replays the FP32 main_grad reduction and write under side-stream contention. "
         "Dropout replays restore the CUDA RNG state.",
@@ -405,6 +410,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_te_batched_linear.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            DSV4_ZIGZAG,
         ),
         kind="external-lib",
         notes="TE batched GEMM with a 2D optimizer owner; standalone BF16/MXFP8 and fused "
@@ -566,6 +572,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/fused_bias_grad.py",
         ),
         tests=(
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
             K + "test_tensor_parallel_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
         ),
@@ -723,12 +730,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/moe/megakernel/mok/package.py",
             "megatron/core/transformer/moe/megakernel/mok/runtime.py",
             "megatron/core/transformer/moe/megakernel/mok/weights.py",
+            "megatron/core/transformer/moe/megakernel/mok/virtual_layout.py",
+            "megatron/core/transformer/moe/mok_virtual_experts.py",
         ),
         tests=(K + "test_moe_kernels.py",),
         kind="dispatch",
         notes="Real BF16/MXFP8 routed-only SiTU with dP/main-grad replay, native shared/latent "
         "TP/SP, and legacy BF16 fused shared with output gate off/on; requires supported MOK/TE "
-        "on SM100/SM103 with EP4.",
+        "on SM100/SM103 with EP4. BF16 MoonEP replica replay uses a separate CUDA "
+        "symmetric-memory process group for both standalone and CuTe MoK.",
     ),
     KernelEntry(
         name="te_fused_moe_op",
@@ -1097,9 +1107,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="ddp_grad_buffer_reductions",
         sources=(
             "megatron/core/distributed/param_and_grad_buffer.py",
+            "megatron/core/distributed/dense_owner_grad.py",
             "megatron/core/distributed/param_gather.py",
         ),
         tests=(
+            "tests/unit_tests/distributed/test_dense_owner_reduce_coalescing.py",
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
@@ -1593,6 +1605,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
             K + "test_csa_packed_kernels.py",
+            DSV4_ZIGZAG,
         ),
         kind="dispatch",
         notes="Packed CP2 strict BF16 full-width attention/indexer replay for ratios 0/4/128; "
@@ -1607,10 +1620,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa_indexer_loss_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_sparse_attention.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_layout.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/packed_zigzag.py",
         ),
         tests=(
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
+            DSV4_ZIGZAG,
         ),
         kind="triton",
         notes="Tensor-based packed layout, index sanitation and compiled KL. "

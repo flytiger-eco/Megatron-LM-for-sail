@@ -1465,7 +1465,7 @@ class TransformerConfig(ModelParallelConfig):
     TransformerEngine's transformer_engine.pytorch.ep API."""
 
     moe_virtual_expert_load_balance: bool = False
-    """Balance MoE routes by materializing virtual experts over HybridEP."""
+    """Balance physical expert placement using HybridEP or the MoK megakernel."""
 
     moe_permute_fusion_into_hybridep: bool = False
     """Fuse token rearrangement ops during token dispatching for HybridEP."""
@@ -1690,7 +1690,11 @@ class TransformerConfig(ModelParallelConfig):
     carried by dataclasses.replace(), so the filled-in zigzag default stays implicit."""
 
     attention_cp_layout: CPLayout = "zigzag"
-    """CP layout for softmax-attention layers."""
+    """CP layout for softmax-attention layers.
+
+    DSv4 zigzag CP requires static, per-document THD partitioning, window or
+    ratio-128 layers, eager execution and no delayed weight gradients.
+    """
 
     ##################
     # Cuda Graphs
@@ -3249,12 +3253,25 @@ class TransformerConfig(ModelParallelConfig):
                         "cp_partition_mode='contiguous' is incompatible with "
                         "experimental_attention_variant='gdn2', which supports only headwise CP."
                     )
-            elif self.cp_partition_mode == "zigzag":
-                if self.experimental_attention_variant == "dsv4_hybrid":
-                    raise ValueError(
-                        "DSv4 Hybrid with context parallelism requires "
-                        "cp_partition_mode='contiguous'."
-                    )
+
+        # DSv4 normalizes the legacy partition mode and checks for a uniform
+        # attention/linear layout before reaching this point.
+        dsv4_zigzag = (
+            has_context_parallelism
+            and self.experimental_attention_variant == "dsv4_hybrid"
+            and self.attention_cp_layout == "zigzag"
+        )
+        if dsv4_zigzag:
+            if self.dynamic_context_parallel:
+                raise ValueError("DSv4 zigzag CP does not support dynamic_context_parallel.")
+            if 4 in (self.csa_compress_ratios or []):
+                raise ValueError(
+                    "DSv4 zigzag CP does not support compress ratio 4 (CSA indexer layers)."
+                )
+            if self.dsa_cp_balance_indexer:
+                raise ValueError("DSv4 zigzag CP does not support dsa_cp_balance_indexer.")
+            if self.delay_wgrad_compute:
+                raise ValueError("DSv4 zigzag CP does not support delay_wgrad_compute.")
 
         if self.dsa_cp_balance_indexer and self.experimental_attention_variant != "dsv4_hybrid":
             # The flag is consumed only by the CSA indexer; on any other model the
@@ -3558,10 +3575,6 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.tensor_model_parallel_size == 1
             ), "DSv4 Hybrid Attention only supports TP size 1."
-            if self.context_parallel_size > 1 and self.attention_cp_layout != "contiguous":
-                raise ValueError(
-                    "DSv4 context parallelism requires attention_cp_layout='contiguous'."
-                )
             if self.dynamic_context_parallel and not self.dsa_cp_balance_indexer:
                 # NOTE(nightly-sync 26_10_2026): main rejects DSv4 + dynamic CP outright
                 # ("not supported yet"), but dev has since implemented it for the balanced
@@ -4288,8 +4301,7 @@ class TransformerConfig(ModelParallelConfig):
             ), "moe_shortcut_parallel requires MoE to be enabled (num_moe_experts > 0)"
 
         if self.moe_virtual_expert_load_balance:
-            if self.moe_megakernel_backend in ("mok", "cutemok"):
-                raise ValueError("MOK does not support MoonEP (moe_virtual_expert_load_balance)")
+            mok = self.moe_megakernel_backend in ("mok", "cutemok")
             MAX_VIRTUAL_EXPERT_EP_SIZE = 64
 
             def require(condition: bool, message: str) -> None:
@@ -4297,21 +4309,15 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(f"Virtual-expert load balancing requires {message}.")
 
             required_values = {
-                "moe_token_dispatcher_type": "flex",
-                "moe_flex_dispatcher_backend": "hybridep",
-                "moe_hybridep_routing_map_mode": "indices",
                 "bf16": True,
                 "params_dtype": torch.bfloat16,
                 "fp4": None,
                 "add_bias_linear": False,
                 "moe_grouped_gemm": True,
-                "moe_single_grouped_weight": False,
                 "moe_expert_rank_capacity_factor": None,
                 "moe_paged_stash": False,
-                "moe_use_grouped_tensor": True,
                 "gradient_accumulation_fusion": True,
                 "moe_router_dtype": "fp32",
-                "moe_router_enable_expert_bias": False,
                 "expert_tensor_parallel_size": 1,
                 "delay_wgrad_compute": False,
                 "overlap_dispatch_backward_with_experts_wgrad": False,
@@ -4322,6 +4328,23 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_token_dropping": False,
                 "moe_apply_probs_on_input": False,
             }
+            if mok:
+                # The planner runs after the logical router. MoK owns dispatch,
+                # materializes no TE expert slots, and consumes logical router bias normally.
+                if self.moe_megakernel_backend == "cutemok":
+                    # The CuTe replica descriptors below use BF16 views in both directions.
+                    required_values["fp8"] = None
+            else:
+                required_values.update(
+                    {
+                        "moe_token_dispatcher_type": "flex",
+                        "moe_flex_dispatcher_backend": "hybridep",
+                        "moe_hybridep_routing_map_mode": "indices",
+                        "moe_single_grouped_weight": False,
+                        "moe_use_grouped_tensor": True,
+                        "moe_router_enable_expert_bias": False,
+                    }
+                )
             for name, value in required_values.items():
                 require(getattr(self, name) == value, f"{name}={value!r}")
             require(
@@ -4345,15 +4368,17 @@ class TransformerConfig(ModelParallelConfig):
                 "sinkhorn" not in ((routing,) if isinstance(routing, str) else routing),
                 "no sinkhorn routing",
             )
-            require(
-                (self.gated_linear_unit and self.activation_func in (F.silu, quick_gelu))
-                or (
-                    not self.gated_linear_unit
-                    and self.activation_func == squared_relu
-                    and self.use_fused_weighted_squared_relu
-                ),
-                "fused SwiGLU, quick-GeGLU, or weighted squared-ReLU activation",
-            )
+            if not mok:
+                # MoK validates its own fused activations below, with or without replicas.
+                require(
+                    (self.gated_linear_unit and self.activation_func in (F.silu, quick_gelu))
+                    or (
+                        not self.gated_linear_unit
+                        and self.activation_func == squared_relu
+                        and self.use_fused_weighted_squared_relu
+                    ),
+                    "fused SwiGLU, quick-GeGLU, or weighted squared-ReLU activation",
+                )
             require(
                 (self.moe_latent_size or self.hidden_size) % 128 == 0,
                 "moe_latent_size (or hidden_size) divisible by 128",
@@ -4479,8 +4504,19 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("MOK does not support moe_apply_probs_on_input")
             if self.glu_linear_offset != 0.0:
                 raise ValueError("MOK requires glu_linear_offset=0.0")
-            if self.activation_func_tanh_clamp_scale is not None:
-                raise ValueError("MOK does not support activation_func_tanh_clamp_scale")
+            # Gated silu with both tanh clamp scales is SiTU-GLU, the function situlu computes;
+            # MOK runs it with situ_beta=(scale, scale_linear). MOK always clamps the up half.
+            if self.activation_func_tanh_clamp_scale is not None and (
+                not self.gated_linear_unit
+                or self.activation_func is not F.silu
+                or self.activation_func_tanh_clamp_scale_linear is None
+                or self.activation_func_clamp_value is not None
+            ):
+                raise ValueError(
+                    "MOK supports activation_func_tanh_clamp_scale only as SiTU-GLU: gated silu "
+                    "with activation_func_tanh_clamp_scale_linear set and no "
+                    "activation_func_clamp_value"
+                )
             mok_bf16 = (
                 self.bf16
                 and not self.fp16
@@ -5979,6 +6015,9 @@ class TransformerConfig(ModelParallelConfig):
             )
             setattr(self, migration_attr, migration_value)
         self.cuda_graph_modules = normalized_scopes
+        # Check the final implementation after migrating legacy flags and scopes.
+        if dsv4_zigzag and self.cuda_graph_impl != "none":
+            raise ValueError("DSv4 zigzag CP does not support CUDA graphs.")
 
         uses_mhc_recompute = self.recompute_granularity == "selective" and "mhc" in (
             self.recompute_modules or []
@@ -6153,6 +6192,11 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if self.moe_megakernel_backend in ("mok", "cutemok"):
+            # Legacy flags and full-iteration scopes have now migrated to cuda_graph_impl.
+            if self.moe_virtual_expert_load_balance and self.cuda_graph_impl != "none":
+                raise ValueError(
+                    "MoK virtual-expert load balancing requires cuda_graph_impl='none'."
+                )
             if self.cuda_graph_impl in ("local", "transformer_engine"):
                 if CudaGraphModule.moe_preprocess in self.cuda_graph_modules:
                     raise ValueError(
