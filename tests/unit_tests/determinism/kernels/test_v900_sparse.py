@@ -1,5 +1,6 @@
 """Replay the Triton SBHD path. Unordered sparse scatter is tested separately."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -125,3 +126,39 @@ def test_shared_keys_and_masked_rows(per_token, extreme_sink, monkeypatch, split
         for a, b in zip(grads[:3], gradients):
             close(a, b)
         assert all(z is None for z in grads[3:])
+
+
+def test_partial_dk_shared_keys_replay(monkeypatch):
+    """The opt-in CUDA path must replay despite shared keys and padding."""
+    if not Path(v900_sparse.__file__).with_name("dsv41_partial_dk.so").exists():
+        pytest.skip("build the optional CUDA path with build_partial.sh")
+    from megatron.core.ops.attention.csa.dsv41_partial import score_backward
+
+    seeded()
+    t, n = 65, 520
+    ids = torch.arange(512, device="cuda", dtype=torch.int32).repeat(t, 1)
+    ids[0] = -1
+    starts = torch.arange(t, device="cuda", dtype=torch.int32) % 5
+    visible = torch.full_like(starts, 512)
+    visible[1] = 0
+    visible[2] = 31
+    ds = torch.randn(t, 512, device="cuda")
+    inputs = (random(t, 32, 128).detach(), random(n, 128).detach(), random(t, 32).detach())
+    x = (*inputs, ids, starts, visible, ds)
+    ctx = SimpleNamespace(saved_tensors=x)
+    dy = torch.ones((), device="cuda")
+    first = score_backward(*x)
+    second = score_backward(*x)
+    assert all(torch.equal(a, b) for a, b in zip(first, second))
+    assert first[0][:2].count_nonzero() == 0
+    assert first[1][516:].count_nonzero() == 0
+    monkeypatch.setenv("V41_PARTIAL_DK", "1")
+    actual = v900_sparse._SparseLoss.backward(ctx, dy)[:3]
+    assert all(torch.equal(a, b.bfloat16()) for a, b in zip(actual, first))
+    monkeypatch.setenv("V41_PARTIAL_DK", "0")
+    expected = v900_sparse._SparseLoss.backward(ctx, dy)[:3]
+    for a, b in zip(actual, expected):
+        close(a, b)
+    ids[3, 0] = ids[3, 1]
+    with pytest.raises(ValueError, match="duplicate valid key"):
+        score_backward(*x)

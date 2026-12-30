@@ -585,6 +585,23 @@ class _SparseLoss(torch.autograd.Function):
 
         iq, ik, w, ids, starts, visible, ds = ctx.saved_tensors
         t, width = ids.shape
+        if (
+            os.getenv("V41_PARTIAL_DK") == "1"
+            and width == 512
+            and 0 < t <= 8192
+            and 0 < len(ik) <= 8192
+            and iq.shape == (t, 32, 128)
+            and ik.shape[1:] == (128,)
+            and iq.dtype == ik.dtype == w.dtype == torch.bfloat16
+            and starts.dtype == visible.dtype == ids.dtype == torch.int32
+        ):
+            from .dsv41_partial import score_backward
+
+            # This path uses the distinct indices returned by CSA2Indexer.select_indices.
+            dq, dk, dw = score_backward(
+                iq, ik, w, ids, starts, visible, ds * dy, check_indices=False
+            )
+            return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 8)
         dq = torch.zeros_like(iq, dtype=torch.float32)
         dk = torch.zeros_like(ik, dtype=torch.float32)
         dw = torch.zeros_like(w, dtype=torch.float32)

@@ -559,6 +559,33 @@ micro-batch 1. Repeated shared keys can accumulate in different orders via
 FP32 atomics, so this path rejects deterministic mode. These short runs
 exercise forward, backward and optimizer updates with mock inputs.
 
+### Optional BF16 indexer score backward
+
+For the sparse indexer loss (`V41_P0=index` or `both`), build the CUDA library
+once per target architecture from the repository root. The default target
+is `sm_89`. Set `ARCH` to override it. Enable the path on every training rank.
+
+```bash
+bash megatron/core/ops/attention/csa/build_partial.sh
+export V41_PARTIAL_DK=1
+```
+
+This path requires BF16 projections, 32 heads of dimension 128, Top-512 and
+at most 8192 query and key rows each. Each query must select distinct valid
+keys. Padding is ignored and different queries can select the same key.
+Other shapes and the default setting (`V41_PARTIAL_DK=0`) use Triton.
+
+One block per query computes dQ and dW and saves a partial dK per selected
+slot. The kernel splits the FP32 dot-product derivative into three BF16
+terms and accumulates the products in FP32. A second kernel uses a reverse
+slot map to sum dK in a fixed order per key. This changes rounding and
+removes gradient atomics from this operation. Other training operations
+can still be nondeterministic.
+
+For T queries and N keys, the partials and reverse map use
+`4 * T * 512 * 128 + 2 * N * T` bytes of temporary storage. At T = N = 8192
+this is 2.125 GiB per rank. Account for this space before enabling the path.
+
 ## MXFP8 configuration
 
 Model precision and indexer precision are independent. For the validated MXFP8

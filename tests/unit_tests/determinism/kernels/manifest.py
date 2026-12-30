@@ -139,6 +139,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Exact replay with disjoint keys. FP32 atomics on repeated keys use tolerance tests.",
     ),
     KernelEntry(
+        name="v900_csa2_partial_dk",
+        sources=(
+            "megatron/core/ops/attention/csa/dsv41_partial.py",
+            "megatron/core/ops/attention/csa/partial.cu",
+        ),
+        tests=(K + "test_v900_sparse.py",),
+        kind="cuda-ext",
+        notes="Optional BF16 score backward with fixed-order reduction over shared keys.",
+    ),
+    KernelEntry(
         name="csa_output_rope_reconstruction",
         sources=("megatron/core/ops/attention/csa/output_rope.py",),
         tests=(K + "test_csa_output_rope.py",),
