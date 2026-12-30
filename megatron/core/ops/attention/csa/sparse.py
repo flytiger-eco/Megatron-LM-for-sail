@@ -549,7 +549,7 @@ def _kl_and_grad(
 
 class _SparseLoss(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, iq, ik, w, q, kv, lse, ids, starts, visible, scale, coeff):
+    def forward(ctx, iq, ik, w, q, kv, lse, ids, starts, visible, scale, coeff, score_backward):
         """Compute the sparse KL loss and save its derivative with respect to scores."""
         t, width = ids.shape
         scores = torch.empty_like(ids, dtype=torch.float32)
@@ -574,6 +574,7 @@ class _SparseLoss(torch.autograd.Function):
         )
         _kl_and_grad[(t,)](scores, target, loss, coeff, width, triton.next_power_of_2(width))
         ctx.save_for_backward(iq, ik, w, ids, starts, visible, scores)
+        ctx.score_backward = score_backward
         return loss.sum()
 
     @staticmethod
@@ -586,16 +587,14 @@ class _SparseLoss(torch.autograd.Function):
         iq, ik, w, ids, starts, visible, ds = ctx.saved_tensors
         t, width = ids.shape
         grad_scores = ds * dy
-        if os.getenv("V41_PARTIAL_DK") == "1":
-            from .dsv41_partial import score_backward
-
+        if ctx.score_backward is not None:
             # CSA2Indexer.select_indices returns distinct IDs. A contiguous slice
             # may still have a storage offset that violates CUDA's alignment.
             inputs = (iq, ik, w, ids, starts, visible, grad_scores)
-            grads = score_backward(*inputs, check_indices=False, allow_fallback=True)
+            grads = ctx.score_backward(*inputs, check_indices=False, allow_fallback=True)
             if grads is not None:
                 dq, dk, dw = grads
-                return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 8)
+                return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 9)
         dq = torch.zeros_like(iq, dtype=torch.float32)
         dk = torch.zeros_like(ik, dtype=torch.float32)
         dw = torch.zeros_like(w, dtype=torch.float32)
@@ -623,10 +622,24 @@ class _SparseLoss(torch.autograd.Function):
             1.0 / 64.0,
             64,
         )
-        return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 8)
+        return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 9)
 
 
-def sparse_loss(inputs, q, local, global_kv, sink, window, topk, scale, coeff, per_token, lse=None):
+def sparse_loss(
+    inputs,
+    q,
+    local,
+    global_kv,
+    sink,
+    window,
+    topk,
+    scale,
+    coeff,
+    per_token,
+    lse=None,
+    *,
+    score_backward=None,
+):
     """SBHD sparse supervision on selected keys only. No gradient enters the teacher."""
     from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_indexer import (
         _teacher_lse_kernel,
@@ -695,4 +708,5 @@ def sparse_loss(inputs, q, local, global_kv, sink, window, topk, scale, coeff, p
         visible,
         float(scale),
         float(coeff) if per_token else float(coeff) / t,
+        score_backward,
     )

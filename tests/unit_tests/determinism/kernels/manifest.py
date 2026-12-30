@@ -145,7 +145,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="csa2_partial_dk",
         sources=(
-            "megatron/core/ops/attention/csa/dsv41_partial.py",
+            "megatron/core/ops/attention/csa/partial.py",
             "megatron/core/ops/attention/csa/partial.cu",
         ),
         tests=(K + "test_csa2_partial_dk.py",),

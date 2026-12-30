@@ -2,16 +2,14 @@
 
 """Numerical and replay checks for the optional CSA2 BF16 score backward."""
 
-import os
-import subprocess
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from megatron.core.ops.attention.csa import dsv41_partial, sparse
+from megatron.core.ops.attention.csa import sparse
+from megatron.core.ops.attention.csa.partial import get_score_backward
 from tests.unit_tests.determinism.kernels.harness import (
     assert_replays_bit_exact,
     bytes_equal,
@@ -22,21 +20,13 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU requi
 
 
 @pytest.fixture(scope="module")
-def score_backward(tmp_path_factory):
-    """Build once per worker without changing the checkout or racing other ranks."""
-    major, minor = torch.cuda.get_device_capability()
-    if major < 8:
+def score_backward():
+    """Use the same JIT compilation and cache as the indexer."""
+    if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("BF16 tensor cores require SM80 or newer")
-    library = tmp_path_factory.mktemp("partial_dk") / "dsv41_partial_dk.so"
-    build = Path(dsv41_partial.__file__).with_name("build_partial.sh")
-    subprocess.run(
-        ["bash", str(build), str(library)],
-        env={**os.environ, "ARCH": f"sm_{major}{minor}"},
-        check=True,
-    )
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(dsv41_partial, "_LIBRARY", library)
-        yield dsv41_partial.score_backward
+    kernel = get_score_backward()
+    assert get_score_backward() is kernel
+    return kernel
 
 
 def _fp32_reference(q, k, weights, ids, starts, visible, ds):
@@ -50,7 +40,7 @@ def _fp32_reference(q, k, weights, ids, starts, visible, ds):
     return torch.autograd.grad(selected, (q, k, weights), ds)
 
 
-def test_partial_dk_shared_keys_replay(monkeypatch, score_backward):
+def test_partial_dk_shared_keys_replay(score_backward):
     """All eight warps reduce shared keys, with a tail in the second iteration."""
     seeded()
     t, n = 257, 520
@@ -81,17 +71,19 @@ def test_partial_dk_shared_keys_replay(monkeypatch, score_backward):
         assert grad.dtype == torch.float32
         assert (grad.cpu() - ref).norm() < 3e-6 * ref.norm()
 
-    ctx = SimpleNamespace(saved_tensors=inputs)
+    ctx = SimpleNamespace(saved_tensors=inputs, score_backward=score_backward)
     dy = torch.ones((), device="cuda")
-    monkeypatch.setenv("V41_PARTIAL_DK", "1")
     actual = sparse._SparseLoss.backward(ctx, dy)[:3]
     assert all(bytes_equal(a, b.bfloat16()) for a, b in zip(actual, grads))
-    monkeypatch.setenv("V41_PARTIAL_DK", "0")
+    ctx.score_backward = None
     expected = sparse._SparseLoss.backward(ctx, dy)[:3]
     for a, b in zip(actual, expected):
         assert (a.float() - b.float()).norm() < 3e-3 * b.float().norm()
     ids[3, 0] = ids[3, 1]
     with pytest.raises(ValueError, match="duplicate valid key"):
+        score_backward(*inputs)
+    starts[0] = -1
+    with pytest.raises(ValueError, match="out of range segment"):
         score_backward(*inputs)
 
 
@@ -111,7 +103,7 @@ def test_partial_dk_three_terms(score_backward):
         torch.testing.assert_close(grad.cpu(), ref, rtol=0, atol=0)
 
 
-def test_partial_dk_misaligned_topk(monkeypatch):
+def test_partial_dk_misaligned_topk(score_backward):
     """A contiguous int32 slice can start four bytes past an aligned address."""
     ids = torch.arange(513, device="cuda", dtype=torch.int32)[1:].view(1, 512)
     assert ids.is_contiguous() and ids.data_ptr() % 16 == 4
@@ -121,11 +113,11 @@ def test_partial_dk_misaligned_topk(monkeypatch):
     ds = torch.ones_like(ids, dtype=torch.float32)
     inputs = (q, k, weights, ids, ids.new_zeros(1), ids.new_full((1,), 4), ds)
     with pytest.raises(ValueError, match="16-byte aligned"):
-        dsv41_partial.score_backward(*inputs)
-    ctx = SimpleNamespace(saved_tensors=inputs)
+        score_backward(*inputs)
+    assert score_backward(*inputs, allow_fallback=True) is None
+    ctx = SimpleNamespace(saved_tensors=inputs, score_backward=None)
     dy = torch.tensor(2.0, device="cuda")
-    monkeypatch.setenv("V41_PARTIAL_DK", "0")
     expected = sparse._SparseLoss.backward(ctx, dy)[:3]
-    monkeypatch.setenv("V41_PARTIAL_DK", "1")
+    ctx.score_backward = score_backward
     actual = sparse._SparseLoss.backward(ctx, dy)[:3]
     assert all(bytes_equal(a, b) for a, b in zip(actual, expected))

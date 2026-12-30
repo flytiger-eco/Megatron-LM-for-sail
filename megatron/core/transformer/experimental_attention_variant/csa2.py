@@ -1302,6 +1302,18 @@ class CompressedSparseAttention2(MegatronModule):
                 "V41_P0 requires BF16 parameters, native BF16 or V900 MXFP8 selection, "
                 "CP1 and sparse loss"
             )
+        self._score_backward = None
+        if (
+            self.p0_index
+            and self.is_index_source
+            and os.environ.get("V41_PARTIAL_DK") == "1"
+            and config.dsa_indexer_topk == 512
+            and config.dsa_indexer_n_heads == 32
+            and config.dsa_indexer_head_dim == 128
+        ):
+            from megatron.core.ops.attention.csa.partial import get_score_backward
+
+            self._score_backward = get_score_backward()
         self.softmax_scale = config.v_head_dim**-0.5 if softmax_scale is None else softmax_scale
         device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
         self.attn_sink = mark_keep_in_fp32(
@@ -1843,6 +1855,7 @@ class CompressedSparseAttention2(MegatronModule):
                     self.config.dsa_indexer_loss_coeff,
                     self.config.calculate_per_token_loss,
                     lse,
+                    score_backward=self._score_backward,
                 )
             else:
                 loss = self._compute_indexer_loss(query, local, global_kv, window, topk, scores)

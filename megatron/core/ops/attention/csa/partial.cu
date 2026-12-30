@@ -1,4 +1,10 @@
 // DSv4.1 sparse indexer loss backward. One hit per (query, physical key).
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <torch/csrc/utils/pybind.h>
+
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <mma.h>
@@ -171,17 +177,62 @@ __global__ void reduce_kernel(const float4* __restrict__ tmp, const Slot* __rest
   }
 }
 
-extern "C" int dsv41_score_backward(int t, int n, const B* q, const B* k, const B* w,
-                                    const int* ids, const int* starts, const int* vis,
-                                    const float* ds, float* dq, float* dk, float* dw, float* tmp,
-                                    Slot* slots, cudaStream_t stream) {
-  if (t < 1 || n < 1 || t > 8192 || n > 8192) return -1;
-  auto err = cudaMemsetAsync(slots, 0, size_t(n) * t * sizeof(Slot), stream);
-  if (err != cudaSuccess) return int(err);
-  partial_kernel<<<t, 128, 0, stream>>>(q, k, w, ids, starts, vis, ds, dq, dw, tmp, slots, t, n);
-  err = cudaGetLastError();
-  if (err != cudaSuccess) return int(err);
-  reduce_kernel<8><<<n, 256, 0, stream>>>(reinterpret_cast<const float4*>(tmp), slots,
-                                          reinterpret_cast<float4*>(dk), t);
-  return int(cudaGetLastError());
+namespace py = pybind11;
+
+static py::object score_backward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& w,
+                                 const at::Tensor& ids, const at::Tensor& starts,
+                                 const at::Tensor& vis, const at::Tensor& ds, bool check_indices,
+                                 bool allow_fallback) {
+  const auto t = q.size(0), n = k.size(0);
+  auto matches = [&](const at::Tensor& x, at::IntArrayRef shape, at::ScalarType dtype) {
+    return x.sizes() == shape && x.scalar_type() == dtype && x.is_cuda() &&
+           x.device() == q.device() && x.is_contiguous() &&
+           reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0;
+  };
+  if (t < 1 || t > 8192 || n < 1 || n > 8192 || !matches(q, {t, H, D}, at::kBFloat16) ||
+      !matches(k, {n, D}, at::kBFloat16) || !matches(w, {t, H}, at::kBFloat16) ||
+      !matches(ids, {t, L}, at::kInt) || !matches(starts, {t}, at::kInt) ||
+      !matches(vis, {t}, at::kInt) || !matches(ds, {t, L}, at::kFloat)) {
+    if (allow_fallback) return py::none();
+    throw py::value_error("Expected contiguous, 16-byte aligned CSA2 Top-512 tensors on one "
+                          "GPU with BF16 H32/D128 projections and 1 to 8192 rows");
+  }
+
+  const c10::cuda::CUDAGuard guard(q.device());
+  if (check_indices) {
+    // Model Top-K already guarantees distinct keys. Only synchronize for untrusted inputs.
+    if (((starts < 0) | (vis < 0) | (starts.to(at::kLong) + vis > n)).any().item<bool>())
+      throw py::value_error("out of range segment");
+    auto valid = ids.masked_fill((ids < 0) | (ids >= vis.unsqueeze(1)), -1);
+    auto sorted = std::get<0>(valid.sort(1));
+    auto right = sorted.slice(1, 1);
+    if (((right == sorted.slice(1, 0, L - 1)) & (right >= 0)).any().item<bool>())
+      throw py::value_error("duplicate valid key in same top-k row");
+  }
+
+  const auto stream = c10::cuda::getCurrentCUDAStream();
+  const auto fp32 = q.options().dtype(at::kFloat);
+  auto dq = at::empty(q.sizes(), fp32);
+  auto dk = at::empty(k.sizes(), fp32);
+  auto dw = at::empty(w.sizes(), fp32);
+  auto tmp = at::empty({t, L, D}, fp32);
+  auto slots = at::zeros({n, t}, q.options().dtype(at::kShort));
+  auto* map = reinterpret_cast<Slot*>(slots.data_ptr<int16_t>());
+  partial_kernel<<<t, 128, 0, stream>>>(
+      reinterpret_cast<const B*>(q.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const B*>(k.data_ptr<at::BFloat16>()),
+      reinterpret_cast<const B*>(w.data_ptr<at::BFloat16>()), ids.data_ptr<int>(),
+      starts.data_ptr<int>(), vis.data_ptr<int>(), ds.data_ptr<float>(), dq.data_ptr<float>(),
+      dw.data_ptr<float>(), tmp.data_ptr<float>(), map, t, n);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  reduce_kernel<8><<<n, 256, 0, stream>>>(reinterpret_cast<const float4*>(tmp.data_ptr<float>()),
+                                         map, reinterpret_cast<float4*>(dk.data_ptr<float>()), t);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return py::make_tuple(dq, dk, dw);
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("score_backward", &score_backward, py::arg("q"), py::arg("k"), py::arg("weights"),
+        py::arg("ids"), py::arg("starts"), py::arg("visible"), py::arg("ds"), py::kw_only(),
+        py::arg("check_indices") = true, py::arg("allow_fallback") = false);
 }
