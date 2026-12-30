@@ -697,7 +697,7 @@ class DSv4HybridAttention(Attention):
                 and pos_dim == 64
                 and self.pg_collection.cp.size() == 1
             ):
-                from megatron.core.ops.attention.csa.v900_rope import partial_rope
+                from megatron.core.ops.attention.csa.partial_rope import partial_rope
 
                 core_attn_out = partial_rope(core_attn_out, rotary_pos_emb, inverse=True)
             else:
@@ -1100,7 +1100,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                     and cp_size == 1
                     and boundary_kv_compressed is None
                 ):
-                    from megatron.core.ops.attention.csa.v900_rope import partial_rope
+                    from megatron.core.ops.attention.csa.partial_rope import partial_rope
 
                     query = partial_rope(q, rotary_pos_emb)
                     key = value = partial_rope(kv.unsqueeze(-2), rotary_pos_emb)

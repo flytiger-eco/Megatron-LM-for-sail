@@ -1,4 +1,4 @@
-"""V900 training kernels for SBHD CSA2. Top-k comes from the existing MXFP8 path.
+"""SBHD CSA2 training kernels shared by BF16 and MXFP8 Top-K selection.
 
 The attention softmax includes the learnable sink. Padded indices are -1 and
 contribute neither values nor gradients. K and V alias the same MQA tensor.
@@ -301,7 +301,7 @@ def _flashmla_forward(q, kv, sink, ids, scale):
     except ModuleNotFoundError as exc:
         if exc.name != "v41_flashmla":
             raise
-        # The full V900 build exports the same API as the standalone D512 binding.
+        # The full FlashMLA build exports the same API as the standalone D512 binding.
         from flash_mla import flash_mla_sparse_fwd
 
     if ids.shape[1] % 128:
@@ -469,9 +469,9 @@ def sparse_attn(q, kv, sink, indices, scale):
         and indices.shape[:2] == (1, q.shape[0])
         and sink.shape == (64,)
     ):
-        raise ValueError('V900 P0 requires BF16 SBHD [S,1,64,512], MQA KV and [1,S,K] ids')
+        raise ValueError('V41_P0 requires BF16 SBHD [S,1,64,512], MQA KV and [1,S,K] ids')
     if not len(q) or not indices.size(2):
-        raise ValueError('V900 sparse attention requires nonempty query and slot dimensions')
+        raise ValueError('CSA2 sparse attention requires nonempty query and slot dimensions')
     y, lse = _SparseAttention.apply(
         q[:, 0].contiguous(),
         kv[:, 0].contiguous(),
@@ -585,23 +585,17 @@ class _SparseLoss(torch.autograd.Function):
 
         iq, ik, w, ids, starts, visible, ds = ctx.saved_tensors
         t, width = ids.shape
-        if (
-            os.getenv("V41_PARTIAL_DK") == "1"
-            and width == 512
-            and 0 < t <= 8192
-            and 0 < len(ik) <= 8192
-            and iq.shape == (t, 32, 128)
-            and ik.shape[1:] == (128,)
-            and iq.dtype == ik.dtype == w.dtype == torch.bfloat16
-            and starts.dtype == visible.dtype == ids.dtype == torch.int32
-        ):
+        grad_scores = ds * dy
+        if os.getenv("V41_PARTIAL_DK") == "1":
             from .dsv41_partial import score_backward
 
-            # This path uses the distinct indices returned by CSA2Indexer.select_indices.
-            dq, dk, dw = score_backward(
-                iq, ik, w, ids, starts, visible, ds * dy, check_indices=False
-            )
-            return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 8)
+            # CSA2Indexer.select_indices returns distinct IDs. A contiguous slice
+            # may still have a storage offset that violates CUDA's alignment.
+            inputs = (iq, ik, w, ids, starts, visible, grad_scores)
+            grads = score_backward(*inputs, check_indices=False, allow_fallback=True)
+            if grads is not None:
+                dq, dk, dw = grads
+                return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 8)
         dq = torch.zeros_like(iq, dtype=torch.float32)
         dk = torch.zeros_like(ik, dtype=torch.float32)
         dw = torch.zeros_like(w, dtype=torch.float32)
@@ -615,7 +609,7 @@ class _SparseLoss(torch.autograd.Function):
             visible,
             starts,
             visible,
-            ds * dy,
+            grad_scores,
             dq,
             dk,
             dw,
@@ -649,7 +643,7 @@ def sparse_loss(inputs, q, local, global_kv, sink, window, topk, scale, coeff, p
         and topk.shape[:2] == (1, t)
         and iq.dtype == ik.dtype == w.dtype == q.dtype == global_kv.dtype == torch.bfloat16
     ):
-        raise ValueError('V900 sparse loss needs B=1, H64/D512 teacher and BF16 H32/D128 indexer')
+        raise ValueError('CSA2 sparse loss needs B=1, H64/D512 teacher and BF16 H32/D128 indexer')
     if not t or not ik.numel() or not topk.numel():
         return (iq.float().sum() + ik.float().sum() + w.float().sum()) * 0.0
     ids = topk[0].int().contiguous()
