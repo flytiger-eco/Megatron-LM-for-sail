@@ -1165,6 +1165,42 @@ class TestDSv4HybridRopeFusion:
                 assert param.grad is not None, f"No gradient for parameter {name}"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_v41_partial_output_rope(monkeypatch):
+    """The shared V4.1 fast path applies inverse RoPE before the output projection."""
+    from types import SimpleNamespace
+
+    from megatron.core.ops.attention.csa.partial_rope import partial_rope
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as hybrid,
+    )
+
+    hidden = torch.randn(4, 1, 512, device="cuda", dtype=torch.bfloat16)
+    freqs = torch.randn(4, 1, 1, 64, device="cuda")
+    monkeypatch.setattr(hybrid, "_V41_PARTIAL_ROPE", True)
+    monkeypatch.setattr(hybrid, "apply_module", lambda module: module)
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            apply_rope_fusion=False,
+            dsv4_version="v4.1",
+            rotary_interleaved=False,
+            v_head_dim=512,
+            qk_pos_emb_head_dim=64,
+        ),
+        pg_collection=SimpleNamespace(cp=SimpleNamespace(size=lambda: 1)),
+        get_query_key_value_tensors=lambda *args, **kwargs: (hidden, hidden, hidden, None, None),
+        core_attention=lambda query, *args, **kwargs: query,
+        offload_core_attention=False,
+        recompute_up_proj=False,
+        num_attention_heads_per_partition=1,
+        _dsv4_uses_yarn_rope=False,
+        rotary_pos_emb=lambda *args, **kwargs: freqs,
+        _output_projection=lambda x: (x, None),
+    )
+    output, _ = hybrid.DSv4HybridAttention.forward(model, hidden, None)
+    torch.testing.assert_close(output, partial_rope(hidden, freqs, inverse=True), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
     """The fused core owns output rotation; the outer projection must not rotate twice."""

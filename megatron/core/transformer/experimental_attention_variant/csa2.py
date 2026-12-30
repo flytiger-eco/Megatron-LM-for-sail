@@ -1289,8 +1289,8 @@ class CompressedSparseAttention2(MegatronModule):
             or torch.are_deterministic_algorithms_enabled()
         ):
             raise ValueError("V41_P0 uses unordered FP32 atomics for repeated sparse keys")
-        self.v900_index = mode in ("index", "both")
-        self.v900_attn = mode in ("attn", "both")
+        self.p0_index = mode in ("index", "both")
+        self.p0_attn = mode in ("attn", "both")
         if mode != "native" and (
             self.use_fused_kernels
             or config.params_dtype != torch.bfloat16
@@ -1302,6 +1302,18 @@ class CompressedSparseAttention2(MegatronModule):
                 "V41_P0 requires BF16 parameters, native BF16 or V900 MXFP8 selection, "
                 "CP1 and sparse loss"
             )
+        self._score_backward = None
+        if (
+            self.p0_index
+            and self.is_index_source
+            and os.environ.get("V41_PARTIAL_DK") == "1"
+            and config.dsa_indexer_topk == 512
+            and config.dsa_indexer_n_heads == 32
+            and config.dsa_indexer_head_dim == 128
+        ):
+            from megatron.core.ops.attention.csa.partial import get_score_backward
+
+            self._score_backward = get_score_backward()
         self.softmax_scale = config.v_head_dim**-0.5 if softmax_scale is None else softmax_scale
         device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
         self.attn_sink = mark_keep_in_fp32(
@@ -1433,7 +1445,7 @@ class CompressedSparseAttention2(MegatronModule):
                         f"{self.config.csa2_candidate_source_layer} in the same CSA2State."
                     )
                 candidates = state.candidates
-            compact_loss = self.v900_index or (
+            compact_loss = self.p0_index or (
                 self.use_fused_kernels and self.indexer.use_fused_kernels
             )
             with torch.set_grad_enabled(use_indexer_loss):
@@ -1810,9 +1822,9 @@ class CompressedSparseAttention2(MegatronModule):
         global_kv, topk, _ = self._shared_global_attention(x, qr, state, **shared_kwargs)
         return self._fused_attention(query, local, window, global_kv, topk, state, out_rope), None
 
-    def _forward_v900(self, query, local, window, x, qr, state, use_indexer_loss, out_rope):
-        """Run selected Triton paths with shared, detached teacher normalization."""
-        from megatron.core.ops.attention.csa.v900_sparse import sparse_attn, sparse_loss
+    def _forward_p0(self, query, local, window, x, qr, state, use_indexer_loss, out_rope):
+        """Run V41_P0 attention and indexer loss with shared, detached teacher normalization."""
+        from megatron.core.ops.attention.csa.sparse import sparse_attn, sparse_loss
 
         if state.thd_layout is not None or query.ndim != 4 or query.size(1) != 1:
             raise ValueError("V41_P0 requires SBHD and micro-batch size 1")
@@ -1823,14 +1835,14 @@ class CompressedSparseAttention2(MegatronModule):
                 x, qr, state, use_indexer_loss=use_indexer_loss
             )
             kv, indices = self._attention_inputs(local, window, global_kv, topk)
-        if self.v900_attn:
+        if self.p0_attn:
             output, lse = sparse_attn(query, kv, self.attn_sink, indices, self.softmax_scale)
         else:
             output = unfused_compressed_sparse_attn(
                 query, kv.float(), self.attn_sink, indices, self.softmax_scale
             )
         if scores is not None:
-            if self.v900_index:
+            if self.p0_index:
                 loss = sparse_loss(
                     scores,
                     query,
@@ -1843,6 +1855,7 @@ class CompressedSparseAttention2(MegatronModule):
                     self.config.dsa_indexer_loss_coeff,
                     self.config.calculate_per_token_loss,
                     lse,
+                    score_backward=self._score_backward,
                 )
             else:
                 loss = self._compute_indexer_loss(query, local, global_kv, window, topk, scores)
@@ -1854,10 +1867,8 @@ class CompressedSparseAttention2(MegatronModule):
         self, query, local, window, x, qr, state, use_indexer_loss, out_rope=None, **shared_kwargs
     ):
         """Dispatch the same selection, supervision and attention paths for CP=1 and CP>1."""
-        if (self.v900_index or self.v900_attn) and query.shape[0] > 0:
-            return self._forward_v900(
-                query, local, window, x, qr, state, use_indexer_loss, out_rope
-            )
+        if (self.p0_index or self.p0_attn) and query.shape[0] > 0:
+            return self._forward_p0(query, local, window, x, qr, state, use_indexer_loss, out_rope)
         if not self.use_fused_kernels or query.shape[0] == 0:
             return self._forward_unfused(
                 query, local, window, x, qr, state, use_indexer_loss, out_rope, **shared_kwargs

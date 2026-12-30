@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.core.ops.attention.csa import v900_sparse
+from megatron.core.ops.attention.csa import sparse
 from megatron.core.transformer.experimental_attention_variant import csa2
 from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_indexer import (
     prepare_csa2_indexer_inputs,
@@ -37,9 +37,9 @@ def test_attention_disjoint_replay(monkeypatch, split_backward):
     sink = torch.randn(64, device="cuda", requires_grad=True)
 
     def run(q, kv, sink):
-        return v900_sparse.sparse_attn(q, kv, sink, ids, SCALE)[0]
+        return sparse.sparse_attn(q, kv, sink, ids, SCALE)[0]
 
-    assert_replays_bit_exact(run, (q, kv, sink), what="V900 sparse attention disjoint keys")
+    assert_replays_bit_exact(run, (q, kv, sink), what="CSA2 sparse attention disjoint keys")
 
 
 def test_sparse_loss_disjoint_replay():
@@ -57,11 +57,9 @@ def test_sparse_loss_disjoint_replay():
 
     def run(iq, ik, w):
         inputs = prepare_csa2_indexer_inputs(iq, ik, w, 1)
-        return v900_sparse.sparse_loss(
-            inputs, teacher, kv, kv, sink, window, ids, SCALE, 0.01, False
-        )
+        return sparse.sparse_loss(inputs, teacher, kv, kv, sink, window, ids, SCALE, 0.01, False)
 
-    assert_replays_bit_exact(run, x, what="V900 sparse KL disjoint keys")
+    assert_replays_bit_exact(run, x, what="CSA2 sparse KL disjoint keys")
 
 
 @pytest.mark.parametrize("per_token", [False, True])
@@ -87,7 +85,7 @@ def test_shared_keys_and_masked_rows(per_token, extreme_sink, monkeypatch, split
     ids = torch.cat((window, torch.where(topk >= 0, topk + t, -1)), dim=2)
     kv = torch.cat((local, global_kv), dim=0)
     ref = csa2.unfused_compressed_sparse_attn(q, kv.float(), sink, ids, SCALE)
-    out, lse = v900_sparse.sparse_attn(q, kv, sink, ids, SCALE)
+    out, lse = sparse.sparse_attn(q, kv, sink, ids, SCALE)
     assert not lse.requires_grad and torch.count_nonzero(out[0]) == 0
     upstream = torch.randn_like(out)
     close(out, ref)
@@ -117,7 +115,7 @@ def test_shared_keys_and_masked_rows(per_token, extreme_sink, monkeypatch, split
     gradients = torch.autograd.grad(3.125 * expected, (iq, ik, w))
     for denom in (None, lse):
         inputs = prepare_csa2_indexer_inputs(iq, ik, w, ratio)
-        loss = v900_sparse.sparse_loss(
+        loss = sparse.sparse_loss(
             inputs, q, local, global_kv, sink, window, topk, SCALE, 0.01, per_token, denom
         )
         torch.testing.assert_close(loss, expected, rtol=1.0e-4, atol=1.0e-7)

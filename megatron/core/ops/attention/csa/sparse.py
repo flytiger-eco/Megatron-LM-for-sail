@@ -1,4 +1,4 @@
-"""V900 training kernels for SBHD CSA2. Top-k comes from the existing MXFP8 path.
+"""SBHD CSA2 training kernels shared by BF16 and MXFP8 Top-K selection.
 
 The attention softmax includes the learnable sink. Padded indices are -1 and
 contribute neither values nor gradients. K and V alias the same MQA tensor.
@@ -301,7 +301,7 @@ def _flashmla_forward(q, kv, sink, ids, scale):
     except ModuleNotFoundError as exc:
         if exc.name != "v41_flashmla":
             raise
-        # The full V900 build exports the same API as the standalone D512 binding.
+        # The full FlashMLA build exports the same API as the standalone D512 binding.
         from flash_mla import flash_mla_sparse_fwd
 
     if ids.shape[1] % 128:
@@ -469,9 +469,9 @@ def sparse_attn(q, kv, sink, indices, scale):
         and indices.shape[:2] == (1, q.shape[0])
         and sink.shape == (64,)
     ):
-        raise ValueError('V900 P0 requires BF16 SBHD [S,1,64,512], MQA KV and [1,S,K] ids')
+        raise ValueError('V41_P0 requires BF16 SBHD [S,1,64,512], MQA KV and [1,S,K] ids')
     if not len(q) or not indices.size(2):
-        raise ValueError('V900 sparse attention requires nonempty query and slot dimensions')
+        raise ValueError('CSA2 sparse attention requires nonempty query and slot dimensions')
     y, lse = _SparseAttention.apply(
         q[:, 0].contiguous(),
         kv[:, 0].contiguous(),
@@ -549,7 +549,7 @@ def _kl_and_grad(
 
 class _SparseLoss(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, iq, ik, w, q, kv, lse, ids, starts, visible, scale, coeff):
+    def forward(ctx, iq, ik, w, q, kv, lse, ids, starts, visible, scale, coeff, score_backward):
         """Compute the sparse KL loss and save its derivative with respect to scores."""
         t, width = ids.shape
         scores = torch.empty_like(ids, dtype=torch.float32)
@@ -574,6 +574,7 @@ class _SparseLoss(torch.autograd.Function):
         )
         _kl_and_grad[(t,)](scores, target, loss, coeff, width, triton.next_power_of_2(width))
         ctx.save_for_backward(iq, ik, w, ids, starts, visible, scores)
+        ctx.score_backward = score_backward
         return loss.sum()
 
     @staticmethod
@@ -585,6 +586,15 @@ class _SparseLoss(torch.autograd.Function):
 
         iq, ik, w, ids, starts, visible, ds = ctx.saved_tensors
         t, width = ids.shape
+        grad_scores = ds * dy
+        if ctx.score_backward is not None:
+            # CSA2Indexer.select_indices returns distinct IDs. A contiguous slice
+            # may still have a storage offset that violates CUDA's alignment.
+            inputs = (iq, ik, w, ids, starts, visible, grad_scores)
+            grads = ctx.score_backward(*inputs, check_indices=False, allow_fallback=True)
+            if grads is not None:
+                dq, dk, dw = grads
+                return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 9)
         dq = torch.zeros_like(iq, dtype=torch.float32)
         dk = torch.zeros_like(ik, dtype=torch.float32)
         dw = torch.zeros_like(w, dtype=torch.float32)
@@ -598,7 +608,7 @@ class _SparseLoss(torch.autograd.Function):
             visible,
             starts,
             visible,
-            ds * dy,
+            grad_scores,
             dq,
             dk,
             dw,
@@ -612,10 +622,24 @@ class _SparseLoss(torch.autograd.Function):
             1.0 / 64.0,
             64,
         )
-        return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 8)
+        return dq.to(iq.dtype), dk.to(ik.dtype), dw.to(w.dtype), *([None] * 9)
 
 
-def sparse_loss(inputs, q, local, global_kv, sink, window, topk, scale, coeff, per_token, lse=None):
+def sparse_loss(
+    inputs,
+    q,
+    local,
+    global_kv,
+    sink,
+    window,
+    topk,
+    scale,
+    coeff,
+    per_token,
+    lse=None,
+    *,
+    score_backward=None,
+):
     """SBHD sparse supervision on selected keys only. No gradient enters the teacher."""
     from megatron.core.transformer.experimental_attention_variant.csa_utils.csa2_indexer import (
         _teacher_lse_kernel,
@@ -632,7 +656,7 @@ def sparse_loss(inputs, q, local, global_kv, sink, window, topk, scale, coeff, p
         and topk.shape[:2] == (1, t)
         and iq.dtype == ik.dtype == w.dtype == q.dtype == global_kv.dtype == torch.bfloat16
     ):
-        raise ValueError('V900 sparse loss needs B=1, H64/D512 teacher and BF16 H32/D128 indexer')
+        raise ValueError('CSA2 sparse loss needs B=1, H64/D512 teacher and BF16 H32/D128 indexer')
     if not t or not ik.numel() or not topk.numel():
         return (iq.float().sum() + ik.float().sum() + w.float().sum()) * 0.0
     ids = topk[0].int().contiguous()
@@ -684,4 +708,5 @@ def sparse_loss(inputs, q, local, global_kv, sink, window, topk, scale, coeff, p
         visible,
         float(scale),
         float(coeff) if per_token else float(coeff) / t,
+        score_backward,
     )

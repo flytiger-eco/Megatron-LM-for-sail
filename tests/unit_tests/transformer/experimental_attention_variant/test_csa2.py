@@ -1076,6 +1076,41 @@ def test_v41_p0_guards(monkeypatch, invalid):
         CompressedSparseAttention2(cfg, None, 1, AttnMaskType.causal, "self", groups)
 
 
+def test_v41_partial_dk_binding(monkeypatch):
+    """Only an enabled, eligible index source loads the JIT extension."""
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("V41_P0", "native")
+    cfg, _ = _setup()
+    cfg.params_dtype = torch.bfloat16
+    cfg.dsa_indexer_precision = "bf16"
+    cfg.dsa_indexer_use_sparse_loss = True
+    cfg.dsa_indexer_n_heads = 32
+    cfg.dsa_indexer_head_dim = 128
+    cfg.dsa_indexer_topk = 512
+    groups = ProcessGroupCollection(tp=Group(), cp=Group())
+    mods = CompressedSparseAttentionSubmodules(indexer=lambda **kwargs: nn.Identity())
+    load = Mock(return_value=lambda *args: None)
+    monkeypatch.setattr("megatron.core.ops.attention.csa.partial.get_score_backward", load)
+
+    def build(layer):
+        return CompressedSparseAttention2(cfg, mods, layer, AttnMaskType.causal, "self", groups)
+
+    monkeypatch.setenv("V41_P0", "index")
+    monkeypatch.delenv("V41_PARTIAL_DK", raising=False)
+    assert build(2)._score_backward is None
+    monkeypatch.setenv("V41_PARTIAL_DK", "1")
+    assert build(3)._score_backward is None  # reuses the previous layer's selection
+    cfg.dsa_indexer_topk = 32
+    assert build(2)._score_backward is None
+    load.assert_not_called()
+    cfg.dsa_indexer_topk = 512
+    layer = build(2)
+    load.assert_called_once_with()
+    monkeypatch.delenv("V41_PARTIAL_DK")
+    assert layer._score_backward is load.return_value
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_v41_p0_bf16_reindex_and_reuse(monkeypatch, ratio):

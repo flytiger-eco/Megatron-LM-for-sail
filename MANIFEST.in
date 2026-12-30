@@ -1,6 +1,7 @@
 include megatron/core/requirements.txt
 include megatron/core/README.md
 include megatron/core/package_info.py
+include megatron/core/ops/attention/csa/partial.cu
 recursive-include megatron/core/tuning/tables *.json
 global-exclude LICENSE
 recursive-include requirements *
