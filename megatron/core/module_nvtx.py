@@ -27,6 +27,21 @@ def module_tag(path, module):
             return f"vision.{role}"
     else:
         scope = "decoder"
+        # Keep attention-internal rotary work inside its owning attention range.
+        if (
+            role == "rotary_pos_emb"
+            and "layers" not in parts
+            and "encoder" not in parts
+            and type(module).__name__ == "YarnRotaryEmbedding"
+        ):
+            return "decoder.yarn"
+        if parts[-4:-2] == ["decoder", "layers"] and parts[-2].isdecimal():
+            if role == "mixer" and type(module).__name__ == "MambaMixer":
+                return "decoder.mamba"
+            if role == "input_layernorm":
+                return "decoder.input_norm"
+            if role == "pre_mlp_layernorm":
+                return "decoder.pre_mlp_norm"
     if type(module).__name__ == "GatedDeltaNet":
         return "decoder.gdn"
     if role == "embedding":

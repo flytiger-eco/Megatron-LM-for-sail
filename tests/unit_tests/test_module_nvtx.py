@@ -29,6 +29,58 @@ def events(monkeypatch):
     assert not stack
 
 
+def test_decoder_boundaries_only_during_capture(events):
+    class MambaMixer(nn.Linear):
+        pass
+
+    class YarnRotaryEmbedding(nn.Module):
+        def forward(self):
+            return torch.ones(2, 4)
+
+    model = nn.Module()
+    model.rotary_pos_emb = YarnRotaryEmbedding()
+    model.decoder = nn.Module()
+    model.encoder = nn.Module()
+    model.encoder.layers = nn.ModuleList([nn.Module()])
+    model.encoder.layers[0].input_layernorm = nn.LayerNorm(4)
+    layer = nn.Module()
+    model.decoder.layers = nn.ModuleList([layer])
+    layer.mixer = MambaMixer(4, 4)
+    layer.input_layernorm = nn.LayerNorm(4)
+    layer.pre_mlp_layernorm = nn.LayerNorm(4)
+    other = nn.Module()
+    model.decoder.layers.append(other)
+    other.self_attention = nn.Module()
+    other.self_attention.rotary_pos_emb = YarnRotaryEmbedding()
+    other.mixer = nn.Linear(4, 4)
+    other.pre_mlp_layernorm = nn.Identity()
+
+    def run():
+        x = model.rotary_pos_emb()
+        return layer.pre_mlp_layernorm(layer.mixer(layer.input_layernorm(x)))
+
+    reference = run()
+    reference.square().sum().backward()
+    expected = layer.mixer.weight.grad.clone()
+    model.zero_grad()
+    assert not events
+    with module_nvtx([model]):
+        assert not model.encoder.layers[0].input_layernorm._forward_hooks
+        assert not other.self_attention.rotary_pos_emb._forward_hooks
+        assert not other.mixer._forward_hooks
+        assert not other.pre_mlp_layernorm._forward_hooks
+        output = run()
+        output.square().sum().backward()
+    torch.testing.assert_close(output, reference)
+    torch.testing.assert_close(layer.mixer.weight.grad, expected)
+    assert events.count("mcore.module:decoder.yarn") == 1
+    assert "mcore.bwd:decoder.yarn" not in events
+    for role in ("input_norm", "mamba", "pre_mlp_norm"):
+        assert events.count(f"mcore.module:decoder.{role}") == 1
+        assert f"mcore.bwd:decoder.{role}" in events
+    assert not any(m._forward_hooks or m._forward_pre_hooks for m in model.modules())
+
+
 def test_first_call_and_viewless_output(events):
     model = nn.Module()
     layer = nn.Linear(8, 8)
