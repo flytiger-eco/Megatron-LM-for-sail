@@ -9,16 +9,29 @@ from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exac
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU/Triton required")
 
 
-def _data():
+def _data(n=137):
     seeded()
-    x = torch.randn(137, 1, 20480, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(n, 1, 20480, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(24, 20480, device="cuda", dtype=torch.float32, requires_grad=True)
     return x, w
 
 
 def test_mhc_projection_replay():
     assert_replays_bit_exact(
-        lambda x, w: mhc_project(x, w, 1e-6), _data(), what="V900 mHC projection and RMS"
+        lambda x, w: mhc_project(x, w, 1e-6), _data(), what="mHC projection and RMS"
+    )
+
+
+def test_te_mhc_projection_replay():
+    """Replay with all three gradients feeding the projection node."""
+    te = pytest.importorskip("transformer_engine.pytorch")
+    available = getattr(te, "is_mhc_projection_backward_available", None)
+    if available is None or not available():
+        pytest.skip("Fused mHC projection backward is unavailable")
+    assert_replays_bit_exact(
+        lambda x, w: mhc_project(x, w, 1e-6, with_branches=True),
+        _data(128),
+        what="TE mHC projection backward and ordered branch sum",
     )
 
 
