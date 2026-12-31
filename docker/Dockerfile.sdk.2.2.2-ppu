@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Self-contained PPU training image for the SAIL 0.20 release line: the
 # Megatron-LM source tree lives in /opt/megatron-lm and is installed editable,
 # matching how upstream runs training.
@@ -36,6 +35,16 @@ ENV SAILSHMEM_HOME=/opt/sailSHMEM \
 
 ENV LD_LIBRARY_PATH=/opt/sailSHMEM/nvshmem_wrapper/lib:/opt/sailSHMEM/lib:${LD_LIBRARY_PATH} \
     LIBRARY_PATH=/opt/sailSHMEM/nvshmem_wrapper/lib:${LIBRARY_PATH}
+
+# DeepEP 2.3 needs the NCCL 2.30 team API; the base image only has wrapper 2.27.3.
+ARG NCCL_WRAPPER_URL=https://pkg.flytiger-eco.com/artifactory/generic-local/NCCL/v2.3.0/nccl-2.30.4-v13_ubuntu2404_sdk-v2.3.0.tar.gz
+ARG NCCL_WRAPPER_SHA256=7a19f31f627dc4633c87ac9364f07def105bcbdf82ed9af867a5e505c5bcb384
+RUN wget -q -O /tmp/nccl_wrapper.tar.gz "${NCCL_WRAPPER_URL}" \
+    && echo "${NCCL_WRAPPER_SHA256}  /tmp/nccl_wrapper.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/nccl_wrapper.tar.gz -C /tmp pccl/nccl_wrapper \
+    && rm -rf /usr/local/pccl/nccl_wrapper \
+    && mv /tmp/pccl/nccl_wrapper /usr/local/pccl/nccl_wrapper \
+    && rm -f /tmp/nccl_wrapper.tar.gz
 
 # megatron/core/nccl_allocator.py JIT-compiles with <nccl.h> and -lnccl.
 # Keep the PPU NCCL wrapper headers and libraries on the compiler search path.
@@ -103,8 +112,9 @@ native = [
     'deep-ep==2.3.0+v0.1.0.ppu2.2.1',
     'torchvision==0.28.0+v0.1.0.ppu2.2.0',
 ]
-base = []
-for name in ('torch', 'triton', 'scipy', 'scikit-learn'):
+# Base SciPy 1.18 requires NumPy 2; pin 1.17.1 for the NumPy 1.26.4 constraint.
+base = ['scipy==1.17.1']
+for name in ('torch', 'triton', 'scikit-learn'):
     try:
         base.append(f'{name}=={md.version(name)}')
     except md.PackageNotFoundError:
@@ -129,7 +139,8 @@ python3 -m pip install --no-build-isolation -r requirements.txt \
 python3 vendor_hashes.py > vendor-after.json
 cmp vendor-before.json vendor-after.json
 
-python3 -m pip check
+# The base image has known conflicts (e.g. tifffile), so keep pip check as a warning.
+python3 -m pip check || true
 PPU_DEPENDENCIES
 
 # FlashAttention 3 so TE can route to FA3 on PPU. TE discovers FA3 via the
@@ -159,7 +170,7 @@ COPY pretrain_gpt.py pretrain_hybrid.py pretrain_mamba.py pretrain_vlm.py \
     /opt/megatron-lm/
 RUN --network=none <<'PPU_RUNTIME'
 python3 -m pip install --no-build-isolation --no-deps -e /opt/megatron-lm
-python3 -m pip check
+python3 -m pip check || true
 cd /opt/megatron-lm
 python3 -I -c 'import torch; from megatron.core.datasets.utils import compile_helpers; compile_helpers(); from megatron.core.datasets import helpers_cpp'
 python3 -c 'import gpt_builders, hybrid_builders, mamba_builders, model_provider, torchvision, deep_ep'
