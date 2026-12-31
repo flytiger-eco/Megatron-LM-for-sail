@@ -672,8 +672,8 @@ class HyperConnectionModule(MegatronModule):
     ) -> tuple[Tensor, ...]:
         """Predict FP32 mappings and optionally share the projection node with both branches."""
         if self._use_triton_mhc:
+            from megatron.core.ops.mhc_projection import mhc_project
             from megatron.core.ops.v900_mhc_coeff import mhc_coefficients
-            from megatron.core.ops.v900_mhc_proj import mhc_project
 
             projected = mhc_project(
                 hidden_states, self.mapping_proj.weight, self.norm_eps, with_branches=with_branches

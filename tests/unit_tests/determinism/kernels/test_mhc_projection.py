@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from megatron.core.ops.v900_mhc_proj import mhc_project
+from megatron.core.ops.mhc_projection import mhc_project
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU/Triton required")
