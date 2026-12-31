@@ -103,6 +103,15 @@ def _mhc_proj_dw(X, G, DW, N: tl.constexpr, D: tl.constexpr, K: tl.constexpr, BN
     tl.store(DW + j[:, None] * D + k[None, :], acc, j[:, None] < 24)
 
 
+def _projection_grad(dy, y, r, d):
+    """Compute the two small FP32 factors shared by both backward paths."""
+    n = len(r)
+    g = torch.empty_like(y)
+    a = torch.empty_like(r)
+    _mhc_proj_grad[(triton.cdiv(n, 16),)](dy.contiguous(), y, r, g, a, n, d)
+    return g, a
+
+
 class _Projection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, w, eps):
@@ -126,16 +135,40 @@ class _Projection(torch.autograd.Function):
         n, d = len(r), x.size(-1)
         dx = torch.empty_like(x)
         dw = torch.empty_like(w)
-        g = torch.empty_like(y)
-        a = torch.empty_like(r)
-        _mhc_proj_grad[(triton.cdiv(n, 16),)](dy.contiguous(), y, r, g, a, n, d)
+        g, a = _projection_grad(dy, y, r, d)
         _mhc_proj_dx[(triton.cdiv(n, 64), d // 128)](x, w, g, a, dx, n, d, 64, 128, num_warps=4)
         _mhc_proj_dw[(d // 64,)](x, g, dw, n, d, 64, 64, num_warps=4, num_stages=2)
         return dx, dw, None
 
 
-def mhc_project(x, w, eps):
-    """Project four concatenated BF16 streams into 24 FP32 mHC logits per token."""
+class _ProjectionWithBranches(torch.autograd.Function):
+    """Join the residual and aggregate gradients at projection backward."""
+
+    @staticmethod
+    def forward(ctx, x, w, eps):
+        """Keep the projection and both other input consumers on one autograd node."""
+        y = _Projection.forward(ctx, x, w, eps)
+        return y, x.view_as(x), x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, dy, grad_aggregate, grad_residual):
+        """Accumulate residual + aggregate first, then the BF16 projection gradient."""
+        from transformer_engine.pytorch import mhc_projection_backward
+
+        x, w, y, r = ctx.saved_tensors
+        g, a = _projection_grad(dy, y, r, x.size(-1))
+        dx, dw = mhc_projection_backward(
+            x, w, g, a, grad_residual.contiguous(), grad_aggregate.contiguous()
+        )
+        return dx, dw, None
+
+
+def mhc_project(x, w, eps, *, with_branches=False):
+    """Project four concatenated BF16 streams into 24 FP32 mHC logits per token.
+
+    With branches, also return aliases for aggregation and residual mixing so
+    their gradients can be combined in the TE projection backward kernel.
+    """
     if not (
         x.ndim == 3
         and x.shape[-1] == 20480
@@ -146,4 +179,5 @@ def mhc_project(x, w, eps):
         raise ValueError(
             "V900 mHC projection requires BF16 residuals of width 20480 and FP32 [24,20480] weights"
         )
-    return _Projection.apply(x.contiguous(), w.contiguous(), eps)
+    op = _ProjectionWithBranches if with_branches else _Projection
+    return op.apply(x.contiguous(), w.contiguous(), eps)

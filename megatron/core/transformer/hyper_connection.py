@@ -432,6 +432,11 @@ class HyperConnectionModule(MegatronModule):
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
         self.single_pass = config.mhc_single_pass
         self._v900_mhc = os.getenv("V41_MHC_TRITON") == "1"
+        self._te_mhc_backward = (
+            self._v900_mhc
+            and os.getenv("V41_MHC_TE_BWD") == "1"
+            and _SINGLE_PASS_FUSED_GRAD_ADD == "exact"
+        )
         if self._v900_mhc and (
             not self.single_pass
             or self.n != 4
@@ -656,23 +661,34 @@ class HyperConnectionModule(MegatronModule):
         )
         return pre.view(s, b, n), post.view(s, b, n), residual.view(s, b, n, n)
 
+    def _ensure_mapping_params_ready(self):
+        # Mapping kernels read parameters directly, bypassing their owning-module pre-hooks.
+        ensure_params_ready(
+            (self.mapping_proj.weight, self.alpha_pre, self.alpha_post, self.alpha_res, self.bias)
+        )
+
+    def _v900_coefficients(self, projected):
+        """Apply the same coefficient and Sinkhorn kernels on both V900 paths."""
+        from megatron.core.ops.v900_mhc_coeff import mhc_coefficients
+
+        return mhc_coefficients(
+            projected,
+            self.alpha_pre,
+            self.alpha_post,
+            self.alpha_res,
+            self.bias,
+            self.compute_h_eps,
+            self.sinkhorn_iterations,
+            self.sinkhorn_eps,
+        )
+
     def _compute_single_pass_mappings(self, hidden_states: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         """Predict FP32 coefficients, then apply the configured Sinkhorn kernel."""
         if self._v900_mhc:
-            from megatron.core.ops.v900_mhc_coeff import mhc_coefficients
             from megatron.core.ops.v900_mhc_proj import mhc_project
 
             projected = mhc_project(hidden_states, self.mapping_proj.weight, self.norm_eps)
-            return mhc_coefficients(
-                projected,
-                self.alpha_pre,
-                self.alpha_post,
-                self.alpha_res,
-                self.bias,
-                self.compute_h_eps,
-                self.sinkhorn_iterations,
-                self.sinkhorn_eps,
-            )
+            return self._v900_coefficients(projected)
         if self._single_pass_cutile_proj_rms and self._single_pass_cutile_supports(hidden_states):
             pre, post, residual = self._single_pass_coefficients_cutile(hidden_states)
         else:
@@ -702,10 +718,7 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights (2*sigmoid activated)
             h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic)
         """
-        # Mapping kernels read parameters directly, bypassing their owning-module pre-hooks.
-        ensure_params_ready(
-            (self.mapping_proj.weight, self.alpha_pre, self.alpha_post, self.alpha_res, self.bias)
-        )
+        self._ensure_mapping_params_ready()
         if self.single_pass:
             return self._compute_single_pass_mappings(x)
 
@@ -908,26 +921,41 @@ class HyperConnectionModule(MegatronModule):
         if self.single_pass:
             if mhc_state is None:
                 raise ValueError("Single-pass mHC requires a forward-local SinglePassMHCState")
-            hs_for_mappings = hs_for_aggregate = hs_for_residual = hidden_states
-            if (
+            split_branches = (
                 self._single_pass_grad_add_3_op is not None
                 and return_residual
                 and torch.is_grad_enabled()
                 and hidden_states.requires_grad
+            )
+            if (
+                split_branches
+                and self._te_mhc_backward
+                and (hidden_states.size(0) * hidden_states.size(1)) % 64 == 0
+                and 0 < hidden_states.numel() < 2**31
             ):
-                # One fused sum replaces autograd's two sequential full-size gradient adds. Only
-                # callers that take the residual alias split: a 3-tuple caller passes its own
-                # unsplit residual to the BDA, so the unused alias would get a zero-filled
-                # gradient and the BDA gradient an extra add (neither exact nor faster).
-                # Exact mode matches autograd only while these three are the input's only
-                # consumers, each alias feeds a single node, and the gradients arrive as BDA,
-                # aggregate, mappings (see _ordered_single_pass_grad_add_3). Another consumer
-                # or a reordering changes bits silently; MCORE_MHC_SP_FUSED_GRAD_ADD=0 restores
-                # autograd's own sum and is the first switch to flip when bisecting a mismatch.
-                hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
-                    hidden_states, self._single_pass_grad_add_3_op
+                from megatron.core.ops.v900_mhc_proj import mhc_project
+
+                self._ensure_mapping_params_ready()
+                projected, hs_for_aggregate, hs_for_residual = mhc_project(
+                    hidden_states, self.mapping_proj.weight, self.norm_eps, with_branches=True
                 )
-            h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
+                h_pre, h_post, h_res = self._v900_coefficients(projected)
+            else:
+                hs_for_mappings = hs_for_aggregate = hs_for_residual = hidden_states
+                if split_branches:
+                    # One fused sum replaces autograd's two sequential full-size gradient adds. Only
+                    # callers that take the residual alias split: a 3-tuple caller passes its own
+                    # unsplit residual to the BDA, so the unused alias would get a zero-filled
+                    # gradient and the BDA gradient an extra add (neither exact nor faster).
+                    # Exact mode matches autograd only while these three are the input's only
+                    # consumers, each alias feeds a single node, and the gradients arrive as BDA,
+                    # aggregate, mappings (see _ordered_single_pass_grad_add_3). Another consumer
+                    # or a reordering changes bits silently; MCORE_MHC_SP_FUSED_GRAD_ADD=0 restores
+                    # autograd's own sum and is the first switch to flip when bisecting a mismatch.
+                    hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
+                        hidden_states, self._single_pass_grad_add_3_op
+                    )
+                h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
             if mhc_recompute_manager is None:
                 aggregated = self._single_pass_aggregate(hs_for_aggregate, mhc_state.pre_mix)
             else:

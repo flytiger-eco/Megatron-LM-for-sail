@@ -120,9 +120,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="v900_mhc_proj",
         sources=("megatron/core/ops/v900_mhc_proj.py",),
-        tests=(K + "test_v900_mhc_proj.py",),
+        tests=(
+            K + "test_v900_mhc_proj.py",
+            "tests/unit_tests/transformer/test_v900_mhc_projection.py",
+        ),
         kind="triton",
-        notes="Four-stream single-pass mHC training on V900.",
+        notes="Four-stream single-pass mHC projection and optional TE backward on V900.",
     ),
     KernelEntry(
         name="v900_partial_rope",
