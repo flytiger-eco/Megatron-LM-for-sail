@@ -118,11 +118,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Four-stream single-pass mHC training on V900.",
     ),
     KernelEntry(
-        name="v900_mhc_proj",
-        sources=("megatron/core/ops/v900_mhc_proj.py",),
-        tests=(K + "test_v900_mhc_proj.py",),
+        name="mhc_projection",
+        sources=("megatron/core/ops/mhc_projection.py",),
+        tests=(K + "test_mhc_projection.py",),
         kind="triton",
-        notes="Four-stream single-pass mHC training on V900.",
+        notes="Four-stream single-pass mHC projection and optional TE backward.",
     ),
     KernelEntry(
         name="v900_partial_rope",
@@ -336,10 +336,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             K + "test_v900_mhc_mix.py",
-            K + "test_v900_mhc_proj.py",
+            K + "test_mhc_projection.py",
             K + "test_v900_mhc_coeff.py",
             K + "test_fused_triton_kernels.py",
             "tests/unit_tests/transformer/test_single_pass_mhc.py",
+            "tests/unit_tests/transformer/test_mhc_projection_backward.py",
             "tests/unit_tests/models/test_v41_state_integration.py",
             K + "test_component_nvtx.py",
         ),

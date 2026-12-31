@@ -538,6 +538,7 @@ rank before starting the job.
 | `V41_QSA_BWD` | `1` | Use the Triton gather backward with 64-slot aligned rows. |
 | `V41_PARTIAL_ROPE` | `1` | Process the 64 rotary channels and copy the remaining 448 channels in one kernel. |
 | `V41_MHC_TRITON` | `1` | Use four-stream single-pass BF16 mHC at hidden size 5,120. |
+| `V41_MHC_TE_BWD` | off | Set to `1` with a TE build supporting `transformer_engine.pytorch.mhc_projection_backward`. With `V41_MHC_TRITON=1` and `MCORE_MHC_SP_FUSED_GRAD_ADD=exact`, fuse projection dX, dW and the ordered three-way sum for residual-returning calls with a positive multiple of 64 tokens per rank. Other shapes retain the original dispatch. |
 | `NVTE_MOE_MX_FUSION`, `NVTE_MOE_MX_SOURCE` | `two`, `1` | Quantize at the source and exchange MXFP8 panels across the EP group. |
 | `NVTE_V900_MAIN_GRAD`, `NVTE_V900_INDEXER` | `1`, `1` | Accumulate eligible weight gradients into FP32 and reduce MXFP8 indexer scores in TE. |
 

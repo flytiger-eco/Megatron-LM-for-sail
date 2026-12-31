@@ -431,8 +431,13 @@ class HyperConnectionModule(MegatronModule):
         self.hidden_size = config.hidden_size
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
         self.single_pass = config.mhc_single_pass
-        self._v900_mhc = os.getenv("V41_MHC_TRITON") == "1"
-        if self._v900_mhc and (
+        self._use_triton_mhc = os.getenv("V41_MHC_TRITON") == "1"
+        self._te_mhc_backward = (
+            self._use_triton_mhc
+            and os.getenv("V41_MHC_TE_BWD") == "1"
+            and _SINGLE_PASS_FUSED_GRAD_ADD == "exact"
+        )
+        if self._use_triton_mhc and (
             not self.single_pass
             or self.n != 4
             or self.hidden_size != 5120
@@ -656,14 +661,26 @@ class HyperConnectionModule(MegatronModule):
         )
         return pre.view(s, b, n), post.view(s, b, n), residual.view(s, b, n, n)
 
-    def _compute_single_pass_mappings(self, hidden_states: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Predict FP32 coefficients, then apply the configured Sinkhorn kernel."""
-        if self._v900_mhc:
-            from megatron.core.ops.v900_mhc_coeff import mhc_coefficients
-            from megatron.core.ops.v900_mhc_proj import mhc_project
+    def _ensure_mapping_params_ready(self):
+        # Mapping kernels read parameters directly, bypassing their owning-module pre-hooks.
+        ensure_params_ready(
+            (self.mapping_proj.weight, self.alpha_pre, self.alpha_post, self.alpha_res, self.bias)
+        )
 
-            projected = mhc_project(hidden_states, self.mapping_proj.weight, self.norm_eps)
-            return mhc_coefficients(
+    def _compute_single_pass_mappings(
+        self, hidden_states: Tensor, *, with_branches: bool = False
+    ) -> tuple[Tensor, ...]:
+        """Predict FP32 mappings and optionally share the projection node with both branches."""
+        if self._use_triton_mhc:
+            from megatron.core.ops.mhc_projection import mhc_project
+            from megatron.core.ops.v900_mhc_coeff import mhc_coefficients
+
+            projected = mhc_project(
+                hidden_states, self.mapping_proj.weight, self.norm_eps, with_branches=with_branches
+            )
+            if with_branches:
+                projected, aggregate_input, residual_input = projected
+            mappings = mhc_coefficients(
                 projected,
                 self.alpha_pre,
                 self.alpha_post,
@@ -673,6 +690,9 @@ class HyperConnectionModule(MegatronModule):
                 self.sinkhorn_iterations,
                 self.sinkhorn_eps,
             )
+            if with_branches:
+                return (*mappings, aggregate_input, residual_input)
+            return mappings
         if self._single_pass_cutile_proj_rms and self._single_pass_cutile_supports(hidden_states):
             pre, post, residual = self._single_pass_coefficients_cutile(hidden_states)
         else:
@@ -702,10 +722,7 @@ class HyperConnectionModule(MegatronModule):
             h_post: [s, b, n] - expansion weights (2*sigmoid activated)
             h_res: [s, b, n, n] - residual mixing matrix (doubly stochastic)
         """
-        # Mapping kernels read parameters directly, bypassing their owning-module pre-hooks.
-        ensure_params_ready(
-            (self.mapping_proj.weight, self.alpha_pre, self.alpha_post, self.alpha_res, self.bias)
-        )
+        self._ensure_mapping_params_ready()
         if self.single_pass:
             return self._compute_single_pass_mappings(x)
 
@@ -908,26 +925,38 @@ class HyperConnectionModule(MegatronModule):
         if self.single_pass:
             if mhc_state is None:
                 raise ValueError("Single-pass mHC requires a forward-local SinglePassMHCState")
-            hs_for_mappings = hs_for_aggregate = hs_for_residual = hidden_states
-            if (
+            split_branches = (
                 self._single_pass_grad_add_3_op is not None
                 and return_residual
                 and torch.is_grad_enabled()
                 and hidden_states.requires_grad
+            )
+            if (
+                split_branches
+                and self._te_mhc_backward
+                and (hidden_states.size(0) * hidden_states.size(1)) % 64 == 0
+                and 0 < hidden_states.numel() < 2**31
             ):
-                # One fused sum replaces autograd's two sequential full-size gradient adds. Only
-                # callers that take the residual alias split: a 3-tuple caller passes its own
-                # unsplit residual to the BDA, so the unused alias would get a zero-filled
-                # gradient and the BDA gradient an extra add (neither exact nor faster).
-                # Exact mode matches autograd only while these three are the input's only
-                # consumers, each alias feeds a single node, and the gradients arrive as BDA,
-                # aggregate, mappings (see _ordered_single_pass_grad_add_3). Another consumer
-                # or a reordering changes bits silently; MCORE_MHC_SP_FUSED_GRAD_ADD=0 restores
-                # autograd's own sum and is the first switch to flip when bisecting a mismatch.
-                hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
-                    hidden_states, self._single_pass_grad_add_3_op
+                self._ensure_mapping_params_ready()
+                h_pre, h_post, h_res, hs_for_aggregate, hs_for_residual = (
+                    self._compute_single_pass_mappings(hidden_states, with_branches=True)
                 )
-            h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
+            else:
+                hs_for_mappings = hs_for_aggregate = hs_for_residual = hidden_states
+                if split_branches:
+                    # One fused sum replaces autograd's two sequential full-size gradient adds. Only
+                    # callers that take the residual alias split: a 3-tuple caller passes its own
+                    # unsplit residual to the BDA, so the unused alias would get a zero-filled
+                    # gradient and the BDA gradient an extra add (neither exact nor faster).
+                    # Exact mode matches autograd only while these three are the input's only
+                    # consumers, each alias feeds a single node, and the gradients arrive as BDA,
+                    # aggregate, mappings (see _ordered_single_pass_grad_add_3). Another consumer
+                    # or a reordering changes bits silently; MCORE_MHC_SP_FUSED_GRAD_ADD=0 restores
+                    # autograd's own sum and is the first switch to flip when bisecting a mismatch.
+                    hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
+                        hidden_states, self._single_pass_grad_add_3_op
+                    )
+                h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
             if mhc_recompute_manager is None:
                 aggregated = self._single_pass_aggregate(hs_for_aggregate, mhc_state.pre_mix)
             else:
@@ -947,7 +976,9 @@ class HyperConnectionModule(MegatronModule):
 
     def _single_pass_aggregate(self, hidden_states: Tensor, pre_mix: Tensor | None) -> Tensor:
         """Aggregate with an explicit predecessor, safe for checkpoint replay."""
-        aggregate = self._h_aggregate_op if self.config.use_fused_mhc or self._v900_mhc else None
+        aggregate = (
+            self._h_aggregate_op if self.config.use_fused_mhc or self._use_triton_mhc else None
+        )
         output = SinglePassMHCState(pre_mix).contract(hidden_states, self.n, aggregate=aggregate)
         # Entry selection can alias residual storage for one token or one stream.
         return output.clone() if pre_mix is None else output
@@ -1146,7 +1177,7 @@ class HyperConnectionModule(MegatronModule):
         """Apply residual mixing and branch expansion once, preserving FP32 coefficients."""
         with torch.autocast(device_type=x.device.type, enabled=False):
             streams = original_residual.unflatten(-1, (self.n, self.hidden_size))
-            if self._v900_mhc:
+            if self._use_triton_mhc:
                 from megatron.core.ops.v900_mhc_mix import mhc_bda
 
                 if bias is not None or (training and dropout_prob != 0.0):
