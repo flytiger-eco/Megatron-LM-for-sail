@@ -713,6 +713,24 @@ def linear_with_frozen_weight(
     return LinearWithFrozenWeight.apply(*args)
 
 
+def _lm_head_gemm(weight, activations, *, grad=False):
+    """Compute BF16 logits or input gradients through the standard TE interface."""
+    from megatron.core.extensions.transformer_engine import te_general_gemm
+
+    # Cross entropy may update logits in place. Return the owning tensor.
+    width = weight.size(1 if grad else 0)
+    output = activations.new_empty((*activations.shape[:-1], width))
+    te_general_gemm(
+        weight.contiguous(),
+        activations.reshape(-1, activations.size(-1)).contiguous(),
+        out_dtype=output.dtype,
+        layout="NN" if grad else "TN",
+        grad=grad,
+        out=output.view(-1, width),
+    )
+    return output
+
+
 def _wgrad_gemm(out, grad_output, total_input, accumulate=False):
     """Weight-gradient GEMM into ``out``, which may be wider than the inputs (bf16 -> fp32).
 
@@ -763,12 +781,35 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         tp_group,
         gtp_remat_size,
         output_dtype,
+        use_lm_head_gemm=False,
     ):
         """Forward."""
         if gradient_accumulation_fusion and hasattr(weight, "main_grad"):
             main_grad = weight.main_grad
         else:
             main_grad = None
+
+        # Leave other dtypes and specialized gradient ownership on their original paths.
+        ctx.use_lm_head_gemm = (
+            use_lm_head_gemm
+            and bias is None
+            and input.dtype == weight.dtype == torch.bfloat16
+            and output_dtype in (None, torch.bfloat16)
+            and gtp_remat_size == 1
+            and grad_output_buffer is None
+            and not hasattr(weight, "__fsdp_param__")
+        )
+        if ctx.use_lm_head_gemm and gradient_accumulation_fusion:
+            if not isinstance(main_grad, torch.Tensor):
+                raise ValueError("Fused LM head requires main_grad")
+            if main_grad.dtype != torch.float32:
+                ctx.use_lm_head_gemm = False
+            elif (
+                main_grad.shape != weight.shape
+                or main_grad.device != weight.device
+                or not main_grad.is_contiguous()
+            ):
+                raise ValueError("Expected contiguous FP32 main_grad matching LM head weight")
         ctx.save_for_backward(input, weight)
 
         if gtp_remat_size > 1:
@@ -798,6 +839,8 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         else:
             total_input = input
 
+        if ctx.use_lm_head_gemm:
+            return _lm_head_gemm(weight, total_input)
         return _linear_forward(total_input, weight, bias, output_dtype)
 
     @staticmethod
@@ -807,7 +850,6 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         input, weight = ctx.saved_tensors
         main_grad = ctx.main_grad
         use_bias = ctx.use_bias
-        # TE owns only the forward GEMM here; Megatron retains the backward contract.
         # Cast dY to the input dtype to match the legacy FP32-logit-cast backward path.
         grad_output = grad_output.to(ctx.input_dtype)
 
@@ -848,7 +890,10 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 total_input = all_gather_buffer
             else:
                 total_input = input
-        grad_input = grad_output.matmul(weight)
+        if ctx.use_lm_head_gemm:
+            grad_input = _lm_head_gemm(weight, grad_output, grad=True)
+        else:
+            grad_input = grad_output.matmul(weight)
 
         if ctx.sequence_parallel and wgrad_compute:
             # pylint: disable=possibly-used-before-assignment
@@ -884,6 +929,8 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 if hasattr(weight, "__fsdp_param__"):
                     weight.main_grad = weight.get_main_grad()
                     _wgrad_gemm(weight.main_grad, grad_output, total_input)
+                elif ctx.use_lm_head_gemm:
+                    _wgrad_gemm(weight.main_grad, grad_output, total_input, accumulate=True)
                 else:
                     if weight.main_grad.dtype == torch.float32:
                         fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
@@ -947,6 +994,10 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                 total_input,
                 accumulate=sharded_weight.record_wgrad_consume(wgrad_buf),
             )
+        elif ctx.use_lm_head_gemm:
+            grad_weight = _wgrad_gemm(
+                weight.new_empty(weight.shape), grad_output, total_input
+            )
         else:
             if ctx.gtp_remat_size > 1 and sharded_weight.use_zero_copy_wgrad(grad_output.dtype):
                 # GTP: write the wgrad straight into the reduce-scatter send buffer.
@@ -967,26 +1018,11 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
 
         if ctx.sequence_parallel:
             handle.wait()
-            # Need to return None's as gradient has to flow for all the input arguments
-            # provided during forward
-            return (
-                sub_grad_input,
-                grad_weight,
-                grad_bias,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-
-        if ctx.allreduce_dgrad:
+            grad_input = sub_grad_input
+        elif ctx.allreduce_dgrad:
             handle.wait()
 
-        return grad_input, grad_weight, grad_bias, None, None, None, None, None, None, None, None
+        return (grad_input, grad_weight, grad_bias) + (None,) * (len(ctx.needs_input_grad) - 3)
 
 
 def linear_with_grad_accumulation_and_async_allreduce(
@@ -1001,6 +1037,7 @@ def linear_with_grad_accumulation_and_async_allreduce(
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     gtp_remat_size: int = 1,
     output_dtype: Optional[torch.dtype] = None,
+    use_lm_head_gemm: bool = False,
 ) -> torch.Tensor:
     """Linear layer execution with asynchronous communication and
     gradient accumulation fusion in backprop.
@@ -1066,6 +1103,8 @@ def linear_with_grad_accumulation_and_async_allreduce(
 
         output_dtype (torch.dtype optional): Optional GEMM output dtype. A dtype different from
             the input dtype requires Transformer Engine ``general_gemm``.
+
+        use_lm_head_gemm (bool): Use TE for supported BF16 LM head projections.
     """
 
     tp_group = get_tensor_model_parallel_group_if_none(tp_group)
@@ -1082,6 +1121,7 @@ def linear_with_grad_accumulation_and_async_allreduce(
         tp_group,
         gtp_remat_size,
         output_dtype,
+        use_lm_head_gemm,
     ]
 
     if not linear_with_grad_accumulation_and_async_allreduce.warned:
@@ -1352,6 +1392,13 @@ class ColumnParallelLinear(torch.nn.Module):
         if not weight.requires_grad:
             return linear_with_frozen_weight(input, weight, *args, **kwargs)
         else:
+            if (
+                getattr(self, "is_lm_head", False)
+                and self.config.transformer_impl == "transformer_engine"
+            ):
+                from megatron.core.extensions.transformer_engine import te_general_gemm
+
+                kwargs["use_lm_head_gemm"] = te_general_gemm is not None
             return linear_with_grad_accumulation_and_async_allreduce(input, weight, *args, **kwargs)
 
     def forward(
